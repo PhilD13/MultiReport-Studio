@@ -55,6 +55,50 @@ def start_background_workers():
 def main_page():
     setup_theme()
 
+    # -------------------------------------------------------------
+    # FIRST-RUN SETUP ONBOARDING DIALOG
+    # -------------------------------------------------------------
+    is_placeholder_email = not config.notifications.to_addresses or config.notifications.to_addresses == ["email@example.com"]
+
+    if config_mgr.is_first_run or is_placeholder_email:
+        with ui.dialog() as setup_dialog, ui.card().classes("w-[500px] p-6 gap-4 border border-slate-300 shadow-2xl"):
+            ui.label("🚀 Welcome to Multi-Report").classes("text-xl font-bold text-slate-800")
+            ui.label(
+                "Default storage thresholds and drive settings have been loaded. "
+                "Please provide your recipient email to complete initial setup."
+            ).classes("text-sm text-slate-600")
+
+            email_input = ui.input(
+                label="Notification Recipient Email",
+                placeholder="admin@yourdomain.com",
+                value="" if is_placeholder_email else config.notifications.to_addresses[0]
+            ).classes("w-full").props("outlined dense")
+
+            host_input = ui.input(
+                label="TrueNAS Host Name",
+                value=config.system.host_display_name
+            ).classes("w-full").props("outlined dense")
+
+            def complete_setup():
+                entered_email = email_input.value.strip()
+                if not entered_email or "@" not in entered_email:
+                    ui.notify("Please enter a valid email address.", type="warning")
+                    return
+                config.notifications.to_addresses = [entered_email]
+                config.notifications.from_address = entered_email
+                config.notifications.alert_email = entered_email
+                config.system.host_display_name = host_input.value.strip() or "TrueNAS"
+
+                config_mgr.is_first_run = False
+                config_mgr.save()
+                setup_dialog.close()
+                ui.notify("Configuration saved! Multi-Report is ready to run.", type="positive")
+
+            with ui.row().classes("justify-end w-full gap-2 mt-4"):
+                ui.button("Save & Complete Setup", icon="check", on_click=complete_setup).props("color=primary dense")
+
+        ui.timer(0.2, setup_dialog.open, once=True)
+
     banner_updater = None
 
     async def handle_mode_change(e):
@@ -87,7 +131,7 @@ def main_page():
         tab_custom = ui.tab("Custom Drives", icon="developer_board")
         tab_scheduler = ui.tab("Scheduler & Email", icon="schedule")
 
-    # Responsive, clean full-width Tab Panels
+    # Responsive full-width Tab Panels
     with ui.tab_panels(tabs, value=tab_dashboard).classes("w-full p-4 md:p-6 bg-slate-100 min-h-[calc(100vh-120px)]"):
 
         with ui.tab_panel(tab_dashboard).classes("gap-4"):
