@@ -24,33 +24,72 @@ Built with **Python**, **NiceGUI**, and **Docker**, it replaces legacy SSH CLI t
 
 ## Deployment on TrueNAS SCALE
 
-### 1. Prerequisites
+### Prerequisites
 * TrueNAS SCALE (22.x, 23.x, 24.x, or 25.x Fangtooth)
-* Docker & Docker Compose available via CLI or custom app
+* SSH access to your TrueNAS CLI
+* Docker & Docker Compose installed on host
 
-### 2. Clone and Setup
+---
+
+### Quick Start (5-Step Setup Guide)
+
+#### 1. Create the Application Dataset
+In the TrueNAS SCALE Web GUI:
+* Navigate to **Datasets** -> Select your storage pool (e.g. `Pool1`).
+* Click **Add Dataset** and name it `multireport-gui` (or place it inside an existing `apps` dataset).
+* Set **Dataset Preset** to **Generic** (standard POSIX permissions).
+
+#### 2. Download the Project Files
+Open an SSH terminal to your TrueNAS server, navigate to your dataset path, and get the files:
+
+* **Option A: Via Git Clone** (Recommended):
+  ```bash
+  cd /mnt/Pool1/docker_apps   # Adjust to your dataset path
+  git clone https://github.com/<your-username>/multireport-gui.git
+  cd multireport-gui
+
+
+* **Option B: Via ZIP Download:**
+
+    Download the repository ZIP from GitHub, copy it over, extract the contents into your dataset folder, and enter the directory:
+    ```bash
+
+    cd /mnt/Pool1/docker_apps/multireport-gui
+
+
+#### 3. Export TrueNAS Host Mail Settings
+
+Inside the multireport-gui directory on your TrueNAS terminal, run this one-line command to export your TrueNAS system email credentials to the persistent config folder:
+
 ```bash
-git clone https://github.com/<your-username>/multireport-gui.git
-cd multireport-gui
-
-# Ensure shell scripts have execute permissions
-chmod +x legacy/*.sh legacy/*.py entrypoint.sh setup_scaffolding.sh
-
+midclt call mail.config > config/mail_config.json && chmod 600 config/mail_config.json
 ```
-### 3. Launch via Docker Compose
-```bash
+This allows the container's mailer to securely route reports through your established TrueNAS SMTP server without having to re-enter passwords.
 
+#### 4. Build and Launch the Container
+
+Start the application container in the background:
+```bash
 docker compose up --build -d
 ```
-Open your browser to:
-```text
+5. Complete First-Run Web Setup
 
-http://<YOUR-TRUENAS-IP>:8080
-```
+    Open your web browser to:
+    ```text
+
+    http://<YOUR-TRUENAS-IP>:8080
+
+    The Welcome Setup Dialog will appear automatically.
+
+    Enter your destination email address and click Save & Complete Setup.
+
+    Multi-Report is ready! Open the Console & Tasks tab and click Run Multi-Report to test your first run.
+
+---
 #### Hardware Permissions & Volume Topology
 
 Because low-level ATA/SCSI ioctl commands and raw block inspection are required, the container executes with elevated privileges:
-code Yaml
+```yaml
 
 privileged: true
 network_mode: "host"
@@ -68,7 +107,7 @@ volumes:
   - ./config:/config                 # Persistent master_config.json
   - ./reports:/reports               # Archived HTML reports and support dumps
   - ./DS_Logs:/DS_Logs               # S.M.A.R.T. self-test execution logs
-
+```
 #### Email & TrueNAS SMTP Configuration
 
 sendemail.py integrates directly with your TrueNAS system email settings. To export your host mail settings into the container:
@@ -78,7 +117,8 @@ midclt call mail.config > config/mail_config.json
 chmod 600 config/mail_config.json
 ```
 The application will serve these credentials through its internal midclt compatibility shim, authenticate over SSL/TLS, and dispatch reports automatically.
-Architecture Overview
+
+#### Architecture Overview
 ```text
 
 multireport-gui/
@@ -123,8 +163,5 @@ multireport-gui/
 
 
 
-### Project Complete
 
-Everything requested in the original design criteria has been implemented, validated on live TrueNAS SCALE storage hardware, and packaged for production.
 
-Is there any final adjustment you'd like to make, or are you ready to commit this to your Git repository?
