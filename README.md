@@ -161,7 +161,7 @@ multireport-gui/
 │       └── system_dump.py       # Sanitized support bundle generator (.tar.gz)
 ```
 
-
+> For a detailed log of upstream script patches and container solutions, see [docs/LEGACY_MODIFICATIONS.md](docs/LEGACY_MODIFICATIONS.md).
 
 
 
