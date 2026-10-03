@@ -1,0 +1,34 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.tmp
+
+# User Persistent Data & Configs (Do not commit real host configurations or credentials)
+config/master_config.json
+config/mail_config.json
+config/*.tmp
+
+# Generated HTML & Diagnostic Dumps
+reports/*
+!reports/.gitkeep
+
+# Self-Test & Script Tracking Logs
+DS_Logs/*
+!DS_Logs/.gitkeep
+legacy/sendemail_log/
+legacy/*.log
+legacy/*.tmp
+legacy/*.csv
+legacy/multi_report_config.txt
+legacy/Disk_layout.html
+
+# Local Environment & Editor
+.env
+.venv/
+env/
+venv/
+.vscode/
+.idea/
+.DS_Store
+*~

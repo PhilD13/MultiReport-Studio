@@ -1,0 +1,31 @@
+services:
+  multireport-gui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: multireport-gui
+    restart: unless-stopped
+    privileged: true
+    network_mode: "host"
+    security_opt:
+      - apparmor:unconfined
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PYTHONPATH=/app
+      - CONFIG_FILE=/config/master_config.json
+    volumes:
+      # Hardware, Udev & Kernel metrics
+      - /dev:/dev
+      - /sys:/sys:ro
+      - /run/udev:/run/udev:ro
+      # TrueNAS Host OS identification & Local Timezone
+      - /etc/version:/etc/version:ro
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+      # Live development & legacy script mounts:
+      - ./src:/app/src
+      - ./legacy:/app/legacy
+      # Persistent storage & logs:
+      - ./config:/config
+      - ./reports:/reports
+      - ./DS_Logs:/DS_Logs

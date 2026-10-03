@@ -1,0 +1,114 @@
+{
+  "version": "4.0.0",
+"system": {
+    "simulator_mode": false,
+    "log_level": "INFO",
+    "telemetry_poll_interval_seconds": 3,
+    "report_output_directory": "/reports",
+    "lock_file_path": "/tmp/multi_report.lock",
+    "host_display_name": "neo",
+    "theme": "auto",
+    "schedule_mode": "Daily",
+    "schedule_time": "08:00",
+    "schedule_days": ["1", "2", "3", "4", "5", "6", "7"],
+    "schedule_cron": "0 8 * * *",
+    "schedule_auto_email": true
+  },
+  "notifications": {
+    "email_enabled": true,
+    "smtp_server": "",
+    "smtp_port": 587,
+    "use_tls": true,
+    "use_auth": true,
+    "smtp_username": "",
+    "smtp_password": "",
+    "from_address": "email@example.com",
+    "to_addresses": ["email@example.com"],
+    "alert_email": "email@example.com",
+    "alert_on_warning_temp": true,
+    "alert_on_warning_error": true,
+    "alert_on_critical_error": true,
+    "email_on_alarm_only": false,
+    "subject_critical": "*CRITICAL ERROR* SMART Testing Results for neo *CRITICAL ERROR*",
+    "subject_warning": "*WARNING* SMART Testing Results for neo *WARNING*",
+    "subject_normal": "SMART Testing Results for neo - All is Good"
+  },
+  "zpool_settings": {
+    "show_report": true,
+    "used_warn_percent": 80,
+    "scrub_age_warn_days": 37,
+    "frag_warn_percent": 80,
+    "metrics": {
+      "Pool Name": { "show": true, "alarm": false },
+      "Status": { "show": true, "alarm": true },
+      "Pool Size": { "show": true, "alarm": false },
+      "Free Space": { "show": true, "alarm": false },
+      "Used Space": { "show": true, "alarm": true, "warn": 50.0, "crit": 80.0 },
+      "Frag": { "show": true, "alarm": true, "warn": 20.0, "crit": 80.0 },
+      "Read Errors": { "show": true, "alarm": true, "warn": 1.0, "crit": 10.0 },
+      "Write Errors": { "show": true, "alarm": true, "warn": 1.0, "crit": 10.0 },
+      "Cksum Errors": { "show": true, "alarm": true, "warn": 1.0, "crit": 10.0 },
+      "Scrub Repaired Bytes": { "show": true, "alarm": true, "warn": 1.0, "crit": 10.0 },
+      "Scrub Errors": { "show": true, "alarm": true, "warn": 1.0, "crit": 10.0 },
+      "Last Scrub Age": { "show": true, "alarm": true, "warn": 31.0, "crit": 37.0 },
+      "Last Scrub Duration": { "show": true, "alarm": false }
+    }
+  },
+  "global_drive_settings": {
+    "hdd": {
+      "report_title": "Spinning Rust Summary Report",
+      "temp_warn": 45,
+      "temp_crit": 50,
+      "sectors_warn": 0,
+      "sectors_crit": 9,
+      "realloc_warn": 0,
+      "multizone_warn": 0,
+      "multizone_crit": 5,
+      "helium_min": 100,
+      "raw_read_warn": 5,
+      "raw_read_crit": 100,
+      "seek_errors_warn": 5,
+      "seek_errors_crit": 100,
+      "test_age_warn_days": 2
+    },
+    "ssd": {
+      "report_title": "SSD Summary Report",
+      "temp_warn": 45,
+      "temp_crit": 50,
+      "wear_level_crit": 9
+    },
+    "nvme": {
+      "report_title": "NVMe Summary Report",
+      "temp_warn": 50,
+      "temp_crit": 60,
+      "media_errors_crit": 1
+    }
+  },
+  "custom_drives": {
+    "ZA1AC6EM": { "reallocated_sectors_offset": 1 },
+    "ZA1AC1BW": { "reallocated_sectors_offset": 1 },
+    "PHDV706505BF800CGN": { "reallocated_sectors_offset": 5 },
+    "PHDV714101H2800CGN": { "reallocated_sectors_offset": 1 }
+  },
+  "raw_custom_drives_list": "ZA1JPHVQ:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1AC9AY:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1AC0AQ:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1JQJRH:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1JNK90:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1AC9FE:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1AC4CQ:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1AC319:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1ACGDC:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1AC6EM:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1AC1BW:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1ACG0N:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1AC6SB:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1AC4P0:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1ACG5K:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,ZA1AC815:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,PHDV706505BF800CGN:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d,PHDV714101H2800CGN:d:d:d:d:d:d:d:d:d:d:d:d:1:d:d",
+  "smart_selftest": {
+    "short_test_mode": 2,
+    "short_delay_between_drives": 0,
+    "short_test_delay_seconds": 130,
+    "long_test_mode": 1,
+    "long_delay_between_drives": 1,
+    "long_testing_order": "Serial",
+    "long_drives_per_day": 1,
+    "long_test_period": "Month",
+    "long_days_of_week": "1,2,3,4,5,6"
+  },
+  "addons": {
+    "smr_enable": true,
+    "smr_update": false,
+    "smr_ignore_alarm": true,
+    "partition_check": true,
+    "partition_backup": true,
+    "spencer_enable": false,
+    "high_contrast": false
+  }
+}

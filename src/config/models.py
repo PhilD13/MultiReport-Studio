@@ -1,0 +1,159 @@
+from typing import Dict, List, Optional
+from pydantic import BaseModel, Field
+
+
+class SystemConfig(BaseModel):
+    simulator_mode: bool = False
+    log_level: str = "INFO"
+    telemetry_poll_interval_seconds: int = 3
+    report_output_directory: str = "/reports"
+    lock_file_path: str = "/tmp/multi_report.lock"
+    host_display_name: str = "neo"
+    theme: str = "auto"  # "dark", "light", or "auto"
+    schedule_mode: str = "Daily"
+    schedule_time: str = "08:00"
+    schedule_days: List[str] = Field(default_factory=lambda: ["1", "2", "3", "4", "5", "6", "7"])
+    schedule_cron: str = "0 8 * * *"
+    schedule_auto_email: bool = True
+
+
+class NotificationConfig(BaseModel):
+    email_enabled: bool = True
+    smtp_server: str = ""
+    smtp_port: int = 587
+    use_tls: bool = True
+    use_auth: bool = True
+    smtp_username: str = ""
+    smtp_password: str = ""
+    from_address: str = "email@example.com"
+    to_addresses: List[str] = Field(default_factory=lambda: ["email@example.com"])
+    alert_email: str = "email@example.com"
+    alert_on_warning_temp: bool = True
+    alert_on_warning_error: bool = True
+    alert_on_critical_error: bool = True
+    email_on_alarm_only: bool = False
+    subject_critical: str = "*CRITICAL ERROR* SMART Testing Results for neo *CRITICAL ERROR*"
+    subject_warning: str = "*WARNING* SMART Testing Results for neo *WARNING*"
+    subject_normal: str = "SMART Testing Results for neo - All is Good"
+
+
+class ThresholdMetric(BaseModel):
+    show: bool = True
+    alarm: bool = False
+    warn: Optional[float] = None
+    crit: Optional[float] = None
+
+
+class ZpoolSettings(BaseModel):
+    show_report: bool = True
+    used_warn_percent: int = 80
+    scrub_age_warn_days: int = 37
+    frag_warn_percent: int = 80
+    metrics: Dict[str, ThresholdMetric] = Field(default_factory=dict)
+
+
+class HDDGlobalSettings(BaseModel):
+    report_title: str = "Spinning Rust Summary Report"
+    temp_warn: int = 45
+    temp_crit: int = 50
+    spin_retry_warn: int = 5
+    spin_retry_crit: int = 10
+    sectors_warn: int = 1
+    sectors_crit: int = 10
+    realloc_sect_warn: int = 1
+    realloc_sect_crit: int = 10
+    realloc_warn: int = 0
+    realloc_evnt_warn: int = 1
+    realloc_evnt_crit: int = 10
+    pending_sect_warn: int = 1
+    pending_sect_crit: int = 10
+    offline_unc_warn: int = 1
+    offline_unc_crit: int = 10
+    udma_crc_warn: int = 1
+    udma_crc_crit: int = 10
+    raw_read_warn: int = 5
+    raw_read_crit: int = 100
+    seek_errors_warn: int = 5
+    seek_errors_crit: int = 100
+    multizone_warn: int = 1
+    multizone_crit: int = 5
+    helium_min: int = 99
+    helium_crit: int = 90
+    test_age_warn_days: int = 3
+    test_age_crit_days: int = 7
+
+
+class SSDGlobalSettings(BaseModel):
+    report_title: str = "SSD Summary Report"
+    temp_warn: int = 50
+    temp_crit: int = 60
+    wear_level_warn: int = 30
+    wear_level_crit: int = 5
+    realloc_sect_warn: int = 1
+    realloc_sect_crit: int = 10
+    realloc_evnt_warn: int = 1
+    realloc_evnt_crit: int = 10
+    pending_sect_warn: int = 1
+    pending_sect_crit: int = 10
+    offline_unc_warn: int = 5
+    offline_unc_crit: int = 10
+    udma_crc_warn: int = 5
+    udma_crc_crit: int = 100
+    test_age_warn_days: int = 3
+    test_age_crit_days: int = 7
+
+
+class NVMeGlobalSettings(BaseModel):
+    report_title: str = "NVMe Summary Report"
+    temp_warn: int = 55
+    temp_crit: int = 60
+    media_errors_warn: int = 1
+    media_errors_crit: int = 1
+    wear_level_warn: int = 30
+    wear_level_crit: int = 5
+    test_age_warn_days: int = 3
+    test_age_crit_days: int = 7
+
+
+class GlobalDriveSettings(BaseModel):
+    hdd: HDDGlobalSettings = Field(default_factory=HDDGlobalSettings)
+    ssd: SSDGlobalSettings = Field(default_factory=SSDGlobalSettings)
+    nvme: NVMeGlobalSettings = Field(default_factory=NVMeGlobalSettings)
+
+
+class CustomDriveOverride(BaseModel):
+    reallocated_sectors_offset: int = 0
+
+
+class SmartSelftestConfig(BaseModel):
+    short_test_mode: int = 2
+    short_delay_between_drives: int = 0
+    short_test_delay_seconds: int = 130
+    long_test_mode: int = 1
+    long_delay_between_drives: int = 1
+    long_testing_order: str = "Serial"
+    long_drives_per_day: int = 1
+    long_test_period: str = "Month"
+    long_days_of_week: str = "1,2,3,4,5,6"
+
+
+class AddonsConfig(BaseModel):
+    smr_enable: bool = True
+    smr_update: bool = False
+    smr_ignore_alarm: bool = True
+    partition_check: bool = True
+    partition_backup: bool = True
+    spencer_enable: bool = False
+    high_contrast: bool = False
+
+
+class MasterConfig(BaseModel):
+    version: str = "4.0.0"
+    system: SystemConfig = Field(default_factory=SystemConfig)
+    notifications: NotificationConfig = Field(default_factory=NotificationConfig)
+    zpool_settings: ZpoolSettings = Field(default_factory=ZpoolSettings)
+    global_drive_settings: GlobalDriveSettings = Field(default_factory=GlobalDriveSettings)
+    custom_drives: Dict[str, CustomDriveOverride] = Field(default_factory=dict)
+    raw_custom_drives_list: str = ""
+    smart_selftest: SmartSelftestConfig = Field(default_factory=SmartSelftestConfig)
+    addons: AddonsConfig = Field(default_factory=AddonsConfig)
