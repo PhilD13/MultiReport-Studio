@@ -83,11 +83,11 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
                                 ui.label(f"Frag: {p.frag_percent}%")
                                 ui.label(f"Read: {p.read_errors} | Write: {p.write_errors} | Cksum: {p.checksum_errors}")
 
-            # Audit SMR status for each disk and populate rows
+# Audit recording technology for each disk
             row_data = []
             for d in disks:
                 d_dict = d.model_dump()
-                if d.drive_type == "NVME":
+                if d.drive_type in ("SSD", "NVME"):
                     d_dict["recording_tech"] = "FLASH"
                 else:
                     smr_res = SMREngine.check_model(d.model, dev_name=d.name, serial_str=d.serial)

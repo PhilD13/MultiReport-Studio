@@ -64,14 +64,14 @@ class SMREngine:
             risk_level="NONE"
         )
 
-    @classmethod
+@classmethod
     def audit_disks(cls, disks: List[DiskTelemetry]) -> SMRSummary:
         """Audits a complete list of disks and computes array risk status."""
         summary = SMRSummary(total_scanned=len(disks))
 
         for d in disks:
-            # NVMe drives are solid-state and never SMR
-            if d.drive_type == "NVME":
+            # SSD and NVMe drives are solid-state flash memory, never SMR
+            if d.drive_type in ("SSD", "NVME"):
                 summary.cmr_count += 1
                 continue
 
