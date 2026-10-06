@@ -1,6 +1,7 @@
 from nicegui import ui
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
+from src.core.smr import SMREngine
 
 
 def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend):
@@ -44,6 +45,7 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
             {"name": "serial", "label": "Serial Number", "field": "serial", "align": "left"},
             {"name": "model", "label": "Model", "field": "model", "align": "left"},
             {"name": "type", "label": "Type", "field": "drive_type", "align": "center", "sortable": True},
+            {"name": "tech", "label": "Tech", "field": "recording_tech", "align": "center", "sortable": True},
             {"name": "cap", "label": "Capacity", "field": "capacity_human", "align": "right"},
             {"name": "temp", "label": "Temp (°C)", "field": "temperature_c", "align": "center", "sortable": True},
             {"name": "smart", "label": "SMART Status", "field": "smart_status", "align": "center"},
@@ -81,7 +83,18 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
                                 ui.label(f"Frag: {p.frag_percent}%")
                                 ui.label(f"Read: {p.read_errors} | Write: {p.write_errors} | Cksum: {p.checksum_errors}")
 
-            disk_table.rows = [d.model_dump() for d in disks]
+            # Audit SMR status for each disk and populate rows
+            row_data = []
+            for d in disks:
+                d_dict = d.model_dump()
+                if d.drive_type == "NVME":
+                    d_dict["recording_tech"] = "FLASH"
+                else:
+                    smr_res = SMREngine.check_model(d.model, dev_name=d.name, serial_str=d.serial)
+                    d_dict["recording_tech"] = "SMR (RISK)" if smr_res.is_smr else "CMR"
+                row_data.append(d_dict)
+
+            disk_table.rows = row_data
             disk_table.update()
 
         ui.timer(0.1, load_telemetry, once=True)
