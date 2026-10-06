@@ -83,7 +83,7 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
                                 ui.label(f"Frag: {p.frag_percent}%")
                                 ui.label(f"Read: {p.read_errors} | Write: {p.write_errors} | Cksum: {p.checksum_errors}")
 
-# Audit recording technology for each disk
+            # Audit recording technology for each disk
             row_data = []
             for d in disks:
                 d_dict = d.model_dump()

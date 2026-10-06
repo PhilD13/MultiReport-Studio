@@ -1,5 +1,5 @@
 import logging
-from typing import List, Optional
+from typing import List
 
 from src.core.smr.models import SMRRule, SMRDetectionResult, SMRSummary
 from src.core.smr.database import SMR_DATABASE
@@ -64,7 +64,7 @@ class SMREngine:
             risk_level="NONE"
         )
 
-@classmethod
+    @classmethod
     def audit_disks(cls, disks: List[DiskTelemetry]) -> SMRSummary:
         """Audits a complete list of disks and computes array risk status."""
         summary = SMRSummary(total_scanned=len(disks))
