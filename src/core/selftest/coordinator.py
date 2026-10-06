@@ -1,3 +1,4 @@
+import re
 import asyncio
 import logging
 from datetime import datetime, timedelta
@@ -27,7 +28,6 @@ class SelfTestCoordinator:
         """Filters out non-SMART devices, NVMe (if disabled), and ignored drives."""
         targets = []
         for d in disks:
-            # Skip ignored drives
             if d.serial in self.config.ignore_drives:
                 continue
 
@@ -40,7 +40,6 @@ class SelfTestCoordinator:
                 )
             )
 
-        # Sort drives based on config (Serial or DriveID)
         if self.config.long_sort_order == "Serial":
             targets.sort(key=lambda x: x.serial)
         else:
@@ -66,7 +65,6 @@ class SelfTestCoordinator:
         if not eligible_drives:
             return plan
 
-        # Map drives to pools to support scrub/resilver protection
         pool_scrubbing_or_resilvering = set()
         for p in pools:
             if "SCRUB" in p.health or "RESILVER" in p.health:
@@ -78,7 +76,6 @@ class SelfTestCoordinator:
         long_candidates: List[DriveTestTarget] = []
         if self.config.long_test_mode == 1:
             if dow in self.config.long_days_of_week:
-                # Rotate through drives
                 total = len(eligible_drives)
                 idx = self.tracker.get_rotation_index() % total
                 count = self.config.long_drives_per_day
@@ -90,7 +87,6 @@ class SelfTestCoordinator:
             if dow in self.config.long_days_of_week:
                 long_candidates = list(eligible_drives)
 
-        # Apply ZFS protection to long tests
         long_drives_for_today: List[DriveTestTarget] = []
         for target in long_candidates:
             if target.assigned_pool in pool_scrubbing_or_resilvering:
@@ -177,7 +173,6 @@ class SelfTestCoordinator:
                 if self.config.long_delay_between_drives > 0:
                     await asyncio.sleep(self.config.long_delay_between_drives)
 
-            # Advance the rotation queue for tomorrow
             if not dry_run and self.config.long_test_mode == 1:
                 new_idx = self.tracker.get_rotation_index() + len(plan.long_test_drives)
                 self.tracker.set_rotation_index(new_idx)
@@ -195,9 +190,8 @@ class SelfTestCoordinator:
         log("============================================================")
         return results
 
-   async def _run_smartctl(self, device_path: str, test_type: str) -> TestResult:
+    async def _run_smartctl(self, device_path: str, test_type: str) -> TestResult:
         """Executes smartctl -t directly via subprocess with smart active-test detection."""
-        import re
         dev_name = device_path.split("/")[-1]
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -209,7 +203,6 @@ class SelfTestCoordinator:
             out_text = stdout.decode("utf-8", errors="replace")
             out_lower = out_text.lower()
 
-            # Check all known phrases indicating an existing test is currently active
             is_active_test = any(phrase in out_lower for phrase in [
                 "without aborting current test",
                 "already in test",
@@ -219,7 +212,6 @@ class SelfTestCoordinator:
             ])
 
             if is_active_test:
-                # Extract the percentage remaining if reported, e.g. "(90% remaining)"
                 pct_match = re.search(r'\((\d+%\s*remaining)\)', out_text, re.IGNORECASE)
                 pct_str = f" ({pct_match.group(1)})" if pct_match else ""
                 return TestResult(
@@ -239,7 +231,6 @@ class SelfTestCoordinator:
                     message=f"Started {test_type} test normally"
                 )
             else:
-                # Extract the real error message lines, filtering out the copyright banner
                 meaningful_lines = [
                     line.strip() for line in out_text.splitlines()
                     if line.strip() and not line.startswith(("smartctl", "Copyright", "==="))
@@ -262,13 +253,10 @@ class SelfTestCoordinator:
         start_date = datetime.now()
         saved_index = self.tracker.get_rotation_index()
 
-        # Mock rotation index during forecast simulation
         simulated_index = saved_index
-        eligible = self._get_eligible_drives(disks)
 
         for i in range(days):
             sim_date = start_date + timedelta(days=i)
-            # Temporary override index for simulation
             self.tracker.data["rotation_index"] = simulated_index
             plan = self.plan_tests(disks, pools=[], target_date=sim_date)
             forecast.append(plan)
@@ -276,6 +264,5 @@ class SelfTestCoordinator:
             if plan.long_test_drives and self.config.long_test_mode == 1:
                 simulated_index += len(plan.long_test_drives)
 
-        # Restore actual index
         self.tracker.data["rotation_index"] = saved_index
         return forecast
