@@ -4,7 +4,6 @@ from nicegui import ui
 
 from src.config.manager import ConfigManager
 from src.process.scheduler import AutomatedScheduler
-from src.process.supervisor import supervisor, TaskState
 from src.utils.notifications import EmailNotifier
 from src.hal.base import StorageHardwareBackend
 from src.core.selftest import SelfTestCoordinator, SelfTestConfig
@@ -55,9 +54,11 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
 
                 with ui.row().classes("gap-2 items-center"):
                     btn_run_plan = ui.button("Execute Plan Natively", icon="play_arrow").props("dense color=primary")
-                    btn_refresh_plan = ui.button(icon="refresh", on_click=lambda: render_plan.refresh()).props("dense flat")
+                    btn_refresh_plan = ui.button(icon="refresh").props("dense flat")
 
             plan_container = ui.column().classes("w-full")
+
+            current_plan = {"data": None}
 
             @ui.refreshable
             async def render_plan():
@@ -65,6 +66,7 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                 disks = await hal.get_disks()
                 pools = await hal.get_zpools()
                 plan = coordinator.plan_tests(disks, pools)
+                current_plan["data"] = plan
 
                 with plan_container:
                     with ui.row().classes("w-full gap-4 items-center bg-slate-50 p-3 rounded border border-slate-200 text-xs"):
@@ -87,22 +89,34 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                                 for s, reason in plan.skipped_drives.items():
                                     ui.label(f"{s}: {reason}").classes("italic")
 
-                    async def execute_today_plan():
-                        btn_run_plan.props("loading")
-                        try:
-                            ui.notify("Executing S.M.A.R.T. test plan...", type="info")
-                            await coordinator.execute_plan(plan, dry_run=config.system.simulator_mode)
-                            btn_run_plan.props(remove="loading")
-                            ui.notify("Test plan completed successfully!", type="positive")
-                            render_plan.refresh()
-                            render_timeline.refresh()
-                        except Exception as e:
-                            btn_run_plan.props(remove="loading")
-                            ui.notify(f"Execution error: {e}", type="negative")
+            btn_refresh_plan.on_click(lambda: render_plan.refresh())
+            ui.timer(0.2, render_plan, once=True)
 
-                    btn_run_plan.on_click(execute_today_plan)
+            # Live in-card terminal output
+            selftest_log = ui.log(max_lines=300).classes("w-full h-40 bg-slate-950 text-emerald-400 font-mono text-xs p-3 rounded border border-slate-800 mt-2")
 
-            asyncio.create_task(render_plan())
+            async def execute_today_plan():
+                if not current_plan["data"]:
+                    return
+                btn_run_plan.props("loading")
+                selftest_log.clear()
+                try:
+                    ui.notify("Executing S.M.A.R.T. test plan...", type="info")
+                    # Pass log_callback to stream lines live into the browser box
+                    await coordinator.execute_plan(
+                        current_plan["data"],
+                        dry_run=config.system.simulator_mode,
+                        log_callback=selftest_log.push
+                    )
+                    btn_run_plan.props(remove="loading")
+                    ui.notify("Test plan completed successfully!", type="positive")
+                    render_plan.refresh()
+                    render_timeline.refresh()
+                except Exception as e:
+                    btn_run_plan.props(remove="loading")
+                    ui.notify(f"Execution error: {e}", type="negative")
+
+            btn_run_plan.on_click(execute_today_plan)
 
         # =========================================================
         # SECTION 2: 14-DAY INTERACTIVE ROTATION FORECAST TIMELINE
@@ -124,7 +138,6 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                 forecast = coordinator.get_forecast(disks, days=14)
 
                 with timeline_container:
-                    # 7 Columns per week grid
                     with ui.grid().classes("w-full grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2"):
                         today_str = datetime.now().strftime("%Y-%m-%d")
 
@@ -141,21 +154,19 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
 
                                 ui.separator().classes("my-1")
 
-                                # Long test badge
                                 if day.long_test_drives:
                                     for target in day.long_test_drives:
                                         ui.badge(f"Long: {target.name}", color="indigo-7").classes("w-full text-center").props("text-color=white")
                                 else:
                                     ui.label("Long: None").classes("text-slate-400 italic text-center w-full")
 
-                                # Short test note
                                 short_cnt = len(day.short_test_drives)
                                 if short_cnt > 0:
                                     ui.label(f"Short: {short_cnt} drives").classes("text-slate-600 font-medium text-center w-full mt-1")
                                 else:
                                     ui.label("Short: Rest Day").classes("text-slate-400 text-center w-full mt-1")
 
-            asyncio.create_task(render_timeline())
+            ui.timer(0.3, render_timeline, once=True)
 
         # =========================================================
         # SECTION 3: S.M.A.R.T. SELF-TEST CONFIGURATION
