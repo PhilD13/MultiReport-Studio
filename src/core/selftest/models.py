@@ -1,0 +1,51 @@
+from datetime import datetime
+from typing import List, Optional, Dict
+from dataclasses import dataclass, field
+
+
+@dataclass
+class SelfTestConfig:
+    """Config parameters mapped from MasterConfig / multi_report_config.txt."""
+    short_test_mode: int = 2                       # 1=Daily N drives, 2=All drives, 3=Disabled
+    short_delay_between_drives: int = 0            # Seconds delay between starting tests
+    short_completion_delay_seconds: int = 130      # Delay to wait for short test completion
+    short_days_of_week: List[int] = field(default_factory=lambda: [1, 2, 3, 4, 5, 6, 7])
+
+    long_test_mode: int = 1                        # 1=Daily N drives, 2=All drives, 3=Disabled
+    long_delay_between_drives: int = 1             # Seconds delay between starting tests
+    long_drives_per_day: int = 1                   # Drives to test per day (Mode 1)
+    long_days_of_week: List[int] = field(default_factory=lambda: [1, 2, 3, 4, 5, 6])
+    long_sort_order: str = "Serial"                # "Serial" or "DriveID"
+
+    scrub_protection: bool = True                  # Don't start long test if pool is scrubbing
+    resilver_protection: bool = True               # Cancel/skip long test if pool is resilvering
+    ignore_drives: List[str] = field(default_factory=list)
+
+
+@dataclass
+class DriveTestTarget:
+    name: str                                      # e.g., sda
+    device_path: str                               # e.g., /dev/sda
+    serial: str
+    model: str
+    assigned_pool: Optional[str] = None
+
+
+@dataclass
+class DailyTestPlan:
+    """The calculated test plan for today."""
+    date_str: str                                  # YYYY-MM-DD
+    day_name: str                                  # e.g., Monday
+    day_of_week: int                               # 1 = Mon ... 7 = Sun
+    short_test_drives: List[DriveTestTarget] = field(default_factory=list)
+    long_test_drives: List[DriveTestTarget] = field(default_factory=list)
+    skipped_drives: Dict[str, str] = field(default_factory=dict)  # { serial: "Reason" }
+
+
+@dataclass
+class TestResult:
+    device: str
+    serial: str
+    test_type: str                                 # "short" or "long"
+    status: str                                    # "SUCCESS", "ALREADY_RUNNING", "FAILED", "SKIPPED"
+    message: str = ""
