@@ -155,8 +155,9 @@ def main_page():
         with ui.tab_panel(tab_custom):
             render_custom_drives_view(config_mgr, hal)
 
+        # TAB 8: SCHEDULER & EMAIL
         with ui.tab_panel(tab_scheduler):
-            render_scheduler_view(config_mgr, scheduler)
+            render_scheduler_view(config_mgr, scheduler, hal)
 
 
 if __name__ in {"__main__", "__mp_main__"}:

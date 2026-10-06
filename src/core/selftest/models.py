@@ -49,3 +49,24 @@ class TestResult:
     test_type: str                                 # "short" or "long"
     status: str                                    # "SUCCESS", "ALREADY_RUNNING", "FAILED", "SKIPPED"
     message: str = ""
+
+@classmethod
+    def from_model(cls, model, ignore_drives: Optional[List[str]] = None) -> "SelfTestConfig":
+        """Builds SelfTestConfig from MasterConfig's smart_selftest model."""
+        # Parse days of week string like "1,2,3,4,5,6" into integers
+        try:
+            long_days = [int(d.strip()) for d in model.long_days_of_week.split(",") if d.strip().isdigit()]
+        except Exception:
+            long_days = [1, 2, 3, 4, 5, 6]
+
+        return cls(
+            short_test_mode=model.short_test_mode,
+            short_delay_between_drives=model.short_delay_between_drives,
+            short_completion_delay_seconds=model.short_test_delay_seconds,
+            long_test_mode=model.long_test_mode,
+            long_delay_between_drives=model.long_delay_between_drives,
+            long_drives_per_day=model.long_drives_per_day,
+            long_days_of_week=long_days,
+            long_sort_order=model.long_testing_order,
+            ignore_drives=ignore_drives or [],
+        )
