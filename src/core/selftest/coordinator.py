@@ -195,8 +195,9 @@ class SelfTestCoordinator:
         log("============================================================")
         return results
 
-    async def _run_smartctl(self, device_path: str, test_type: str) -> TestResult:
-        """Executes smartctl -t directly via subprocess."""
+   async def _run_smartctl(self, device_path: str, test_type: str) -> TestResult:
+        """Executes smartctl -t directly via subprocess with smart active-test detection."""
+        import re
         dev_name = device_path.split("/")[-1]
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -206,13 +207,51 @@ class SelfTestCoordinator:
             )
             stdout, _ = await proc.communicate()
             out_text = stdout.decode("utf-8", errors="replace")
+            out_lower = out_text.lower()
 
-            if "already in test" in out_text.lower():
-                return TestResult(dev_name, "", test_type, "ALREADY_RUNNING", "Drive already running an active test")
-            elif proc.returncode == 0 or "Testing has begun" in out_text or "started" in out_text.lower():
-                return TestResult(dev_name, "", test_type, "SUCCESS", f"Started {test_type} test normally")
+            # Check all known phrases indicating an existing test is currently active
+            is_active_test = any(phrase in out_lower for phrase in [
+                "without aborting current test",
+                "already in test",
+                "self-test in progress",
+                "routine in progress",
+                "can't start self-test",
+            ])
+
+            if is_active_test:
+                # Extract the percentage remaining if reported, e.g. "(90% remaining)"
+                pct_match = re.search(r'\((\d+%\s*remaining)\)', out_text, re.IGNORECASE)
+                pct_str = f" ({pct_match.group(1)})" if pct_match else ""
+                return TestResult(
+                    device=dev_name,
+                    serial="",
+                    test_type=test_type,
+                    status="ALREADY_RUNNING",
+                    message=f"Drive is currently running an active test{pct_str}"
+                )
+
+            elif proc.returncode == 0 or "testing has begun" in out_lower or "started" in out_lower:
+                return TestResult(
+                    device=dev_name,
+                    serial="",
+                    test_type=test_type,
+                    status="SUCCESS",
+                    message=f"Started {test_type} test normally"
+                )
             else:
-                return TestResult(dev_name, "", test_type, "FAILED", f"Exit code {proc.returncode}: {out_text.strip()[:80]}")
+                # Extract the real error message lines, filtering out the copyright banner
+                meaningful_lines = [
+                    line.strip() for line in out_text.splitlines()
+                    if line.strip() and not line.startswith(("smartctl", "Copyright", "==="))
+                ]
+                err_msg = " | ".join(meaningful_lines[:2]) if meaningful_lines else out_text.strip()[:100]
+                return TestResult(
+                    device=dev_name,
+                    serial="",
+                    test_type=test_type,
+                    status="FAILED",
+                    message=f"Exit code {proc.returncode}: {err_msg}"
+                )
 
         except Exception as e:
             return TestResult(dev_name, "", test_type, "FAILED", str(e))
