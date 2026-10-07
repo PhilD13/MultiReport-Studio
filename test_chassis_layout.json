@@ -1,0 +1,254 @@
+{
+  "name": "Supermicro 12x4x2",
+  "rack_location": "Rack 01 (4U)",
+  "description": "",
+  "high_contrast": false,
+  "compartments": [
+    {
+      "id": "front",
+      "name": "Front Hot-Swap (12 Bays)",
+      "rack_unit": "",
+      "is_internal": false,
+      "rows": 3,
+      "cols": 4,
+      "slots": [
+        {
+          "slot_id": "Bay 1",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 2",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 3",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 4",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 5",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 6",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 7",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 8",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 9",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 10",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 11",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 12",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        }
+      ]
+    },
+    {
+      "id": "top",
+      "name": "Inside Top Sleds (4 Bays)",
+      "rack_unit": "",
+      "is_internal": true,
+      "rows": 1,
+      "cols": 4,
+      "slots": [
+        {
+          "slot_id": "Bay 13",
+          "slot_type": "internal",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 14",
+          "slot_type": "internal",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 15",
+          "slot_type": "internal",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Bay 16",
+          "slot_type": "internal",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        }
+      ]
+    },
+    {
+      "id": "rear",
+      "name": "Rear Boot Sleds (2 Bays)",
+      "rack_unit": "",
+      "is_internal": false,
+      "rows": 1,
+      "cols": 2,
+      "slots": [
+        {
+          "slot_id": "Boot-L (Bay 17)",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        },
+        {
+          "slot_id": "Boot-R (Bay 18)",
+          "slot_type": "hotswap",
+          "device_path": "",
+          "serial": "",
+          "model": "",
+          "capacity": "",
+          "pool": "",
+          "temp": null,
+          "led_color": "grey",
+          "address": ""
+        }
+      ]
+    }
+  ]
+}

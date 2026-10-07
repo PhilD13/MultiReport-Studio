@@ -2,9 +2,10 @@ from nicegui import ui
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
 from src.core.smr import SMREngine
+from src.core.chassis import ChassisEngine, ChassisRenderer, BaySlot
 
 
-def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend):
+def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend, chassis_engine: ChassisEngine):
     config = config_mgr.config
 
     with ui.column().classes("w-full gap-4"):
@@ -37,6 +38,47 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
         ui.label("ZFS Storage Pools").classes("text-lg font-bold text-slate-800 mt-2")
         zpool_container = ui.row().classes("w-full gap-4")
 
+        # =========================================================
+        # INTERACTIVE VISUAL CHASSIS & DRIVE BAYS
+        # =========================================================
+        ui.label("Physical Chassis & Drive Bay Layout").classes("text-lg font-bold text-slate-800 mt-2")
+        chassis_container = ui.column().classes("w-full")
+
+        # Drive Bay Inspection Dialog Modal
+        with ui.dialog() as bay_dialog, ui.card().classes("w-[480px] p-6 gap-3 border border-slate-300 shadow-2xl"):
+            with ui.row().classes("items-center gap-3"):
+                ui.icon("hard_drive", size="1.8rem").classes("text-blue-700")
+                bay_dialog_title = ui.label("Bay Details").classes("text-lg font-bold text-slate-800")
+
+            ui.separator()
+            bay_dialog_body = ui.column().classes("w-full gap-2 text-xs text-slate-700")
+            with ui.row().classes("justify-end w-full mt-2"):
+                ui.button("Close", on_click=bay_dialog.close).props("dense flat")
+
+        def inspect_bay(bay: BaySlot):
+            bay_dialog_title.set_text(f"{bay.slot_id} — /dev/{bay.drive_id}")
+            bay_dialog_body.clear()
+            with bay_dialog_body:
+                with ui.row().classes("justify-between w-full border-b py-1"):
+                    ui.label("Serial Number:").classes("font-bold")
+                    ui.label(bay.serial).classes("font-mono font-bold text-blue-700")
+                with ui.row().classes("justify-between w-full border-b py-1"):
+                    ui.label("Drive Model:").classes("font-bold")
+                    ui.label(bay.model)
+                with ui.row().classes("justify-between w-full border-b py-1"):
+                    ui.label("Capacity:").classes("font-bold")
+                    ui.label(bay.capacity or "—")
+                with ui.row().classes("justify-between w-full border-b py-1"):
+                    ui.label("Assigned Pool:").classes("font-bold")
+                    ui.label(bay.pool or "No Pool")
+                with ui.row().classes("justify-between w-full border-b py-1"):
+                    ui.label("Current Temperature:").classes("font-bold")
+                    ui.label(f"{bay.drive_temp}°C" if bay.drive_temp else "—")
+                with ui.row().classes("justify-between w-full py-1"):
+                    ui.label("Controller Address:").classes("font-bold")
+                    ui.label(bay.address or "—")
+            bay_dialog.open()
+
         # Discovered Physical Devices Table
         ui.label("Discovered Physical Devices").classes("text-lg font-bold text-slate-800 mt-4")
 
@@ -62,6 +104,7 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
             pools = await hal.get_zpools()
             disks = await hal.get_disks()
 
+            # 1. Render ZFS Pools
             zpool_container.clear()
             with zpool_container:
                 if not pools:
@@ -83,7 +126,13 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
                                 ui.label(f"Frag: {p.frag_percent}%")
                                 ui.label(f"Read: {p.read_errors} | Write: {p.write_errors} | Cksum: {p.checksum_errors}")
 
-            # Audit recording technology for each disk
+            # 2. Render Live Visual Chassis
+            chassis_engine.enrich_with_telemetry(disks, pools)
+            chassis_container.clear()
+            with chassis_container:
+                ChassisRenderer.render_gui_chassis(chassis_engine.config, on_bay_click=inspect_bay)
+
+            # 3. Update Discovered Disks Table
             row_data = []
             for d in disks:
                 d_dict = d.model_dump()

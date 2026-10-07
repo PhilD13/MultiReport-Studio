@@ -12,6 +12,7 @@ from src.hal.simulator import SimulatorBackend
 
 from src.process.scheduler import AutomatedScheduler
 from src.process.telemetry import TelemetryEngine
+from src.core.chassis import ChassisEngine
 
 from src.ui.layout import setup_theme, render_header
 from src.ui.views.dashboard import render_dashboard_view
@@ -22,6 +23,7 @@ from src.ui.views.config_zpool import render_zpool_config_view
 from src.ui.views.config_global_drives import render_global_drives_view
 from src.ui.views.config_custom_drives import render_custom_drives_view
 from src.ui.views.config_scheduler import render_scheduler_view
+from src.ui.views.case_builder import render_case_builder_view
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("multireport.main")
@@ -35,6 +37,7 @@ hal: StorageHardwareBackend = (
 
 scheduler = AutomatedScheduler(config_mgr)
 telemetry = TelemetryEngine(hal)
+chassis_engine = ChassisEngine()
 
 
 @app.get("/api/reports/{filename}")
@@ -55,9 +58,7 @@ def start_background_workers():
 def main_page():
     setup_theme()
 
-    # -------------------------------------------------------------
-    # FIRST-RUN SETUP ONBOARDING DIALOG
-    # -------------------------------------------------------------
+    # First-run onboarding modal
     is_placeholder_email = not config.notifications.to_addresses or config.notifications.to_addresses == ["email@example.com"]
 
     if config_mgr.is_first_run or is_placeholder_email:
@@ -117,13 +118,14 @@ def main_page():
             type="info" if is_sim else "warning"
         )
 
-    # Render Header with Simulator Switch
+    # Render Header
     render_header(config_mgr, handle_mode_change)
 
-    # Primary Tab Navigation Header
+    # Primary Tab Navigation
     with ui.tabs().classes("w-full bg-slate-800 text-white shadow-sm flex-wrap border-b border-slate-700") as tabs:
         tab_dashboard = ui.tab("Dashboard", icon="dashboard")
         tab_diagnostics = ui.tab("Diagnostics & Thermals", icon="monitor_heart")
+        tab_chassis = ui.tab("Chassis Layout", icon="inventory_2")
         tab_reports = ui.tab("Reports Viewer", icon="article")
         tab_terminal = ui.tab("Console & Tasks", icon="terminal")
         tab_zpool = ui.tab("Zpool/ZFS Settings", icon="dns")
@@ -131,31 +133,42 @@ def main_page():
         tab_custom = ui.tab("Custom Drives", icon="developer_board")
         tab_scheduler = ui.tab("Scheduler & Email", icon="schedule")
 
-    # Responsive full-width Tab Panels
+    # Full-Width Responsive Tab Panels
     with ui.tab_panels(tabs, value=tab_dashboard).classes("w-full p-4 md:p-6 bg-slate-100 min-h-[calc(100vh-120px)]"):
 
+        # TAB 1: DASHBOARD
         with ui.tab_panel(tab_dashboard).classes("gap-4"):
-            banner_updater = render_dashboard_view(config_mgr, hal)
+            banner_updater = render_dashboard_view(config_mgr, hal, chassis_engine)
 
+        # TAB 2: DIAGNOSTICS & THERMALS
         with ui.tab_panel(tab_diagnostics):
             render_diagnostics_view(config_mgr, hal, telemetry)
 
+        # TAB 3: CHASSIS & DRIVE BAY BUILDER
+        with ui.tab_panel(tab_chassis):
+            render_case_builder_view(config_mgr, hal, chassis_engine)
+
+        # TAB 4: REPORTS VIEWER
         with ui.tab_panel(tab_reports):
             render_reports_view(config_mgr)
 
+        # TAB 5: CONSOLE & TASKS
         with ui.tab_panel(tab_terminal):
             render_terminal_view(config_mgr)
 
+        # TAB 6: ZPOOL/ZFS SETTINGS
         with ui.tab_panel(tab_zpool):
             render_zpool_config_view(config_mgr)
 
+        # TAB 7: GLOBAL DRIVE SETTINGS
         with ui.tab_panel(tab_global):
             render_global_drives_view(config_mgr)
 
+        # TAB 8: CUSTOM DRIVE CONFIGURATION
         with ui.tab_panel(tab_custom):
             render_custom_drives_view(config_mgr, hal)
 
-        # TAB 8: SCHEDULER & EMAIL
+        # TAB 9: SCHEDULER & EMAIL
         with ui.tab_panel(tab_scheduler):
             render_scheduler_view(config_mgr, scheduler, hal)
 
