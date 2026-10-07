@@ -128,6 +128,25 @@ class ChassisPresets:
                 Compartment(id="rear", name="Rear Boot Sleds (2 Bays)", rows=1, cols=2, slots=rear_slots),
             ]
         )
+    @staticmethod
+    def supermicro_36bay_4u(name="Supermicro 36-Bay 4U", rack="Rack 01 (4U)") -> "ChassisConfig":
+        """Supermicro SC847 4U: 24 Front (6x4) + 12 Rear (3x4) + 2 Internal Boot Devices."""
+        front_slots = [BaySlot(slot_id=f"Bay {i:02d}") for i in range(1, 25)]
+        rear_slots = [BaySlot(slot_id=f"Rear {i:02d}") for i in range(25, 37)]
+        boot_slots = [
+            BaySlot(slot_id="OS Boot 1", slot_type=SlotType.SATADOM),
+            BaySlot(slot_id="OS Boot 2", slot_type=SlotType.SATADOM),
+        ]
+        return ChassisConfig(
+            name=name,
+            rack_location=rack,
+            compartments=[
+                Compartment(id="front", name="Front Hot-Swap (24 Bays)", rows=6, cols=4, slots=front_slots),
+                Compartment(id="rear", name="Rear Hot-Swap (12 Bays)", rows=3, cols=4, slots=rear_slots),
+                Compartment(id="boot", name="Internal Boot Storage", is_internal=True, rows=1, cols=2, slots=boot_slots),
+            ]
+        )
+
 
     @staticmethod
     def standard_8bay_2u(name="Standard 2U 8-Bay", rack="2U") -> ChassisConfig:
@@ -160,6 +179,22 @@ class ChassisPresets:
             compartments=[
                 Compartment(id="front", name="Front Hot-Swap (16 Bays)", rows=4, cols=4, slots=front_slots),
                 Compartment(id="boot", name="Internal M.2 NVMe Boot", is_internal=True, rows=1, cols=2, slots=m2_slots),
+            ]
+        )
+    @staticmethod
+    def standard_24bay_4u(name="Standard 4U 24-Bay", rack="4U") -> "ChassisConfig":
+        """Standard 4U 24-Bay (6 rows x 4 cols) + 2 Internal M.2."""
+        front_slots = [BaySlot(slot_id=f"Bay {i:02d}") for i in range(1, 25)]
+        boot_slots = [
+            BaySlot(slot_id="M.2 Slot 1", slot_type=SlotType.M2_NVME),
+            BaySlot(slot_id="M.2 Slot 2", slot_type=SlotType.M2_NVME),
+        ]
+        return ChassisConfig(
+            name=name,
+            rack_location=rack,
+            compartments=[
+                Compartment(id="front", name="Front Hot-Swap (24 Bays)", rows=6, cols=4, slots=front_slots),
+                Compartment(id="boot", name="Internal M.2 NVMe Boot", is_internal=True, rows=1, cols=2, slots=boot_slots),
             ]
         )
 
