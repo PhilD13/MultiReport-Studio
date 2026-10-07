@@ -56,15 +56,17 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
                 ui.button("Close", on_click=bay_dialog.close).props("dense flat")
 
         def inspect_bay(bay: BaySlot):
-            bay_dialog_title.set_text(f"{bay.slot_id} — /dev/{bay.drive_id}")
+            dev_clean = bay.device_path.replace("/dev/", "").strip() if bay.device_path else ""
+            title_str = f"{bay.slot_id} — /dev/{dev_clean}" if dev_clean else f"{bay.slot_id} — (Unassigned)"
+            bay_dialog_title.set_text(title_str)
             bay_dialog_body.clear()
             with bay_dialog_body:
                 with ui.row().classes("justify-between w-full border-b py-1"):
                     ui.label("Serial Number:").classes("font-bold")
-                    ui.label(bay.serial).classes("font-mono font-bold text-blue-700")
+                    ui.label(bay.serial or "—").classes("font-mono font-bold text-blue-700")
                 with ui.row().classes("justify-between w-full border-b py-1"):
                     ui.label("Drive Model:").classes("font-bold")
-                    ui.label(bay.model)
+                    ui.label(bay.model or "—")
                 with ui.row().classes("justify-between w-full border-b py-1"):
                     ui.label("Capacity:").classes("font-bold")
                     ui.label(bay.capacity or "—")
@@ -73,10 +75,13 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
                     ui.label(bay.pool or "No Pool")
                 with ui.row().classes("justify-between w-full border-b py-1"):
                     ui.label("Current Temperature:").classes("font-bold")
-                    ui.label(f"{bay.drive_temp}°C" if bay.drive_temp else "—")
+                    ui.label(f"{bay.temp}°C" if bay.temp is not None else "—")
                 with ui.row().classes("justify-between w-full py-1"):
                     ui.label("Controller Address:").classes("font-bold")
                     ui.label(bay.address or "—")
+                with ui.row().classes("justify-between w-full py-1"):
+                    ui.label("Slot Type:").classes("font-bold")
+                    ui.label(bay.slot_type.value if hasattr(bay.slot_type, "value") else str(bay.slot_type))
             bay_dialog.open()
 
         # Discovered Physical Devices Table

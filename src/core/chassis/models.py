@@ -29,7 +29,15 @@ class BaySlot(BaseModel):
     def is_occupied(self) -> bool:
         """Returns True if a drive is mapped to this slot."""
         return bool(self.serial or self.device_path)
+    @property
+    def drive_id(self) -> str:
+        """Alias returning clean device name (e.g. 'sdi')."""
+        return self.device_path.replace("/dev/", "").strip()
 
+    @property
+    def drive_temp(self) -> str:
+        """Alias returning temperature string."""
+        return str(self.temp) if self.temp is not None else ""
 
 class Compartment(BaseModel):
     """
