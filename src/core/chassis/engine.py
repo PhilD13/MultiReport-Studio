@@ -120,12 +120,9 @@ class ChassisEngine:
                     else:
                         slot.led_color = "green"
 
-                    # Infer pool from device
-                    if not slot.pool:
-                        for p in pools:
-                            if any(matched_disk.name in str(v) for v in p.vdevs):
-                                slot.pool = p.name
-                                break
+                    # Set pool directly from discovered disk telemetry
+                    if matched_disk.pool:
+                        slot.pool = matched_disk.pool
                 else:
                     if not slot.serial and not slot.device_path:
                         slot.led_color = "grey"

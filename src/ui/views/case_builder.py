@@ -155,11 +155,7 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
             # Build drive selector map
             disk_options = {"": "— Unassigned / Empty Bay —"}
             for d in disks:
-                pool_name = "No Pool"
-                for p in pools:
-                    if any(d.name in str(v) for v in p.vdevs):
-                        pool_name = p.name
-                        break
+                pool_name = d.pool or "No Pool"
                 disk_options[d.serial] = f"{d.name} ({d.model} - {d.capacity_human}) [{pool_name}]"
 
             with editor_container:

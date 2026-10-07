@@ -9,6 +9,7 @@ class DiskTelemetry(BaseModel):
     serial: str            # e.g. 2F4920060284
     model: str             # e.g. ADATA SP550
     drive_type: str        # HDD, SSD, NVME
+    pool: str = ""         # Active ZFS pool (e.g. "Pool1", "Pool2", "boot-pool")
     capacity_bytes: int
     capacity_human: str
     temperature_c: int
