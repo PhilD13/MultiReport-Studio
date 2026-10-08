@@ -19,11 +19,22 @@ from src.hal.base import DiskTelemetry, PoolTelemetry
 
 logger = logging.getLogger("multireport.chassis.engine")
 
-CHASSIS_CONFIG_FILE = Path("/config/chassis_layout.json")
-LEGACY_LAYOUT_FILE = Path("/app/legacy/disklayout_config.json")
-DISK_LAYOUT_HTML_OUT = Path("/app/legacy/Disk_layout.html")
-SNIPPET_HTML_OUT = Path("/app/legacy/case_email_snippet.html")
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
+# Detect container vs local development environment
+if Path("/config").exists() and os.access("/config", os.W_OK):
+    CHASSIS_CONFIG_FILE = Path("/config/chassis_layout.json")
+else:
+    CHASSIS_CONFIG_FILE = PROJECT_ROOT / "config" / "chassis_layout.json"
+
+if Path("/app").exists() and os.access("/app", os.W_OK):
+    LEGACY_LAYOUT_FILE = Path("/app/legacy/disklayout_config.json")
+    DISK_LAYOUT_HTML_OUT = Path("/app/legacy/Disk_layout.html")
+    SNIPPET_HTML_OUT = Path("/app/legacy/case_email_snippet.html")
+else:
+    LEGACY_LAYOUT_FILE = PROJECT_ROOT / "legacy" / "disklayout_config.json"
+    DISK_LAYOUT_HTML_OUT = PROJECT_ROOT / "legacy" / "Disk_layout.html"
+    SNIPPET_HTML_OUT = PROJECT_ROOT / "legacy" / "case_email_snippet.html"
 
 class ChassisEngine:
     """Manages chassis configurations, live hardware telemetry enrichment, and report output."""

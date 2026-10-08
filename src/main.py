@@ -154,7 +154,7 @@ def main_page():
 
         # TAB 5: CONSOLE & TASKS
         with ui.tab_panel(tab_terminal):
-            render_terminal_view(config_mgr)
+            render_terminal_view(config_mgr, hal)
 
         # TAB 6: ZPOOL/ZFS SETTINGS
         with ui.tab_panel(tab_zpool):

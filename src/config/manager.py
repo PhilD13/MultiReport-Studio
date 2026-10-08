@@ -9,9 +9,20 @@ from src.config.bridge import ConfigBridge
 
 logger = logging.getLogger("multireport.config.manager")
 
-DEFAULTS_FILE = Path("/app/src/config/defaults.json")
-CONFIG_FILE = Path(os.getenv("CONFIG_FILE", "/config/master_config.json"))
-LEGACY_FILE = Path("/app/legacy/multi_report_config.txt")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+# Detect container vs local development environment
+if Path("/config").exists() and os.access("/config", os.W_OK):
+    CONFIG_FILE = Path(os.getenv("CONFIG_FILE", "/config/master_config.json"))
+else:
+    CONFIG_FILE = PROJECT_ROOT / "config" / "master_config.json"
+
+if Path("/app").exists() and os.access("/app", os.W_OK):
+    DEFAULTS_FILE = Path("/app/src/config/defaults.json")
+    LEGACY_FILE = Path("/app/legacy/multi_report_config.txt")
+else:
+    DEFAULTS_FILE = PROJECT_ROOT / "src" / "config" / "defaults.json"
+    LEGACY_FILE = PROJECT_ROOT / "legacy" / "multi_report_config.txt"
 
 
 class ConfigManager:
@@ -31,7 +42,6 @@ class ConfigManager:
         return MasterConfig().model_dump()
 
     def _deep_merge_missing(self, target: dict, source: dict):
-        """Additively merges new keys from source into target without overwriting user data."""
         for k, v in source.items():
             if k not in target:
                 target[k] = v
@@ -52,18 +62,15 @@ class ConfigManager:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 user_data = json.load(f)
 
-            # Smart additive merge for schema updates
             self._deep_merge_missing(user_data, defaults_data)
             user_data["version"] = defaults_data.get("version", "4.0.0")
 
             self.config = MasterConfig.model_validate(user_data)
 
-            # Check if email is still default placeholder
             to_addrs = self.config.notifications.to_addresses
             if not to_addrs or to_addrs == ["email@example.com"]:
                 self.is_first_run = True
 
-            logger.info("Successfully loaded MasterConfig.")
             return self.config
 
         except Exception as e:
@@ -72,7 +79,6 @@ class ConfigManager:
             return self.config
 
     def save(self) -> bool:
-        """Atomically saves MasterConfig to /config and syncs legacy multi_report_config.txt."""
         try:
             CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
             temp_json = CONFIG_FILE.with_suffix(".tmp")
@@ -80,9 +86,7 @@ class ConfigManager:
                 f.write(self.config.model_dump_json(indent=2))
             temp_json.replace(CONFIG_FILE)
 
-            # Sync legacy Bash file
             ConfigBridge.sync_to_file(self.config, str(LEGACY_FILE))
-            logger.info(f"Saved configuration to {CONFIG_FILE} and synced {LEGACY_FILE}")
             return True
         except Exception as e:
             logger.error(f"Save failed: {e}")
