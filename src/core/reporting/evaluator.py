@@ -109,7 +109,14 @@ class ThresholdEvaluator:
     def generate_subject_line(self, highest_alert: AlertLevel, hostname: str) -> str:
         notif = self.config.notifications
         if highest_alert == AlertLevel.CRIT:
-            return notif.subject_critical or f"*CRITICAL ERROR* SMART Testing Results for {hostname} *CRITICAL ERROR*"
+            raw = notif.subject_critical or "*CRITICAL ERROR* SMART Testing Results for {hostname} *CRITICAL ERROR*"
         elif highest_alert == AlertLevel.WARN:
-            return notif.subject_warning or f"*WARNING* SMART Testing Results for {hostname} *WARNING*"
-        return notif.subject_normal or f"SMART Testing Results for {hostname} - All is Good"
+            raw = notif.subject_warning or "*WARNING* SMART Testing Results for {hostname} *WARNING*"
+        else:
+            raw = notif.subject_normal or "SMART Testing Results for {hostname} - All is Good"
+
+        # Dynamically inject the active server hostname
+        subject = raw.replace("{hostname}", hostname)
+        if hostname.lower() != "neo":
+            subject = subject.replace("for neo", f"for {hostname}").replace("neo —", f"{hostname} —")
+        return subject
