@@ -13,13 +13,14 @@ logger = logging.getLogger("multireport.reporting.compiler")
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 
 
-def alert_cell_filter(status: AlertLevel) -> str:
-    if status == AlertLevel.CRIT:
+def alert_cell_filter(status) -> str:
+    """Jinja filter returning inline CSS styles for table cells based on alert level."""
+    val = getattr(status, "value", str(status))
+    if val == "CRIT":
         return "background-color: #fee2e2; color: #991b1b; font-weight: bold;"
-    elif status == AlertLevel.WARN:
+    elif val == "WARN":
         return "background-color: #fef3c7; color: #92400e; font-weight: bold;"
-    elif status == AlertLevel.OVERRIDE:
-        # Joe Schmuck's ovrdColor yellow background (#fef9c3)
+    elif val == "OVERRIDE":
         return "background-color: #fef08a; color: #854d0e; font-weight: bold;"
     return ""
 

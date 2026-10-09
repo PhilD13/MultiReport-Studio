@@ -40,7 +40,11 @@ def render_terminal_view(config_mgr: ConfigManager, hal: StorageHardwareBackend)
                         btn_native.props(remove="loading")
                         ui.notify(f"Native report completed! {status}", type="positive" if sent else "info")
                     except Exception as e:
+                        import traceback
                         btn_native.props(remove="loading")
+                        log_view.push(f"\n[ERROR] Native Engine Error: {e}")
+                        for line in traceback.format_exc().splitlines():
+                            log_view.push(f"  {line}")
                         ui.notify(f"Native engine error: {e}", type="negative")
 
                 btn_native = ui.button(

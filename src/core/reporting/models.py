@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 class AlertLevel(str, Enum):
     OK = "OK"              # Normal / Healthy
+    OVERRIDE = "OVERRIDE"  # Acknowledged Baseline (Yellow / Amber)
     WARN = "WARN"          # Exceeds warning setpoint
     CRIT = "CRIT"          # Exceeds critical setpoint
 
