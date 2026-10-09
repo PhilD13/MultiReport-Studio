@@ -79,10 +79,24 @@ class ThresholdEvaluator:
 
     def evaluate_reallocated_sectors(self, val: int, offset: int = 0) -> MetricValue:
         g = self.config.global_drive_settings.hdd
-        adjusted = max(0, val - offset)
-        status = self.eval_threshold(adjusted, g.sectors_warn or 1, g.sectors_crit or 10)
-        display = str(val) if offset == 0 else f"{val} ({adjusted})"
-        return MetricValue.create(val=adjusted, display=display, status=status)
+        net_increase = max(0, val - offset)
+
+        if val == 0:
+            return MetricValue.create(val=0, display="0", status=AlertLevel.OK)
+
+        # Case 1: Count has increased beyond the acknowledged baseline (CRITICAL)
+        if net_increase > (g.sectors_warn or 0):
+            display = f"{val} (+{net_increase})" if offset > 0 else str(val)
+            return MetricValue.create(val=net_increase, display=display, status=AlertLevel.CRIT)
+
+        # Case 2: Sectors exist, but are 100% acknowledged by offset (AMBER OVERRIDE)
+        if offset >= val:
+            display = f"{val} [Ack]"
+            return MetricValue.create(val=0, display=display, status=AlertLevel.OVERRIDE)
+
+        # Case 3: Within warning limits
+        status = self.eval_threshold(net_increase, g.sectors_warn or 1, g.sectors_crit or 10)
+        return MetricValue.create(val=net_increase, display=f"{val} ({net_increase})", status=status)
 
     def evaluate_pending_sectors(self, val: int) -> MetricValue:
         g = self.config.global_drive_settings.hdd

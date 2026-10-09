@@ -124,12 +124,25 @@ class ChassisEngine:
                     if matched.pool:
                         slot.pool = matched.pool
 
-                    if (matched.reallocated_sectors > 0 or
+                    # Check custom offset for reallocated sectors
+                    comp_cfg = self.config_path.parent / "master_config.json"
+                    realloc_offset = 0
+                    # Check matched disk serial against custom drives
+                    if hasattr(self, "_custom_offsets") and matched.serial in self._custom_offsets:
+                        realloc_offset = self._custom_offsets[matched.serial]
+
+                    net_realloc = max(0, matched.reallocated_sectors - realloc_offset)
+
+                    # LED Status Logic:
+                    # Red: Unacknowledged bad sectors or failing firmware
+                    # Amber: Acknowledged baseline defects, high temp, or UDMA errors
+                    # Green: Zero defects
+                    if (net_realloc > 0 or
                         matched.current_pending_sectors > 0 or
                         matched.offline_uncorrectable > 0 or
                         (matched.media_errors or 0) > 0):
                         slot.led_color = "red"
-                    elif matched.udma_crc_errors > 0 or (matched.temperature_c >= 45):
+                    elif (matched.reallocated_sectors > 0 and net_realloc == 0) or matched.udma_crc_errors > 0 or (matched.temperature_c >= 45):
                         slot.led_color = "amber"
                     else:
                         slot.led_color = "green"

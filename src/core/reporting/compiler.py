@@ -14,11 +14,13 @@ TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 
 
 def alert_cell_filter(status: AlertLevel) -> str:
-    """Jinja filter returning inline CSS styles for table cells based on alert level."""
     if status == AlertLevel.CRIT:
         return "background-color: #fee2e2; color: #991b1b; font-weight: bold;"
     elif status == AlertLevel.WARN:
         return "background-color: #fef3c7; color: #92400e; font-weight: bold;"
+    elif status == AlertLevel.OVERRIDE:
+        # Joe Schmuck's ovrdColor yellow background (#fef9c3)
+        return "background-color: #fef08a; color: #854d0e; font-weight: bold;"
     return ""
 
 
