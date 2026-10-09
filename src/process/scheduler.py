@@ -64,11 +64,12 @@ class AutomatedScheduler:
             self.last_run_date = f"{today_str}_{current_time_str}"
             await self.trigger_scheduled_run()
 
-    async def trigger_scheduled_run(self) -> bool:
+    async def trigger_scheduled_run(self, force_email: bool = False) -> bool:
         """Executes the scheduled report pipeline (Native Python or Legacy Bash)."""
         sys_cfg = self.config_mgr.config.system
         now = datetime.now()
-        logger.info(f"Triggering scheduled report at {now.strftime('%H:%M:%S')} (Engine: {sys_cfg.reporting_engine})")
+        send_email = True if force_email else sys_cfg.schedule_auto_email
+        logger.info(f"Triggering scheduled report at {now.strftime('%H:%M:%S')} (Engine: {sys_cfg.reporting_engine}, Send Email: {send_email})")
 
         # -------------------------------------------------------------
         # 1. NATIVE PYTHON ENGINE (Default: ~9 seconds)
@@ -81,10 +82,9 @@ class AutomatedScheduler:
 
             try:
                 report_path, snapshot, email_sent, status_msg = await generator.generate_report(
-                    send_email=sys_cfg.schedule_auto_email
+                    send_email=send_email
                 )
-                status_code = snapshot.meta.highest_alert.value
-                self.last_run_status = f"SUCCESS ({status_code})" if email_sent else f"ARCHIVED ({status_code})"
+                self.last_run_status = status_msg
                 logger.info(f"Scheduled Native Report completed: {self.last_run_status} -> {report_path.name}")
                 return True
             except Exception as e:

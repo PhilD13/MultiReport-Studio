@@ -105,3 +105,46 @@ class EmailNotifier:
         except Exception as e:
             logger.error(f"Failed to send test email: {e}")
             return False, f"SMTP Error: {e}"
+    @classmethod
+    def send_report_email(cls, notif_cfg: NotificationConfig, subject: str, html_body: str) -> Tuple[bool, str]:
+        """Dispatches the compiled HTML storage report using TrueNAS SMTP settings."""
+        creds = cls._get_smtp_credentials(notif_cfg)
+        server_host = creds["server"]
+        port = creds["port"]
+        security = creds["security"]
+        user = creds["user"]
+        password = creds["password"]
+        from_email = creds["from_addr"] or user
+        to_addrs = notif_cfg.to_addresses
+
+        if not to_addrs:
+            return False, "No recipient email address configured."
+        if not server_host:
+            return False, "No outgoing SMTP server configured in /config/mail_config.json."
+
+        try:
+            msg = MIMEMultipart("alternative")
+            msg["Subject"] = subject
+            msg["From"] = f"TrueNAS Storage Monitor <{from_email}>"
+            msg["To"] = ", ".join(to_addrs)
+            msg.attach(MIMEText(html_body, "html"))
+
+            if security == "SSL" or port == 465:
+                with smtplib.SMTP_SSL(server_host, port, timeout=25) as s:
+                    if user and password:
+                        s.login(user, password)
+                    s.sendmail(from_email, to_addrs, msg.as_string())
+            else:
+                with smtplib.SMTP(server_host, port, timeout=25) as s:
+                    if security == "TLS" or port == 587:
+                        s.starttls()
+                    if user and password:
+                        s.login(user, password)
+                    s.sendmail(from_email, to_addrs, msg.as_string())
+
+            logger.info(f"Report email successfully delivered to {to_addrs}")
+            return True, f"Report emailed to {', '.join(to_addrs)}"
+
+        except Exception as e:
+            logger.error(f"Failed to send report email: {e}")
+            return False, f"SMTP Error: {e}"

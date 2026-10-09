@@ -85,53 +85,24 @@ class ReportGenerator:
         email_status = "Email dispatch disabled"
         notif_cfg = self.config_mgr.config.notifications
 
-        if send_email and notif_cfg.email_enabled:
+        # Check 'Send on Alarm Only' filter (skip healthy reports if alarm-only is enabled)
+        is_alarm_only = notif_cfg.email_on_alarm_only and snapshot.meta.highest_alert == AlertLevel.OK
+
+        if send_email and not is_alarm_only:
             log(f"[4/4] Dispatching email report to {', '.join(notif_cfg.to_addresses)}...")
-            try:
-                creds = EmailNotifier._get_smtp_credentials(notif_cfg)
-                server_host = creds["server"]
-                port = creds["port"]
-                security = creds["security"]
-                user = creds["user"]
-                password = creds["password"]
-                from_email = creds["from_addr"] or user
-
-                if not server_host:
-                    email_status = "No SMTP server configured. Skipped email."
-                    log(f"      [!] {email_status}")
-                else:
-                    import smtplib
-                    from email.mime.text import MIMEText
-                    from email.mime.multipart import MIMEMultipart
-
-                    msg = MIMEMultipart("alternative")
-                    msg["Subject"] = snapshot.meta.email_subject
-                    msg["From"] = f"{snapshot.meta.hostname} Storage Monitor <{from_email}>"
-                    msg["To"] = ", ".join(notif_cfg.to_addresses)
-                    msg.attach(MIMEText(html_content, "html"))
-
-                    if security == "SSL" or port == 465:
-                        with smtplib.SMTP_SSL(server_host, port, timeout=20) as s:
-                            if user and password:
-                                s.login(user, password)
-                            s.sendmail(from_email, notif_cfg.to_addresses, msg.as_string())
-                    else:
-                        with smtplib.SMTP(server_host, port, timeout=20) as s:
-                            if security == "TLS" or port == 587:
-                                s.starttls()
-                            if user and password:
-                                s.login(user, password)
-                            s.sendmail(from_email, notif_cfg.to_addresses, msg.as_string())
-
-                    email_sent = True
-                    email_status = f"Report successfully emailed to {', '.join(notif_cfg.to_addresses)}"
-                    log(f"      [✓] {email_status}")
-
-            except Exception as e:
-                email_status = f"SMTP dispatch failed: {e}"
-                log(f"      [!] {email_status}")
+            success, email_status = EmailNotifier.send_report_email(
+                notif_cfg,
+                subject=snapshot.meta.email_subject,
+                html_body=html_content
+            )
+            email_sent = success
+            log(f"      [{'✓' if success else '!'}] {email_status}")
+        elif is_alarm_only:
+            email_status = "Email skipped ('Send on Alarm Only' is enabled and no alarms detected)"
+            log(f"[4/4] {email_status}")
         else:
-            log("[4/4] Email dispatch skipped (run with send_email=True to deliver).")
+            email_status = "Email dispatch skipped (auto-send disabled)"
+            log(f"[4/4] {email_status}")
 
         log("============================================================")
         log(f"[✓] Native Multi-Report completed in {snapshot.meta.execution_time}")

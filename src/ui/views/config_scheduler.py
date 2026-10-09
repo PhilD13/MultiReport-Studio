@@ -209,7 +209,8 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                     async def trigger_manual_schedule():
                         run_sched_btn.props("loading")
                         ui.notify("Triggering scheduled report job...", type="info")
-                        await scheduler.trigger_scheduled_run()
+                        # force_email=True guarantees the manual test sends the email
+                        await scheduler.trigger_scheduled_run(force_email=True)
                         run_sched_btn.props(remove="loading")
                         last_run_label.set_text(f"Last Status: {scheduler.last_run_status}")
                         ui.notify(f"Scheduled run finished: {scheduler.last_run_status}", type="positive")
@@ -271,7 +272,11 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
         # SECTION 5: EMAIL DELIVERY SETTINGS
         # =========================================================
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
-            ui.label("Email Delivery Settings (sendemail.py)").classes("font-bold text-base text-slate-800 mb-2")
+            with ui.row().classes("justify-between items-center w-full mb-2"):
+                ui.label("Email Delivery Settings (sendemail.py)").classes("font-bold text-base text-slate-800")
+                ui.switch("Enable Email Notifications", value=notif.email_enabled).bind_value(
+                    notif, "email_enabled"
+                ).props("dense color=primary")
 
             with ui.row().classes("w-full gap-4 flex-wrap"):
                 ui.input(
