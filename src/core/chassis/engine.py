@@ -102,7 +102,12 @@ class ChassisEngine:
         except Exception as e:
             logger.error(f"Failed to write Disk_layout.html: {e}")
 
-    def enrich_with_telemetry(self, disks: List[DiskTelemetry], pools: List[PoolTelemetry]):
+    def enrich_with_telemetry(
+        self,
+        disks: List[DiskTelemetry],
+        pools: List[PoolTelemetry],
+        custom_drives: Optional[Dict[str, Any]] = None
+    ):
         disk_by_serial = {d.serial.strip().upper(): d for d in disks if d.serial}
         disk_by_dev = {d.name.strip(): d for d in disks if d.name}
 
@@ -125,24 +130,24 @@ class ChassisEngine:
                         slot.pool = matched.pool
 
                     # Check custom offset for reallocated sectors
-                    comp_cfg = self.config_path.parent / "master_config.json"
-                    realloc_offset = 0
-                    # Check matched disk serial against custom drives
-                    if hasattr(self, "_custom_offsets") and matched.serial in self._custom_offsets:
-                        realloc_offset = self._custom_offsets[matched.serial]
+                    offset = 0
+                    if custom_drives and matched.serial in custom_drives:
+                        override_obj = custom_drives[matched.serial]
+                        offset = getattr(override_obj, "reallocated_sectors_offset", 0)
 
-                    net_realloc = max(0, matched.reallocated_sectors - realloc_offset)
+                    net_realloc = max(0, matched.reallocated_sectors - offset)
+                    is_ack_realloc = (matched.reallocated_sectors > 0 and net_realloc == 0)
 
                     # LED Status Logic:
-                    # Red: Unacknowledged bad sectors or failing firmware
-                    # Amber: Acknowledged baseline defects, high temp, or UDMA errors
+                    # Red: Unacknowledged bad sectors, pending, uncorrectable, or media errors
+                    # Amber: Acknowledged baseline defects, high temp (>=45°C), or UDMA cable errors
                     # Green: Zero defects
                     if (net_realloc > 0 or
                         matched.current_pending_sectors > 0 or
                         matched.offline_uncorrectable > 0 or
                         (matched.media_errors or 0) > 0):
                         slot.led_color = "red"
-                    elif (matched.reallocated_sectors > 0 and net_realloc == 0) or matched.udma_crc_errors > 0 or (matched.temperature_c >= 45):
+                    elif is_ack_realloc or matched.udma_crc_errors > 0 or (matched.temperature_c >= 45):
                         slot.led_color = "amber"
                     else:
                         slot.led_color = "green"

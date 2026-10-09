@@ -156,12 +156,24 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         ui.label("Triage Status").classes("w-28 text-center")
 
                     for d in disks:
-                        has_failing_sectors = (d.reallocated_sectors > 0 or d.current_pending_sectors > 0 or d.offline_uncorrectable > 0 or (d.media_errors or 0) > 0)
-                        has_cable_or_temp_warning = (d.udma_crc_errors > 0 or d.temperature_c >= g_hdd.temp_warn)
+                        # Check custom override offset
+                        offset = 0
+                        if d.serial in config.custom_drives:
+                            offset = config.custom_drives[d.serial].reallocated_sectors_offset
 
-                        if has_failing_sectors:
+                        net_realloc = max(0, d.reallocated_sectors - offset)
+                        is_ack_realloc = (d.reallocated_sectors > 0 and net_realloc == 0)
+
+                        # Triage status logic respecting overrides:
+                        # FAILING (Red): Net reallocated sectors > 0, pending sectors, uncorrectable, or NVMe media errors
+                        # ATTENTION (Amber): Acknowledged baseline, UDMA CRC cable errors, or high temperature
+                        # HEALTHY (Green): 0 defects
+                        has_unack_defects = (net_realloc > 0 or d.current_pending_sectors > 0 or d.offline_uncorrectable > 0 or (d.media_errors or 0) > 0)
+                        has_warning = (is_ack_realloc or d.udma_crc_errors > 0 or d.temperature_c >= g_hdd.temp_warn)
+
+                        if has_unack_defects:
                             status_label, status_color = "FAILING", "negative"
-                        elif has_cable_or_temp_warning:
+                        elif has_warning:
                             status_label, status_color = "ATTENTION", "warning"
                         else:
                             status_label, status_color = "HEALTHY", "positive"
@@ -175,8 +187,18 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             temp_color = "text-red-600 font-bold" if d.temperature_c >= g_hdd.temp_crit else ("text-amber-600 font-semibold" if d.temperature_c >= g_hdd.temp_warn else "text-slate-700")
                             ui.label(f"{d.temperature_c}°C").classes(f"w-16 text-center {temp_color}")
 
-                            realloc_color = "text-red-600 font-bold" if d.reallocated_sectors > 0 else "text-slate-500"
-                            ui.label(str(d.reallocated_sectors)).classes(f"w-28 text-center {realloc_color}")
+                            # Reallocated Sectors Display (Amber if Acknowledged, Red if New/Unacknowledged)
+                            if is_ack_realloc:
+                                realloc_str = f"{d.reallocated_sectors} [Ack]"
+                                realloc_style = "text-amber-600 font-bold"
+                            elif net_realloc > 0:
+                                realloc_str = f"{d.reallocated_sectors} (+{net_realloc})" if offset > 0 else str(d.reallocated_sectors)
+                                realloc_style = "text-red-600 font-bold"
+                            else:
+                                realloc_str = "0"
+                                realloc_style = "text-slate-500"
+
+                            ui.label(realloc_str).classes(f"w-28 text-center {realloc_style}")
 
                             pending_color = "text-red-600 font-bold" if d.current_pending_sectors > 0 else "text-slate-500"
                             ui.label(str(d.current_pending_sectors)).classes(f"w-24 text-center {pending_color}")

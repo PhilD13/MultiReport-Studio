@@ -60,6 +60,10 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
             title_str = f"{bay.slot_id} — /dev/{dev_clean}" if dev_clean else f"{bay.slot_id} — (Unassigned)"
             bay_dialog_title.set_text(title_str)
             bay_dialog_body.clear()
+
+            # Find matching disk for full metrics
+            matched_d = next((d for d in disk_table.rows if d.get("serial") == bay.serial), {})
+
             with bay_dialog_body:
                 with ui.row().classes("justify-between w-full border-b py-1"):
                     ui.label("Serial Number:").classes("font-bold")
@@ -76,9 +80,25 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
                 with ui.row().classes("justify-between w-full border-b py-1"):
                     ui.label("Current Temperature:").classes("font-bold")
                     ui.label(f"{bay.temp}°C" if bay.temp is not None else "—")
-                with ui.row().classes("justify-between w-full py-1"):
-                    ui.label("Controller Address:").classes("font-bold")
-                    ui.label(bay.address or "—")
+
+                # Detailed Diagnostic Counters
+                if matched_d:
+                    with ui.row().classes("justify-between w-full border-b py-1"):
+                        ui.label("SMART Health Status:").classes("font-bold")
+                        ui.label(matched_d.get("smart_status", "UNKNOWN")).classes("font-bold")
+                    with ui.row().classes("justify-between w-full border-b py-1"):
+                        ui.label("Reallocated Sectors (05):").classes("font-bold")
+                        ui.label(str(matched_d.get("reallocated_sectors", 0)))
+                    with ui.row().classes("justify-between w-full border-b py-1"):
+                        ui.label("Current Pending (197):").classes("font-bold")
+                        ui.label(str(matched_d.get("current_pending_sectors", 0)))
+                    with ui.row().classes("justify-between w-full border-b py-1"):
+                        ui.label("Offline Uncorrectable (198):").classes("font-bold")
+                        ui.label(str(matched_d.get("offline_uncorrectable", 0)))
+                    with ui.row().classes("justify-between w-full border-b py-1"):
+                        ui.label("UDMA CRC Errors (199):").classes("font-bold")
+                        ui.label(str(matched_d.get("udma_crc_errors", 0)))
+
                 with ui.row().classes("justify-between w-full py-1"):
                     ui.label("Slot Type:").classes("font-bold")
                     ui.label(bay.slot_type.value if hasattr(bay.slot_type, "value") else str(bay.slot_type))
@@ -131,8 +151,8 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
                                 ui.label(f"Frag: {p.frag_percent}%")
                                 ui.label(f"Read: {p.read_errors} | Write: {p.write_errors} | Cksum: {p.checksum_errors}")
 
-            # 2. Render Live Visual Chassis
-            chassis_engine.enrich_with_telemetry(disks, pools)
+            # 2. Render Live Visual Chassis (with custom drive offsets)
+            chassis_engine.enrich_with_telemetry(disks, pools, config.custom_drives)
             chassis_container.clear()
             with chassis_container:
                 ChassisRenderer.render_gui_chassis(chassis_engine.config, on_bay_click=inspect_bay)
