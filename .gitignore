@@ -5,8 +5,10 @@ __pycache__/
 *.tmp
 
 # User Persistent Data & Configs (Do not commit real host configurations or credentials)
+# User Persistent Data & Configs
 config/master_config.json
 config/mail_config.json
+config/chassis_layout.json
 config/*.tmp
 
 # Generated HTML & Diagnostic Dumps
