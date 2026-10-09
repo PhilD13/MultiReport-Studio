@@ -21,28 +21,30 @@ logger = logging.getLogger("multireport.chassis.engine")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
-if Path("/config").exists() and os.access("/config", os.W_OK):
-    CHASSIS_CONFIG_FILE = Path("/config/chassis_layout.json")
-else:
-    CHASSIS_CONFIG_FILE = PROJECT_ROOT / "config" / "chassis_layout.json"
+def _resolve_chassis_paths() -> Tuple[Path, Path, Path]:
+    if Path("/config").exists() and os.access("/config", os.W_OK):
+        cfg_root = Path("/config")
+        app_root = Path("/app")
+    else:
+        cfg_root = PROJECT_ROOT / "config"
+        app_root = PROJECT_ROOT
 
-if Path("/app").exists() and os.access("/app", os.W_OK):
-    LEGACY_LAYOUT_FILE = Path("/app/legacy/disklayout_config.json")
-    DISK_LAYOUT_HTML_OUT = Path("/app/legacy/Disk_layout.html")
-    SNIPPET_HTML_OUT = Path("/app/legacy/case_email_snippet.html")
-else:
-    LEGACY_LAYOUT_FILE = PROJECT_ROOT / "legacy" / "disklayout_config.json"
-    DISK_LAYOUT_HTML_OUT = PROJECT_ROOT / "legacy" / "Disk_layout.html"
-    SNIPPET_HTML_OUT = PROJECT_ROOT / "legacy" / "case_email_snippet.html"
+    user_chassis_file = cfg_root / "user" / "chassis_layout.json"
 
+    # Backward compatibility: migrate /config/chassis_layout.json if present
+    legacy_file = cfg_root / "chassis_layout.json"
+    if not user_chassis_file.exists() and legacy_file.exists():
+        user_chassis_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.move(str(legacy_file), str(user_chassis_file))
+        except Exception:
+            pass
 
-class ChassisEngine:
-    """Manages chassis configurations, drive count recommendations, and report output."""
+    disk_layout_html = app_root / "legacy" / "Disk_layout.html"
+    snippet_html = app_root / "legacy" / "case_email_snippet.html"
+    return user_chassis_file, disk_layout_html, snippet_html
 
-    def __init__(self, config_path: Path = CHASSIS_CONFIG_FILE):
-        self.config_path = config_path
-        self.is_customized: bool = self.config_path.exists()
-        self.config: ChassisConfig = self.load_config()
+CHASSIS_CONFIG_FILE, DISK_LAYOUT_HTML_OUT, SNIPPET_HTML_OUT = _resolve_chassis_paths()
 
     @staticmethod
     def recommend_preset(disk_count: int) -> str:

@@ -1,31 +1,35 @@
-# Byte-compiled / optimized / DLL files
+# Python Bytecode & Optimization
 __pycache__/
 *.py[cod]
 *$py.class
 *.tmp
+*~
+*.kate-swp
 
-# User Persistent Data & Configs (Do not commit real host configurations or credentials)
-# User Persistent Data & Configs
-config/master_config.json
-config/mail_config.json
-config/chassis_layout.json
+# User Configuration Directory (NEVER TRACKED BY GIT)
+config/user/*
+!config/user/.gitkeep
+config/*.json
 config/*.tmp
+
+# Legacy Runtime Sandbox (Git only tracks executable scripts in legacy/)
+legacy/disklayout_config.json
+legacy/multi_report_config.txt
+legacy/Disk_layout.html
+legacy/case_email_snippet.html
+legacy/case_render.html
+legacy/*.csv
+legacy/*.log
+legacy/*.tmp
+legacy/sendemail_log/
+legacy/DS_Logs/*
+!legacy/DS_Logs/.gitkeep
 
 # Generated HTML & Diagnostic Dumps
 reports/*
 !reports/.gitkeep
 
-# Self-Test & Script Tracking Logs
-DS_Logs/*
-!DS_Logs/.gitkeep
-legacy/sendemail_log/
-legacy/*.log
-legacy/*.tmp
-legacy/*.csv
-legacy/multi_report_config.txt
-legacy/Disk_layout.html
-
-# Local Environment & Editor
+# Environment & Editors
 .env
 .venv/
 env/
@@ -33,4 +37,3 @@ venv/
 .vscode/
 .idea/
 .DS_Store
-*~

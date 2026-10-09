@@ -62,6 +62,7 @@ if [ "$1" = "call" ]; then\n\
         mail.config)\n\
             if [ -f /config/mail_config.json ]; then\n\
                 cat /config/mail_config.json\n\
+            elif [ -f /config/mail_config.json ]; then\n\
             else\n\
                 echo "{}"\n\
             fi ;;\n\

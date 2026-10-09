@@ -17,7 +17,13 @@ class EmailNotifier:
     """Direct Python SMTP dispatcher for testing and system alerts."""
 
     @classmethod
-    def _get_smtp_credentials(cls, notif_cfg: NotificationConfig) -> Dict[str, Any]:
+    def _get_mail_config_path() -> Path:
+    for p in (Path("/config/user/mail_config.json"), Path("/config/mail_config.json"), Path(__file__).resolve().parents[2] / "config" / "user" / "mail_config.json"):
+        if p.exists():
+            return p
+    return Path("/config/user/mail_config.json")
+
+MAIL_CONFIG_PATH = _get_mail_config_path()
         """Reads credentials from TrueNAS exported mail_config.json or master config."""
         if MAIL_CONFIG_PATH.exists():
             try:

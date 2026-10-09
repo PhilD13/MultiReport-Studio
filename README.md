@@ -62,7 +62,7 @@ Open an SSH terminal to your TrueNAS server, navigate to your dataset path, and 
 Inside the multireport-gui directory on your TrueNAS terminal, run this one-line command to export your TrueNAS system email credentials to the persistent config folder:
 
 ```bash
-midclt call mail.config > config/mail_config.json && chmod 600 config/mail_config.json
+mkdir -p config/user && midclt call mail.config > config/user/mail_config.json && chmod 600 config/user/mail_config.json
 ```
 This allows the container's mailer to securely route reports through your established TrueNAS SMTP server without having to re-enter passwords.
 
