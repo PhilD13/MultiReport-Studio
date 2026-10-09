@@ -31,7 +31,7 @@ hal: StorageHardwareBackend = (
     SimulatorBackend() if config.system.simulator_mode else HostSystemBackend()
 )
 
-scheduler = AutomatedScheduler(config_mgr)
+scheduler = AutomatedScheduler(config_mgr, hal)
 telemetry = TelemetryEngine(hal)
 chassis_engine = ChassisEngine()
 
@@ -63,6 +63,7 @@ def main_page():
         config_mgr.save()
         hal = SimulatorBackend() if is_sim else HostSystemBackend()
         telemetry.hal = hal
+        scheduler.hal = hal  # Keep scheduler hal in sync
 
         if banner_updater:
             banner_updater(is_sim)

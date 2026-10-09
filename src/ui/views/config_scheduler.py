@@ -199,29 +199,53 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
         # SECTION 4: MULTI-REPORT AUTOMATED SCHEDULE ENGINE
         # =========================================================
         with ui.card().classes("w-full p-4 bg-blue-50 border border-blue-200 shadow-sm"):
-            with ui.row().classes("justify-between items-center w-full"):
-                with ui.column():
+            with ui.row().classes("justify-between items-center w-full flex-wrap gap-2"):
+                with ui.column().classes("gap-0"):
                     ui.label("Automated Multi-Report Schedule Engine").classes("font-bold text-blue-900 text-base")
                     countdown_label = ui.label(f"Next Run: {scheduler.get_next_run_display()}").classes("text-sm text-blue-700")
-                ui.badge(sys_cfg.schedule_mode.upper(), color="blue-9").props("text-color=white text-sm")
+                    last_run_label = ui.label(f"Last Status: {scheduler.last_run_status}").classes("text-xs text-blue-800 font-semibold mt-1")
+
+                with ui.row().classes("items-center gap-2"):
+                    async def trigger_manual_schedule():
+                        run_sched_btn.props("loading")
+                        ui.notify("Triggering scheduled report job...", type="info")
+                        await scheduler.trigger_scheduled_run()
+                        run_sched_btn.props(remove="loading")
+                        last_run_label.set_text(f"Last Status: {scheduler.last_run_status}")
+                        ui.notify(f"Scheduled run finished: {scheduler.last_run_status}", type="positive")
+
+                    run_sched_btn = ui.button(
+                        "Run Scheduled Job Now",
+                        icon="play_arrow",
+                        on_click=trigger_manual_schedule
+                    ).props("dense color=primary text-xs")
+
+                    engine_badge_text = "NATIVE ENGINE (~9s)" if sys_cfg.reporting_engine == "native" else "LEGACY BASH (~7m)"
+                    ui.badge(engine_badge_text, color="green-8" if sys_cfg.reporting_engine == "native" else "blue-8").props("text-color=white text-xs")
 
             ui.timer(1.0, lambda: countdown_label.set_text(f"Next Run: {scheduler.get_next_run_display()}"))
 
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
-            ui.label("Multi-Report Schedule Triggers").classes("font-bold text-base text-slate-800 mb-2")
+            ui.label("Multi-Report Schedule Triggers & Engine").classes("font-bold text-base text-slate-800 mb-2")
 
             with ui.row().classes("items-center gap-6 w-full flex-wrap"):
+                ui.select(
+                    options={"native": "Native Python Engine (Fast ~9s)", "legacy": "Legacy Bash Script (~7m)"},
+                    label="Execution Engine",
+                    value=sys_cfg.reporting_engine
+                ).bind_value(sys_cfg, "reporting_engine").classes("w-72").props("dense outlined")
+
                 ui.select(
                     options=["Daily", "Weekly", "Disabled"],
                     label="Frequency Mode",
                     value=sys_cfg.schedule_mode
-                ).bind_value(sys_cfg, "schedule_mode").classes("w-48").props("dense outlined")
+                ).bind_value(sys_cfg, "schedule_mode").classes("w-44").props("dense outlined")
 
                 ui.input(
                     label="Execution Time (24h HH:MM)",
                     placeholder="08:00",
                     value=sys_cfg.schedule_time
-                ).bind_value(sys_cfg, "schedule_time").classes("w-48").props("dense outlined")
+                ).bind_value(sys_cfg, "schedule_time").classes("w-44").props("dense outlined")
 
                 ui.switch("Auto-Send Email on Schedule", value=sys_cfg.schedule_auto_email).bind_value(
                     sys_cfg, "schedule_auto_email"

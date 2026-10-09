@@ -4,16 +4,18 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from src.config.manager import ConfigManager
+from src.hal.base import StorageHardwareBackend
 from src.process.supervisor import supervisor, TaskState
 
 logger = logging.getLogger("multireport.scheduler")
 
 
 class AutomatedScheduler:
-    """Background asyncio scheduler running inside the container."""
+    """Background asyncio scheduler orchestrating native report generation and email delivery."""
 
-    def __init__(self, config_mgr: ConfigManager):
+    def __init__(self, config_mgr: ConfigManager, hal: StorageHardwareBackend):
         self.config_mgr = config_mgr
+        self.hal = hal
         self.last_run_date: Optional[str] = None
         self.last_run_status: str = "Never"
         self._running: bool = False
@@ -44,12 +46,8 @@ class AutomatedScheduler:
         current_time_str = now.strftime("%H:%M")
         current_dow_str = str(now.isoweekday())  # 1 = Mon, 7 = Sun
 
-        # Don't trigger twice in the same minute/day
+        # Prevent duplicate execution within the same minute
         if self.last_run_date == f"{today_str}_{current_time_str}":
-            return
-
-        # Check if another task is already active
-        if supervisor.state == TaskState.RUNNING:
             return
 
         should_trigger = False
@@ -64,19 +62,56 @@ class AutomatedScheduler:
 
         if should_trigger:
             self.last_run_date = f"{today_str}_{current_time_str}"
-            logger.info(f"Triggering scheduled execution of multi_report.sh at {current_time_str}")
+            await self.trigger_scheduled_run()
+
+    async def trigger_scheduled_run(self) -> bool:
+        """Executes the scheduled report pipeline (Native Python or Legacy Bash)."""
+        sys_cfg = self.config_mgr.config.system
+        now = datetime.now()
+        logger.info(f"Triggering scheduled report at {now.strftime('%H:%M:%S')} (Engine: {sys_cfg.reporting_engine})")
+
+        # -------------------------------------------------------------
+        # 1. NATIVE PYTHON ENGINE (Default: ~9 seconds)
+        # -------------------------------------------------------------
+        if sys_cfg.reporting_engine == "native":
+            from src.core.reporting.generator import ReportGenerator
+
+            generator = ReportGenerator(self.config_mgr, self.hal)
+            self.last_run_status = "Running (Native)"
+
+            try:
+                report_path, snapshot, email_sent, status_msg = await generator.generate_report(
+                    send_email=sys_cfg.schedule_auto_email
+                )
+                status_code = snapshot.meta.highest_alert.value
+                self.last_run_status = f"SUCCESS ({status_code})" if email_sent else f"ARCHIVED ({status_code})"
+                logger.info(f"Scheduled Native Report completed: {self.last_run_status} -> {report_path.name}")
+                return True
+            except Exception as e:
+                self.last_run_status = f"FAILED: {e}"
+                logger.error(f"Scheduled Native Report error: {e}")
+                return False
+
+        # -------------------------------------------------------------
+        # 2. LEGACY BASH ENGINE (Fallback: ~7 minutes)
+        # -------------------------------------------------------------
+        else:
+            if supervisor.state == TaskState.RUNNING:
+                self.last_run_status = "Skipped (Task Busy)"
+                return False
 
             cmd = ["bash", "/app/legacy/multi_report.sh"]
             env = self.config_mgr.export_legacy_environment()
 
             started = await supervisor.run_task(
-                task_name="Scheduled multi_report.sh",
+                task_name="Scheduled multi_report.sh (Legacy)",
                 cmd=cmd,
                 env=env,
                 cwd="/app/legacy",
                 is_simulated=sys_cfg.simulator_mode
             )
-            self.last_run_status = "Running" if started else "Skipped (Busy)"
+            self.last_run_status = "Running (Legacy)" if started else "Skipped (Busy)"
+            return started
 
     def get_next_run_display(self) -> str:
         """Computes a human-readable countdown string to the next scheduled run."""
@@ -92,7 +127,6 @@ class AutomatedScheduler:
 
             candidates = []
             if sys_cfg.schedule_mode == "Daily":
-                # Check today and tomorrow
                 for day_offset in range(2):
                     target_dt = (now + timedelta(days=day_offset)).replace(
                         hour=target_hour, minute=target_minute, second=0, microsecond=0
@@ -102,7 +136,6 @@ class AutomatedScheduler:
                         break
 
             elif sys_cfg.schedule_mode == "Weekly":
-                # Check next 7 days for matching DOW
                 for day_offset in range(1, 8):
                     target_dt = (now + timedelta(days=day_offset)).replace(
                         hour=target_hour, minute=target_minute, second=0, microsecond=0

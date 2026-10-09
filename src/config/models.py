@@ -8,8 +8,9 @@ class SystemConfig(BaseModel):
     telemetry_poll_interval_seconds: int = 3
     report_output_directory: str = "/reports"
     lock_file_path: str = "/tmp/multi_report.lock"
-    host_display_name: str = "neo"
-    theme: str = "auto"  # "dark", "light", or "auto"
+    host_display_name: str = "TrueNAS"
+    theme: str = "light"
+    reporting_engine: str = "native"     # "native" (fast ~9s) or "legacy" (multi_report.sh ~7m)
     schedule_mode: str = "Daily"
     schedule_time: str = "08:00"
     schedule_days: List[str] = Field(default_factory=lambda: ["1", "2", "3", "4", "5", "6", "7"])
