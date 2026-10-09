@@ -10,24 +10,35 @@ from typing import Tuple, Dict, Any
 from src.config.models import NotificationConfig
 
 logger = logging.getLogger("multireport.notifications")
-MAIL_CONFIG_PATH = Path("/config/mail_config.json")
+
+
+def _get_mail_config_path() -> Path:
+    """Finds TrueNAS exported mail settings across user_config and container mounts."""
+    search_paths = (
+        Path("/config/user/mail_config.json"),
+        Path("/config/mail_config.json"),
+        Path(__file__).resolve().parents[2] / "config" / "user" / "mail_config.json",
+        Path(__file__).resolve().parents[2] / "config" / "mail_config.json",
+    )
+    for p in search_paths:
+        if p.exists():
+            return p
+    return Path("/config/user/mail_config.json")
+
+
+MAIL_CONFIG_PATH = _get_mail_config_path()
 
 
 class EmailNotifier:
     """Direct Python SMTP dispatcher for testing and system alerts."""
 
     @classmethod
-    def _get_mail_config_path() -> Path:
-    for p in (Path("/config/user/mail_config.json"), Path("/config/mail_config.json"), Path(__file__).resolve().parents[2] / "config" / "user" / "mail_config.json"):
-        if p.exists():
-            return p
-    return Path("/config/user/mail_config.json")
-
-MAIL_CONFIG_PATH = _get_mail_config_path()
+    def _get_smtp_credentials(cls, notif_cfg: NotificationConfig) -> Dict[str, Any]:
         """Reads credentials from TrueNAS exported mail_config.json or master config."""
-        if MAIL_CONFIG_PATH.exists():
+        mail_file = _get_mail_config_path()
+        if mail_file.exists():
             try:
-                with open(MAIL_CONFIG_PATH, "r", encoding="utf-8") as f:
+                with open(mail_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     return {
                         "server": data.get("outgoingserver", ""),
@@ -38,7 +49,7 @@ MAIL_CONFIG_PATH = _get_mail_config_path()
                         "from_addr": data.get("fromemail", notif_cfg.from_address),
                     }
             except Exception as e:
-                logger.warning(f"Could not read {MAIL_CONFIG_PATH}: {e}")
+                logger.warning(f"Could not read {mail_file}: {e}")
 
         return {
             "server": notif_cfg.smtp_server,
@@ -65,7 +76,7 @@ MAIL_CONFIG_PATH = _get_mail_config_path()
             return False, "No recipient email address configured."
 
         if not server_host:
-            return False, "No outgoing SMTP server configured. Export via 'midclt call mail.config > config/mail_config.json'."
+            return False, "No outgoing SMTP server configured. Export via 'midclt call mail.config > config/user/mail_config.json'."
 
         try:
             msg = MIMEMultipart("alternative")
@@ -85,7 +96,7 @@ MAIL_CONFIG_PATH = _get_mail_config_path()
                         <tr><td style="padding: 6px; font-weight: bold;">Sender:</td><td style="padding: 6px;">{from_email}</td></tr>
                         <tr><td style="padding: 6px; font-weight: bold;">Recipients:</td><td style="padding: 6px;">{', '.join(to_addrs)}</td></tr>
                     </table>
-                    <p style="margin-top: 20px; font-size: 12px; color: #64748b;">Dispatched by multireport-gui v4.0</p>
+                    <p style="margin-top: 20px; font-size: 12px; color: #64748b;">Dispatched by multireport-gui v5.0 Native</p>
                 </div>
             </body>
             </html>
@@ -111,6 +122,7 @@ MAIL_CONFIG_PATH = _get_mail_config_path()
         except Exception as e:
             logger.error(f"Failed to send test email: {e}")
             return False, f"SMTP Error: {e}"
+
     @classmethod
     def send_report_email(cls, notif_cfg: NotificationConfig, subject: str, html_body: str) -> Tuple[bool, str]:
         """Dispatches the compiled HTML storage report using TrueNAS SMTP settings."""
@@ -126,7 +138,7 @@ MAIL_CONFIG_PATH = _get_mail_config_path()
         if not to_addrs:
             return False, "No recipient email address configured."
         if not server_host:
-            return False, "No outgoing SMTP server configured in /config/mail_config.json."
+            return False, "No outgoing SMTP server configured in /config/user/mail_config.json."
 
         try:
             msg = MIMEMultipart("alternative")
