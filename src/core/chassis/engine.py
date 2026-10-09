@@ -1,10 +1,12 @@
 import os
 import sys
 import json
+import shutil
 import logging
 from pathlib import Path
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 
+# Ensure project root is in sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from src.core.chassis.models import (
@@ -20,6 +22,7 @@ from src.hal.base import DiskTelemetry, PoolTelemetry
 logger = logging.getLogger("multireport.chassis.engine")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
 
 def _resolve_chassis_paths() -> Tuple[Path, Path, Path]:
     if Path("/config").exists() and os.access("/config", os.W_OK):
@@ -44,7 +47,17 @@ def _resolve_chassis_paths() -> Tuple[Path, Path, Path]:
     snippet_html = app_root / "legacy" / "case_email_snippet.html"
     return user_chassis_file, disk_layout_html, snippet_html
 
+
 CHASSIS_CONFIG_FILE, DISK_LAYOUT_HTML_OUT, SNIPPET_HTML_OUT = _resolve_chassis_paths()
+
+
+class ChassisEngine:
+    """Manages chassis configurations, drive count recommendations, and report output."""
+
+    def __init__(self, config_path: Path = CHASSIS_CONFIG_FILE):
+        self.config_path = config_path
+        self.is_customized: bool = self.config_path.exists()
+        self.config: ChassisConfig = self.load_config()
 
     @staticmethod
     def recommend_preset(disk_count: int) -> str:
@@ -69,12 +82,7 @@ CHASSIS_CONFIG_FILE, DISK_LAYOUT_HTML_OUT, SNIPPET_HTML_OUT = _resolve_chassis_p
             except Exception as e:
                 logger.error(f"Failed to load {self.config_path}: {e}")
 
-        migrated = self._migrate_from_legacy()
-        if migrated:
-            self.save_config(migrated)
-            return migrated
-
-        # Return empty chassis on fresh system until user confirms layout
+        # Start unconfigured on a fresh server so the user can accept a recommendation
         return ChassisConfig(name="Storage Server", rack_location="", compartments=[])
 
     def save_config(self, cfg: Optional[ChassisConfig] = None):
@@ -108,7 +116,7 @@ CHASSIS_CONFIG_FILE, DISK_LAYOUT_HTML_OUT, SNIPPET_HTML_OUT = _resolve_chassis_p
         self,
         disks: List[DiskTelemetry],
         pools: List[PoolTelemetry],
-        custom_drives: Optional[Dict[str, Any]] = None
+        custom_drives: Optional[Dict[str, Any]] = None,
     ):
         disk_by_serial = {d.serial.strip().upper(): d for d in disks if d.serial}
         disk_by_dev = {d.name.strip(): d for d in disks if d.name}
@@ -144,10 +152,12 @@ CHASSIS_CONFIG_FILE, DISK_LAYOUT_HTML_OUT, SNIPPET_HTML_OUT = _resolve_chassis_p
                     # Red: Unacknowledged bad sectors, pending, uncorrectable, or media errors
                     # Amber: Acknowledged baseline defects, high temp (>=45°C), or UDMA cable errors
                     # Green: Zero defects
-                    if (net_realloc > 0 or
-                        matched.current_pending_sectors > 0 or
-                        matched.offline_uncorrectable > 0 or
-                        (matched.media_errors or 0) > 0):
+                    if (
+                        net_realloc > 0
+                        or matched.current_pending_sectors > 0
+                        or matched.offline_uncorrectable > 0
+                        or (matched.media_errors or 0) > 0
+                    ):
                         slot.led_color = "red"
                     elif is_ack_realloc or matched.udma_crc_errors > 0 or (matched.temperature_c >= 45):
                         slot.led_color = "amber"
@@ -156,52 +166,3 @@ CHASSIS_CONFIG_FILE, DISK_LAYOUT_HTML_OUT, SNIPPET_HTML_OUT = _resolve_chassis_p
                 else:
                     if not slot.serial and not slot.device_path:
                         slot.led_color = "grey"
-
-    def _migrate_from_legacy(self) -> Optional[ChassisConfig]:
-        if not LEGACY_LAYOUT_FILE.exists():
-            return None
-        try:
-            with open(LEGACY_LAYOUT_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-
-            bays_list = data.get("bays", [])
-            occupied_bays = [b for b in bays_list if b.get("serial") or b.get("drive_id")]
-            if not occupied_bays:
-                return None
-
-            chassis = ChassisPresets.supermicro_12_4_2(
-                name=data.get("case", {}).get("name", "Supermicro Case"),
-                rack="Rack 01"
-            )
-
-            slot_mapping = {}
-            for i in range(1, 13):
-                slot_mapping[str(i + 4)] = ("front", i - 1)
-            for i in range(1, 5):
-                slot_mapping[str(i + 20)] = ("top", i - 1)
-            slot_mapping["29"] = ("rear", 0)
-            slot_mapping["30"] = ("rear", 1)
-
-            for b in occupied_bays:
-                old_slot = str(b.get("slot"))
-                if old_slot in slot_mapping:
-                    comp_id, slot_idx = slot_mapping[old_slot]
-                    comp = next((c for c in chassis.compartments if c.id == comp_id), None)
-                    if comp and slot_idx < len(comp.slots):
-                        target_slot = comp.slots[slot_idx]
-                        target_slot.device_path = f"/dev/{b.get('drive_id')}" if b.get('drive_id') else ""
-                        target_slot.serial = b.get("serial", "")
-                        target_slot.model = b.get("model", "")
-                        target_slot.capacity = b.get("capacity", "")
-                        target_slot.pool = b.get("pool", "")
-                        target_slot.address = b.get("address", "")
-                        if b.get("drive_temp"):
-                            try:
-                                target_slot.temp = int(b.get("drive_temp"))
-                            except ValueError:
-                                pass
-                        target_slot.led_color = b.get("drive_color", "green")
-
-            return chassis
-        except Exception:
-            return None
