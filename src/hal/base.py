@@ -7,13 +7,14 @@ class DiskTelemetry(BaseModel):
     name: str              # e.g. sda, nvme0n1
     device_path: str       # e.g. /dev/sda
     serial: str            # e.g. 2F4920060284
-    model: str             # e.g. ADATA SP550
+    model: str             # e.g. ST8000NM0045
     drive_type: str        # HDD, SSD, NVME
-    pool: str = ""         # Active ZFS pool (e.g. "Pool1", "Pool2", "boot-pool")
+    interface_type: str = "SATA"  # SAS, SATA, NVME, USB
+    pool: str = ""         # Active ZFS pool (e.g. "Pool1", "boot-pool")
     capacity_bytes: int
     capacity_human: str
     temperature_c: int
-    smart_status: str      # PASSED, FAILED, UNKNOWN
+    smart_status: str
     reallocated_sectors: int = 0
     current_pending_sectors: int = 0
     offline_uncorrectable: int = 0

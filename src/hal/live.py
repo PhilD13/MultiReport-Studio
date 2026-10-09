@@ -23,14 +23,9 @@ class HostSystemBackend(StorageHardwareBackend):
         return None
 
     async def _get_disk_pool_map(self) -> Dict[str, str]:
-        """
-        Discovers which physical disk belongs to which ZFS pool.
-        Inspects ZFS partition membership via lsblk and zpool status.
-        Returns: { 'sda': 'Pool1', 'sdb': 'Pool1', 'sdn': 'boot-pool', ... }
-        """
+        """Maps physical disk names to ZFS pool names via lsblk and zpool status."""
         mapping: Dict[str, str] = {}
         try:
-            # Query all partitions with FSTYPE="zfs_member"
             proc = await asyncio.create_subprocess_exec(
                 "lsblk", "-b", "-n", "-o", "PKNAME,KNAME,LABEL,FSTYPE",
                 stdout=asyncio.subprocess.PIPE,
@@ -47,7 +42,6 @@ class HostSystemBackend(StorageHardwareBackend):
         except Exception as e:
             logger.error(f"Error querying disk pool mapping via lsblk: {e}")
 
-        # Fallback: cross-reference with zpool status
         zpool_bin = self._zpool_bin or self._find_binary("zpool")
         if zpool_bin:
             try:
@@ -66,7 +60,6 @@ class HostSystemBackend(StorageHardwareBackend):
                         tokens = stripped.split()
                         if tokens:
                             dev_name = tokens[0].replace("/dev/", "")
-                            # Strip partition numbers (e.g. sda2 -> sda, nvme0n1p2 -> nvme0n1)
                             disk_base = dev_name.rstrip("0123456789").rstrip("p")
                             if disk_base and disk_base not in mapping:
                                 mapping[disk_base] = current_pool
@@ -103,12 +96,12 @@ class HostSystemBackend(StorageHardwareBackend):
                 model = dev.get("model") or "Generic Device"
                 size = int(dev.get("size") or 0)
                 is_rotational = dev.get("rota", True)
-                transport = dev.get("tran", "")
+                transport = (dev.get("tran") or "").lower()
 
                 drive_type = "NVME" if "nvme" in name or transport == "nvme" else ("HDD" if is_rotational else "SSD")
                 assigned_pool = pool_map.get(name, "")
 
-                # Detailed SMART queries
+                # Detailed smartctl JSON query
                 smart_data = await self.get_raw_smart(path)
                 smart_passed = smart_data.get("smart_status", {}).get("passed", True)
                 temp = smart_data.get("temperature", {}).get("current", 0)
@@ -122,39 +115,74 @@ class HostSystemBackend(StorageHardwareBackend):
                 crit_warn = False
                 wear_rem = None
 
-                # 1. ATA / SATA Attributes
-                ata_table = smart_data.get("ata_smart_attributes", {}).get("table", [])
-                for attr in ata_table:
-                    attr_id = attr.get("id")
-                    raw_val = attr.get("raw", {}).get("value", 0)
-                    if attr_id == 5:
-                        reallocated = raw_val
-                    elif attr_id == 9:
-                        poh = raw_val
-                    elif attr_id == 197:
-                        pending = raw_val
-                    elif attr_id == 198:
-                        uncorrectable = raw_val
-                    elif attr_id == 199:
-                        udma_crc = raw_val
-                    elif attr_id in (177, 231, 233):
-                        wear_rem = attr.get("value", 100)
+                # Detect SCSI / SAS protocol vs ATA vs NVMe
+                protocol = smart_data.get("device", {}).get("protocol", "").upper()
+                is_scsi = (protocol == "SCSI" or transport == "sas")
 
-                # 2. NVMe Health Log
-                nvme_log = smart_data.get("nvme_smart_health_information_log", {})
-                if nvme_log:
-                    media_err = nvme_log.get("media_errors", 0)
-                    crit_warn = nvme_log.get("critical_warning", 0) > 0
-                    poh = nvme_log.get("power_on_hours", 0)
-                    used_pct = nvme_log.get("percentage_used", 0)
-                    wear_rem = max(0, 100 - used_pct)
-                    if not temp:
-                        temp = nvme_log.get("temperature", 0)
+                if "nvme" in name or transport == "nvme":
+                    interface_type = "NVME"
+                elif is_scsi:
+                    interface_type = "SAS"
+                elif transport == "usb":
+                    interface_type = "USB"
+                else:
+                    interface_type = "SATA"
 
-                # 3. SAS / SCSI Devices
-                scsi_defects = smart_data.get("scsi_grown_defect_list")
-                if scsi_defects is not None:
-                    reallocated = int(scsi_defects)
+                # ---------------------------------------------------------
+                # 1. ATA / SATA Specific Attributes
+                # ---------------------------------------------------------
+                if not is_scsi and interface_type != "NVME":
+                    ata_table = smart_data.get("ata_smart_attributes", {}).get("table", [])
+                    for attr in ata_table:
+                        attr_id = attr.get("id")
+                        raw_val = attr.get("raw", {}).get("value", 0)
+                        if attr_id == 5:
+                            reallocated = raw_val
+                        elif attr_id == 9:
+                            poh = raw_val
+                        elif attr_id == 197:
+                            pending = raw_val
+                        elif attr_id == 198:
+                            uncorrectable = raw_val
+                        elif attr_id == 199:
+                            udma_crc = raw_val
+                        elif attr_id in (177, 231, 233):
+                            wear_rem = attr.get("value", 100)
+
+                # ---------------------------------------------------------
+                # 2. SAS / SCSI Log Page Telemetry (Seagate Enterprise SAS)
+                # ---------------------------------------------------------
+                elif is_scsi:
+                    # SCSI Grown Defect List (Reallocated Sectors)
+                    scsi_defects = smart_data.get("scsi_grown_defect_list")
+                    if scsi_defects is not None:
+                        reallocated = int(scsi_defects)
+
+                    # SCSI Error Counter Log (Read, Write, and Verify uncorrected errors)
+                    scsi_errors = smart_data.get("scsi_error_counter_log", {})
+                    if scsi_errors:
+                        read_uncorr = scsi_errors.get("read", {}).get("total_uncorrected_errors", 0)
+                        write_uncorr = scsi_errors.get("write", {}).get("total_uncorrected_errors", 0)
+                        verify_uncorr = scsi_errors.get("verify", {}).get("total_uncorrected_errors", 0)
+                        uncorrectable = read_uncorr + write_uncorr + verify_uncorr
+
+                # ---------------------------------------------------------
+                # 3. NVMe Health Log Telemetry
+                # ---------------------------------------------------------
+                elif interface_type == "NVME":
+                    nvme_log = smart_data.get("nvme_smart_health_information_log", {})
+                    if nvme_log:
+                        media_err = nvme_log.get("media_errors", 0)
+                        crit_warn = nvme_log.get("critical_warning", 0) > 0
+                        poh = nvme_log.get("power_on_hours", 0)
+                        used_pct = nvme_log.get("percentage_used", 0)
+                        wear_rem = max(0, 100 - used_pct)
+                        if not temp:
+                            temp = nvme_log.get("temperature", 0)
+
+                # Normalized power_on_hours across all protocols
+                if not poh:
+                    poh = smart_data.get("power_on_time", {}).get("hours", 0)
 
                 disks.append(
                     DiskTelemetry(
@@ -163,6 +191,7 @@ class HostSystemBackend(StorageHardwareBackend):
                         serial=serial.strip(),
                         model=model.strip(),
                         drive_type=drive_type,
+                        interface_type=interface_type,
                         pool=assigned_pool,
                         capacity_bytes=size,
                         capacity_human=f"{round(size / (1024**3), 1)} GB",
@@ -200,7 +229,7 @@ class HostSystemBackend(StorageHardwareBackend):
             if proc.returncode != 0:
                 return pools
 
-            for line in stdout.decode("utf-8").strip().split("\n"):
+            for line in stdout.decode("utf-8").strip().splitlines():
                 if not line:
                     continue
                 parts = line.split("\t")

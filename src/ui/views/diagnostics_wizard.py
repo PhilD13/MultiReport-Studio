@@ -143,11 +143,12 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         ui.label("Polling disk hardware metrics...").classes("text-sm text-slate-500 italic p-3")
                         return
 
+                    # Table Header
                     with ui.row().classes("w-full items-center justify-between bg-slate-100 p-2 font-bold text-xs text-slate-700 border-b"):
                         ui.label("Device").classes("w-20")
                         ui.label("Serial").classes("w-36")
                         ui.label("Model").classes("flex-1 min-w-[160px]")
-                        ui.label("Type").classes("w-14 text-center")
+                        ui.label("Type").classes("w-24 text-center")
                         ui.label("Temp").classes("w-16 text-center")
                         ui.label("Realloc Sect (05)").classes("w-28 text-center")
                         ui.label("Pending (197)").classes("w-24 text-center")
@@ -165,7 +166,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         is_ack_realloc = (d.reallocated_sectors > 0 and net_realloc == 0)
 
                         # Triage status logic respecting overrides:
-                        # FAILING (Red): Net reallocated sectors > 0, pending sectors, uncorrectable, or NVMe media errors
+                        # FAILING (Red): Net reallocated > 0, pending sectors, uncorrectable, or NVMe media errors
                         # ATTENTION (Amber): Acknowledged baseline, UDMA CRC cable errors, or high temperature
                         # HEALTHY (Green): 0 defects
                         has_unack_defects = (net_realloc > 0 or d.current_pending_sectors > 0 or d.offline_uncorrectable > 0 or (d.media_errors or 0) > 0)
@@ -178,16 +179,21 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         else:
                             status_label, status_color = "HEALTHY", "positive"
 
+                        # Protocol & Transport Detection
+                        is_sas = getattr(d, "interface_type", "") == "SAS"
+                        type_badge = f"{d.drive_type} ({d.interface_type})" if getattr(d, "interface_type", "") else d.drive_type
+
                         with ui.row().classes("w-full items-center justify-between py-2 px-2 border-b border-slate-100 text-xs hover:bg-slate-50 transition-colors"):
                             ui.label(f"/dev/{d.name}").classes("w-20 font-bold text-slate-800")
                             ui.label(d.serial).classes("w-36 font-mono text-slate-600")
                             ui.label(d.model).classes("flex-1 min-w-[160px] text-slate-700 truncate")
-                            ui.badge(d.drive_type, color="slate").classes("w-14 text-center").props("text-color=white")
+                            ui.badge(type_badge, color="indigo-9" if is_sas else "slate").classes("w-24 text-center").props("text-color=white text-[10px]")
 
+                            # Temperature
                             temp_color = "text-red-600 font-bold" if d.temperature_c >= g_hdd.temp_crit else ("text-amber-600 font-semibold" if d.temperature_c >= g_hdd.temp_warn else "text-slate-700")
                             ui.label(f"{d.temperature_c}°C").classes(f"w-16 text-center {temp_color}")
 
-                            # Reallocated Sectors Display (Amber if Acknowledged, Red if New/Unacknowledged)
+                            # Reallocated Sectors (ATA Attribute 05 or SCSI Grown Defect List)
                             if is_ack_realloc:
                                 realloc_str = f"{d.reallocated_sectors} [Ack]"
                                 realloc_style = "text-amber-600 font-bold"
@@ -200,15 +206,25 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
 
                             ui.label(realloc_str).classes(f"w-28 text-center {realloc_style}")
 
-                            pending_color = "text-red-600 font-bold" if d.current_pending_sectors > 0 else "text-slate-500"
-                            ui.label(str(d.current_pending_sectors)).classes(f"w-24 text-center {pending_color}")
+                            # Pending Sectors (ATA-only register; SAS manages pending sectors internally in firmware)
+                            if is_sas:
+                                ui.label("—").classes("w-24 text-center text-slate-400 italic").tooltip("Pending register is ATA-specific (SAS firmware managed)")
+                            else:
+                                pending_color = "text-red-600 font-bold" if d.current_pending_sectors > 0 else "text-slate-500"
+                                ui.label(str(d.current_pending_sectors)).classes(f"w-24 text-center {pending_color}")
 
+                            # Uncorrected Errors (ATA 198 or SCSI Error Counter Log)
                             uncorr_color = "text-red-600 font-bold" if d.offline_uncorrectable > 0 else "text-slate-500"
                             ui.label(str(d.offline_uncorrectable)).classes(f"w-24 text-center {uncorr_color}")
 
-                            udma_color = "text-amber-600 font-semibold" if d.udma_crc_errors > 0 else "text-slate-500"
-                            ui.label(str(d.udma_crc_errors)).classes(f"w-24 text-center {udma_color}")
+                            # UDMA CRC Errors (ATA-only; SAS uses serial PHY links)
+                            if is_sas:
+                                ui.label("—").classes("w-24 text-center text-slate-400 italic").tooltip("UDMA CRC is ATA-specific (SAS uses PHY links)")
+                            else:
+                                udma_color = "text-amber-600 font-semibold" if d.udma_crc_errors > 0 else "text-slate-500"
+                                ui.label(str(d.udma_crc_errors)).classes(f"w-24 text-center {udma_color}")
 
+                            # Triage Status Badge
                             with ui.row().classes("w-28 justify-center"):
                                 ui.badge(status_label, color=status_color).props("text-color=white text-xs")
 
