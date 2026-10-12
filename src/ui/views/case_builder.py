@@ -48,58 +48,26 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
                         disks = await hal.get_disks()
                         pools = await hal.get_zpools()
 
-                        # 1. Scrape hardware controllers
+                        # 1. Scrape hardware controllers and motherboard ports
                         lsi_slots, hba_serials = ChassisLocator.scan_lsi_controllers()
-                        if not lsi_slots:
-                            lsi_slots = ChassisLocator.scan_sysfs_scsi_fallback()
-                            hba_serials = {s.serial for s in lsi_slots}
                         onboard_slots = ChassisLocator.scan_motherboard_direct_drives(hba_serials)
-                        all_live = lsi_slots + onboard_slots
 
                         auto_btn.props(remove="loading")
 
-                        if not all_live:
+                        if not lsi_slots and not onboard_slots:
                             ui.notify("No hardware controllers or backplane slots could be detected.", type="warning")
                             return
 
-                        # 2. If user ALREADY has compartments, map drives into existing slots
+                        # 2. If user ALREADY has a preset applied (e.g. 12+4+2 or 36-bay), preserve it and auto-populate
                         if chassis_engine.config.compartments:
-                            mapped_count = 0
-                            disk_map = {d.serial.strip().upper(): d for d in disks if d.serial}
-
-                            live_by_slot_num = {s.slot_raw: s for s in lsi_slots}
-
-                            for comp in chassis_engine.config.compartments:
-                                for slot in comp.slots:
-                                    m_num = re.search(r'\d+', slot.slot_id)
-                                    slot_int = int(m_num.group(0)) if m_num else None
-
-                                    matched_live = None
-                                    if comp.id == "front" and slot_int is not None and slot_int in live_by_slot_num:
-                                        matched_live = live_by_slot_num[slot_int]
-                                    elif comp.is_internal or comp.id in ("rear", "boot", "onboard"):
-                                        for ob in onboard_slots:
-                                            if ob.serial and ob.serial.strip().upper() not in [s.serial for s in comp.slots if s.serial]:
-                                                matched_live = ob
-                                                break
-
-                                    if matched_live:
-                                        slot.serial = matched_live.serial
-                                        slot.model = matched_live.model
-                                        d_info = disk_map.get(matched_live.serial.strip().upper())
-                                        if d_info:
-                                            slot.device_path = d_info.device_path
-                                            slot.capacity = d_info.capacity_human
-                                            slot.pool = d_info.pool
-                                            slot.temp = d_info.temperature_c if d_info.temperature_c > 0 else None
-                                        mapped_count += 1
-
+                            count = ChassisLocator.populate_chassis_with_hardware(
+                                chassis_engine.config, lsi_slots, onboard_slots, disks
+                            )
                             chassis_engine.save_config()
-                            ui.notify(f"Auto-mapped {mapped_count} physical drives into your active chassis layout!", type="positive")
+                            ui.notify(f"Auto-mapped {count} physical drives into your active chassis layout!", type="positive")
                             render_editor.refresh()
-
                         else:
-                            # Fresh system without preset: generate layout from hardware
+                            # Auto-detect and generate matching preset
                             new_cfg, msg = ChassisLocator.auto_detect_chassis(disks, pools)
                             if new_cfg:
                                 new_cfg.name = config.name or new_cfg.name
