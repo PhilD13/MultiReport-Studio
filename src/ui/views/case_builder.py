@@ -12,11 +12,15 @@ from src.core.chassis import (
     SlotType,
     ChassisRenderer,
     BaySlot,
+    ChassisLocator,
 )
+from src.core.chassis.drift import ChassisDriftAuditor, ChassisDriftSummary
 
 
 def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBackend, chassis_engine: ChassisEngine):
     config = chassis_engine.config
+
+    drift_state = {"summary": None, "live_slots": []}
 
     preset_map = {
         "Supermicro 36-Bay 4U (24 Front + 12 Rear)": ChassisPresets.supermicro_36bay_4u,
@@ -30,7 +34,7 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
 
     with ui.column().classes("w-full gap-4"):
 
-        # Top Control Bar
+        # Top Control Bar Card
         with ui.card().classes("w-full p-4 bg-slate-50 border border-slate-200 shadow-sm"):
             with ui.row().classes("justify-between items-center w-full flex-wrap gap-3"):
                 with ui.row().classes("items-center gap-2"):
@@ -38,13 +42,91 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
                     ui.label("Chassis & Drive Bay Layout Builder").classes("text-xl font-bold text-slate-800")
 
                 with ui.row().classes("items-center gap-2"):
+                    async def run_auto_detect():
+                        auto_btn.props("loading")
+                        disks = await hal.get_disks()
+                        pools = await hal.get_zpools()
+                        new_cfg, msg = ChassisLocator.auto_detect_chassis(disks, pools)
+                        auto_btn.props(remove="loading")
+
+                        if new_cfg:
+                            new_cfg.name = config.name or new_cfg.name
+                            new_cfg.rack_location = config.rack_location
+                            chassis_engine.config = new_cfg
+                            chassis_engine.save_config()
+                            ui.notify(msg, type="positive")
+                            render_editor.refresh()
+                        else:
+                            ui.notify(msg, type="warning")
+
+                    auto_btn = ui.button("Auto-Detect Backplane & Bays", icon="auto_fix_high", on_click=run_auto_detect).props("dense flat color=indigo text-xs")
+
+                    async def run_drift_check():
+                        drift_btn.props("loading")
+                        # 1. Scrape live hardware
+                        lsi_slots, hba_serials = ChassisLocator.scan_lsi_controllers()
+                        if not lsi_slots:
+                            lsi_slots = ChassisLocator.scan_sysfs_scsi_fallback()
+                            hba_serials = {s.serial for s in lsi_slots}
+                        onboard_slots = ChassisLocator.scan_motherboard_direct_drives(hba_serials)
+                        live_all = lsi_slots + onboard_slots
+
+                        # 2. Audit drift
+                        summary = ChassisDriftAuditor.audit_drift(chassis_engine.config, live_all)
+                        drift_state["summary"] = summary
+                        drift_state["live_slots"] = live_all
+                        drift_btn.props(remove="loading")
+
+                        render_drift_banner.refresh()
+                        if summary.has_drift:
+                            ui.notify(f"Hardware drift detected ({summary.moved_count} moved, {summary.replaced_count} replaced).", type="warning")
+                        else:
+                            ui.notify("Physical hardware is perfectly aligned with saved layout.", type="positive")
+
+                    drift_btn = ui.button("Check Hardware Drift", icon="fact_check", on_click=run_drift_check).props("dense flat color=teal text-xs")
+                    ui.button("Add Custom Compartment", icon="add_box", on_click=lambda: add_comp_dialog.open()).props("dense flat color=secondary text-xs")
+
                     def save_layout():
                         chassis_engine.save_config()
                         ui.notify("Chassis layout saved and synced to Disk_layout.html!", type="positive")
                         render_editor.refresh()
 
-                    ui.button("Add Custom Compartment", icon="add_box", on_click=lambda: add_comp_dialog.open()).props("dense flat color=secondary")
                     ui.button("Save Chassis Layout", icon="save", on_click=save_layout).props("color=primary dense")
+
+        # Drift Alert Banner Container
+        drift_banner_container = ui.column().classes("w-full")
+
+        @ui.refreshable
+        def render_drift_banner():
+            drift_banner_container.clear()
+            summary: Optional[ChassisDriftSummary] = drift_state["summary"]
+            if not summary or not summary.has_drift:
+                return
+
+            with drift_banner_container:
+                with ui.card().classes("w-full p-4 bg-amber-50 border-2 border-amber-400 rounded shadow-sm"):
+                    with ui.row().classes("justify-between items-center w-full"):
+                        with ui.row().classes("items-center gap-2 text-amber-900 font-bold"):
+                            ui.icon("warning", size="1.6rem").classes("text-amber-600")
+                            ui.label("Physical Hardware Drift Detected").classes("text-base")
+                            ui.badge(f"{summary.moved_count} Moved | {summary.replaced_count} Replaced", color="amber-9").props("text-color=white text-xs")
+
+                        def resolve_drift():
+                            ChassisDriftAuditor.apply_drift_resolution(chassis_engine.config, drift_state["live_slots"])
+                            chassis_engine.save_config()
+                            drift_state["summary"] = None
+                            render_drift_banner.refresh()
+                            render_editor.refresh()
+                            ui.notify("Updated saved layout to match current physical hardware positions!", type="positive")
+
+                        ui.button("Update Layout to Match Hardware", icon="sync", on_click=resolve_drift).props("dense color=amber-9 text-xs")
+
+                    ui.label("Discrepancies found between saved layout and physical backplane slots:").classes("text-xs text-amber-800 mt-2 font-semibold")
+                    with ui.column().classes("gap-1 mt-1"):
+                        for r in summary.reports:
+                            ui.label(f"• {r.details}").classes("text-xs font-mono text-amber-900")
+
+        render_drift_banner()
 
         # Chassis & Rack Location Metadata Card
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
@@ -62,7 +144,7 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
                     value=config.rack_location
                 ).bind_value(config, "rack_location").classes("w-72").props("dense outlined")
 
-                # Preset Selector Dropdown
+                # Preset Selector
                 with ui.row().classes("items-center gap-2 ml-auto"):
                     preset_select = ui.select(
                         options=list(preset_map.keys()),
@@ -83,9 +165,7 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
 
                     ui.button("Apply Preset", icon="view_quilt", on_click=apply_preset).props("dense flat color=secondary")
 
-        # =========================================================
-        # DIALOG: ADD CUSTOM COMPARTMENT
-        # =========================================================
+        # Dialog: Add Custom Compartment
         with ui.dialog() as add_comp_dialog, ui.card().classes("w-[520px] p-6 gap-3 border border-slate-300 shadow-2xl"):
             ui.label("Add Custom Compartment").classes("text-lg font-bold text-slate-800")
             ui.label("Define a custom chassis section, drawer, or internal boot area.").classes("text-xs text-slate-500 mb-2")
@@ -152,11 +232,12 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
             chassis_engine.enrich_with_telemetry(disks, pools)
             cfg = chassis_engine.config
 
-            # Build drive selector map
+            # Build drive selector map featuring physical Serial Number
             disk_options = {"": "— Unassigned / Empty Bay —"}
             for d in disks:
                 pool_name = d.pool or "No Pool"
-                disk_options[d.serial] = f"{d.name} ({d.model} - {d.capacity_human}) [{pool_name}]"
+                sn_str = d.serial if d.serial else "NO_SERIAL"
+                disk_options[d.serial] = f"/dev/{d.name} — S/N: {sn_str} ({d.model} - {d.capacity_human}) [{pool_name}]"
 
             with editor_container:
                 for comp in cfg.compartments:
@@ -179,7 +260,7 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
 
                                 ui.button(icon="delete", on_click=delete_comp).props("flat dense color=red text-xs").tooltip("Delete this compartment")
 
-                        # Slots Grid
+                        # Slots Grid (Preserving 4-column geometry on desktop)
                         with ui.grid().classes("w-full grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3"):
                             for slot in comp.slots:
                                 with ui.card().classes("p-3 bg-slate-50 border border-slate-200 shadow-2xs rounded"):
@@ -202,6 +283,7 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
                                                 target_slot.model = d.model
                                                 target_slot.capacity = d.capacity_human
                                                 target_slot.temp = d.temperature_c if d.temperature_c > 0 else None
+                                                target_slot.pool = d.pool
                                         else:
                                             target_slot.device_path = ""
                                             target_slot.model = ""
