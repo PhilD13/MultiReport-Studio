@@ -1,5 +1,6 @@
 import uuid
 import asyncio
+import re
 from nicegui import ui
 
 from src.config.manager import ConfigManager
@@ -34,7 +35,7 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
 
     with ui.column().classes("w-full gap-4"):
 
-        # Top Control Bar Card
+        # Top Control Bar
         with ui.card().classes("w-full p-4 bg-slate-50 border border-slate-200 shadow-sm"):
             with ui.row().classes("justify-between items-center w-full flex-wrap gap-3"):
                 with ui.row().classes("items-center gap-2"):
@@ -61,20 +62,15 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
                             ui.notify("No hardware controllers or backplane slots could be detected.", type="warning")
                             return
 
-                        # 2. If user ALREADY has compartments (e.g. 12+4+2 or 36-bay), DO NOT DESTROY THEM!
-                        # Populate detected drives into existing compartments based on slot numbers and serials
+                        # 2. If user ALREADY has compartments, map drives into existing slots
                         if chassis_engine.config.compartments:
                             mapped_count = 0
                             disk_map = {d.serial.strip().upper(): d for d in disks if d.serial}
 
-                            # Map by slot ID matching or raw slot number
                             live_by_slot_num = {s.slot_raw: s for s in lsi_slots}
-                            live_by_serial = {s.serial.strip().upper(): s for s in all_live if s.serial}
 
                             for comp in chassis_engine.config.compartments:
                                 for slot in comp.slots:
-                                    # Extract integer from slot_id (e.g. "Slot 02" -> 2)
-                                    import re
                                     m_num = re.search(r'\d+', slot.slot_id)
                                     slot_int = int(m_num.group(0)) if m_num else None
 
@@ -82,7 +78,6 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
                                     if comp.id == "front" and slot_int is not None and slot_int in live_by_slot_num:
                                         matched_live = live_by_slot_num[slot_int]
                                     elif comp.is_internal or comp.id in ("rear", "boot", "onboard"):
-                                        # Match onboard/rear boot drives
                                         for ob in onboard_slots:
                                             if ob.serial and ob.serial.strip().upper() not in [s.serial for s in comp.slots if s.serial]:
                                                 matched_live = ob
@@ -113,14 +108,11 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
                                 chassis_engine.save_config()
                                 ui.notify(msg, type="positive")
                                 render_editor.refresh()
-                        else:
-                            ui.notify(msg, type="warning")
 
                     auto_btn = ui.button("Auto-Detect Backplane & Bays", icon="auto_fix_high", on_click=run_auto_detect).props("dense flat color=indigo text-xs")
 
                     async def run_drift_check():
                         drift_btn.props("loading")
-                        # 1. Scrape live hardware
                         lsi_slots, hba_serials = ChassisLocator.scan_lsi_controllers()
                         if not lsi_slots:
                             lsi_slots = ChassisLocator.scan_sysfs_scsi_fallback()
@@ -128,7 +120,6 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
                         onboard_slots = ChassisLocator.scan_motherboard_direct_drives(hba_serials)
                         live_all = lsi_slots + onboard_slots
 
-                        # 2. Audit drift
                         summary = ChassisDriftAuditor.audit_drift(chassis_engine.config, live_all)
                         drift_state["summary"] = summary
                         drift_state["live_slots"] = live_all
@@ -317,49 +308,52 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
 
                                 ui.button(icon="delete", on_click=delete_comp).props("flat dense color=red text-xs").tooltip("Delete this compartment")
 
-                        # Slots Grid (Preserving 4-column geometry on desktop)
-                        with ui.grid().classes("w-full grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3"):
-                            for slot in comp.slots:
-                                with ui.card().classes("p-3 bg-slate-50 border border-slate-200 shadow-2xs rounded"):
-                                    with ui.row().classes("justify-between items-center w-full mb-1"):
-                                        ui.input(value=slot.slot_id).bind_value(slot, "slot_id").classes("w-28").props("dense outlined text-xs")
+                        # Slots Grid (Locked physical columns via CSS Grid)
+                        with ui.column().classes("w-full overflow-x-auto pb-2"):
+                            with ui.element("div").style(
+                                f"display: grid; grid-template-columns: repeat({comp.cols}, 175px); gap: 8px; justify-content: start; min-width: fit-content;"
+                            ):
+                                for slot in comp.slots:
+                                    with ui.card().classes("w-[175px] p-2 bg-slate-50 border border-slate-200 shadow-2xs rounded"):
+                                        with ui.row().classes("justify-between items-center w-full mb-1"):
+                                            ui.input(value=slot.slot_id).bind_value(slot, "slot_id").classes("w-20").props("dense outlined text-xs")
+
+                                            ui.select(
+                                                options=[t.value for t in SlotType],
+                                                value=slot.slot_type.value
+                                            ).on_value_change(
+                                                lambda e, s=slot: setattr(s, "slot_type", SlotType(e.value))
+                                            ).classes("w-20").props("dense outlined text-[10px]")
+
+                                        def assign_drive(selected_serial, target_slot=slot):
+                                            target_slot.serial = selected_serial
+                                            if selected_serial:
+                                                d = next((x for x in disks if x.serial == selected_serial), None)
+                                                if d:
+                                                    target_slot.device_path = d.device_path
+                                                    target_slot.model = d.model
+                                                    target_slot.capacity = d.capacity_human
+                                                    target_slot.temp = d.temperature_c if d.temperature_c > 0 else None
+                                                    target_slot.pool = d.pool
+                                            else:
+                                                target_slot.device_path = ""
+                                                target_slot.model = ""
+                                                target_slot.capacity = ""
+                                                target_slot.pool = ""
+                                                target_slot.temp = None
 
                                         ui.select(
-                                            options=[t.value for t in SlotType],
-                                            value=slot.slot_type.value
-                                        ).on_value_change(
-                                            lambda e, s=slot: setattr(s, "slot_type", SlotType(e.value))
-                                        ).classes("w-28").props("dense outlined text-xs")
+                                            options=disk_options,
+                                            value=slot.serial if slot.serial in disk_options else "",
+                                            label="Assigned Drive",
+                                            on_change=lambda e, s=slot: assign_drive(e.value, s)
+                                        ).classes("w-full mt-1").props("dense outlined text-xs")
 
-                                    def assign_drive(selected_serial, target_slot=slot):
-                                        target_slot.serial = selected_serial
-                                        if selected_serial:
-                                            d = next((x for x in disks if x.serial == selected_serial), None)
-                                            if d:
-                                                target_slot.device_path = d.device_path
-                                                target_slot.model = d.model
-                                                target_slot.capacity = d.capacity_human
-                                                target_slot.temp = d.temperature_c if d.temperature_c > 0 else None
-                                                target_slot.pool = d.pool
-                                        else:
-                                            target_slot.device_path = ""
-                                            target_slot.model = ""
-                                            target_slot.capacity = ""
-                                            target_slot.pool = ""
-                                            target_slot.temp = None
-
-                                    ui.select(
-                                        options=disk_options,
-                                        value=slot.serial if slot.serial in disk_options else "",
-                                        label="Assigned Drive",
-                                        on_change=lambda e, s=slot: assign_drive(e.value, s)
-                                    ).classes("w-full mt-1").props("dense outlined text-xs")
-
-                                    if slot.is_occupied:
-                                        with ui.row().classes("justify-between items-center w-full text-[11px] text-slate-500 mt-1"):
-                                            ui.label(f"Dev: /dev/{slot.device_path.replace('/dev/', '')}").classes("font-mono font-bold text-blue-700")
-                                            temp_str = f"{slot.temp}°C" if slot.temp else "—"
-                                            ui.label(f"Temp: {temp_str}").classes("font-semibold")
+                                        if slot.is_occupied:
+                                            with ui.row().classes("justify-between items-center w-full text-[11px] text-slate-500 mt-1"):
+                                                ui.label(f"Dev: /dev/{slot.device_path.replace('/dev/', '')}").classes("font-mono font-bold text-blue-700 truncate")
+                                                temp_str = f"{slot.temp}°C" if slot.temp else "—"
+                                                ui.label(f"Temp: {temp_str}").classes("font-semibold")
 
                 # Live Visual Preview Section
                 ui.label("Live Layout & Email Preview").classes("text-lg font-bold text-slate-800 mt-4")
