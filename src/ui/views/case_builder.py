@@ -50,7 +50,7 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
 
                         # 1. Scrape hardware controllers and motherboard ports
                         lsi_slots, hba_serials = ChassisLocator.scan_lsi_controllers()
-                        onboard_slots = ChassisLocator.scan_motherboard_direct_drives(hba_serials)
+                        onboard_slots = ChassisLocator.scan_motherboard_direct_drives(hba_serials, disks)
 
                         auto_btn.props(remove="loading")
 
@@ -58,54 +58,48 @@ def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBack
                             ui.notify("No hardware controllers or backplane slots could be detected.", type="warning")
                             return
 
-                        # 2. If user ALREADY has a preset applied (e.g. 12+4+2 or 36-bay), preserve it and auto-populate
-                        if chassis_engine.config.compartments:
-                            count = ChassisLocator.populate_chassis_with_hardware(
-                                chassis_engine.config, lsi_slots, onboard_slots, disks
-                            )
+                        # 2. Classify chassis and populate layout
+                        new_cfg, msg = ChassisLocator.auto_detect_chassis(disks, pools, lsi_slots, onboard_slots)
+                        if new_cfg:
+                            if chassis_engine.config.name:
+                                new_cfg.name = chassis_engine.config.name
+                            if chassis_engine.config.rack_location:
+                                new_cfg.rack_location = chassis_engine.config.rack_location
+
+                            chassis_engine.config = new_cfg
                             chassis_engine.save_config()
-                            ui.notify(f"Auto-mapped {count} physical drives into your active chassis layout!", type="positive")
+                            ui.notify(msg, type="positive")
                             render_editor.refresh()
-                        else:
-                            # Auto-detect and generate matching preset
-                            new_cfg, msg = ChassisLocator.auto_detect_chassis(disks, pools)
-                            if new_cfg:
-                                new_cfg.name = config.name or new_cfg.name
-                                new_cfg.rack_location = config.rack_location
-                                chassis_engine.config = new_cfg
-                                chassis_engine.save_config()
-                                ui.notify(msg, type="positive")
-                                render_editor.refresh()
 
-                    auto_btn = ui.button("Auto-Detect Backplane & Bays", icon="auto_fix_high", on_click=run_auto_detect).props("dense flat color=indigo text-xs")
+                                        auto_btn = ui.button("Auto-Detect Backplane & Bays", icon="auto_fix_high", on_click=run_auto_detect).props("dense flat color=indigo text-xs")
 
-                    async def run_drift_check():
-                        drift_btn.props("loading")
-                        lsi_slots, hba_serials = ChassisLocator.scan_lsi_controllers()
-                        if not lsi_slots:
-                            lsi_slots = ChassisLocator.scan_sysfs_scsi_fallback()
-                            hba_serials = {s.serial for s in lsi_slots}
-                        onboard_slots = ChassisLocator.scan_motherboard_direct_drives(hba_serials)
-                        live_all = lsi_slots + onboard_slots
+                                        async def run_drift_check():
+                                            drift_btn.props("loading")
+                                            lsi_slots, hba_serials = ChassisLocator.scan_lsi_controllers()
+                                            if not lsi_slots:
+                                                lsi_slots = ChassisLocator.scan_sysfs_scsi_fallback()
+                                                hba_serials = {s.serial for s in lsi_slots}
+                                            onboard_slots = ChassisLocator.scan_motherboard_direct_drives(hba_serials)
+                                            live_all = lsi_slots + onboard_slots
 
-                        summary = ChassisDriftAuditor.audit_drift(chassis_engine.config, live_all)
-                        drift_state["summary"] = summary
-                        drift_state["live_slots"] = live_all
-                        drift_btn.props(remove="loading")
+                                            summary = ChassisDriftAuditor.audit_drift(chassis_engine.config, live_all)
+                                            drift_state["summary"] = summary
+                                            drift_state["live_slots"] = live_all
+                                            drift_btn.props(remove="loading")
 
-                        render_drift_banner.refresh()
-                        if summary.has_drift:
-                            ui.notify(f"Hardware drift detected ({summary.moved_count} moved, {summary.replaced_count} replaced).", type="warning")
-                        else:
-                            ui.notify("Physical hardware is perfectly aligned with saved layout.", type="positive")
+                                            render_drift_banner.refresh()
+                                            if summary.has_drift:
+                                                ui.notify(f"Hardware drift detected ({summary.moved_count} moved, {summary.replaced_count} replaced).", type="warning")
+                                            else:
+                                                ui.notify("Physical hardware is perfectly aligned with saved layout.", type="positive")
 
-                    drift_btn = ui.button("Check Hardware Drift", icon="fact_check", on_click=run_drift_check).props("dense flat color=teal text-xs")
-                    ui.button("Add Custom Compartment", icon="add_box", on_click=lambda: add_comp_dialog.open()).props("dense flat color=secondary text-xs")
+                                        drift_btn = ui.button("Check Hardware Drift", icon="fact_check", on_click=run_drift_check).props("dense flat color=teal text-xs")
+                                        ui.button("Add Custom Compartment", icon="add_box", on_click=lambda: add_comp_dialog.open()).props("dense flat color=secondary text-xs")
 
-                    def save_layout():
-                        chassis_engine.save_config()
-                        ui.notify("Chassis layout saved and synced to Disk_layout.html!", type="positive")
-                        render_editor.refresh()
+                                        def save_layout():
+                                            chassis_engine.save_config()
+                                            ui.notify("Chassis layout saved and synced to Disk_layout.html!", type="positive")
+                                            render_editor.refresh()
 
                     ui.button("Save Chassis Layout", icon="save", on_click=save_layout).props("color=primary dense")
 
