@@ -1,9 +1,17 @@
 import re
 import logging
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Tuple
 from nicegui import ui
 
-from src.core.chassis.engine import ChassisEngine, get_chassis_engine
+# Robust import handling for ChassisEngine / chassis_engine instance
+from src.core.chassis import engine as chassis_module
+from src.core.chassis.engine import ChassisEngine
+
+if hasattr(chassis_module, "chassis_engine"):
+    chassis_engine = getattr(chassis_module, "chassis_engine")
+else:
+    chassis_engine = ChassisEngine()
+
 from src.core.chassis.models import (
     ChassisConfig,
     ChassisPresets,
@@ -28,7 +36,6 @@ def _sync_compartment_slots(comp: Compartment, base_offset: int = 0):
 
     if current_count < target_count:
         for i in range(current_count, target_count):
-            # Compute column-major coordinates
             col = i // comp.rows
             row = i % comp.rows
             global_idx = base_offset + i
@@ -50,9 +57,11 @@ def _sync_compartment_slots(comp: Compartment, base_offset: int = 0):
         slot.row = idx % comp.rows
 
 
-def case_builder_view():
-    """Case Builder / Physical Chassis & Bay Layout View."""
-    chassis_engine: ChassisEngine = get_chassis_engine()
+def render_case_builder_view(container=None):
+    """Primary Case Builder / Physical Chassis & Bay Layout View.
+
+    Exported for src/ui/views/config_hub.py.
+    """
     hal = get_hal()
 
     # Shared dialog state
@@ -127,7 +136,6 @@ def case_builder_view():
                     ui.button("Save", on_click=save_bay).classes("bg-slate-800 text-white")
 
     async def open_slot_editor(comp: Compartment, slot_idx: int):
-        # Safe relative array lookup
         if slot_idx < 0 or slot_idx >= len(comp.slots):
             ui.notify(f"Invalid slot index {slot_idx}", type="negative")
             return
@@ -144,7 +152,6 @@ def case_builder_view():
         dev_input.value = slot.device_path or ""
         pool_input.value = slot.pool or ""
 
-        # Populate drive selector options
         disks = await hal.get_disks()
         opts = {}
         for d in disks:
@@ -198,7 +205,6 @@ def case_builder_view():
                                 new_cfg.rack_location = config.rack_location
                                 chassis_engine.config = new_cfg
 
-                                # Automatically populate with live hardware telemetry
                                 disks = await hal.get_disks()
                                 lsi_slots, hba_serials = ChassisLocator.scan_lsi_controllers()
                                 onboard_slots = ChassisLocator.scan_motherboard_direct_drives(hba_serials, disks)
@@ -271,7 +277,6 @@ def case_builder_view():
                     ui.label("Click 'Apply Preset' or 'Auto-Detect Backplane & Bays' above to generate layout.").classes("text-sm text-slate-500 mb-4")
             else:
                 for comp_idx, comp in enumerate(config.compartments):
-                    # Ensure comp.slots array matches comp.rows * comp.cols without index errors
                     _sync_compartment_slots(comp)
 
                     with ui.card().classes("w-full p-6 bg-white shadow-sm rounded-xl border border-slate-200"):
@@ -282,7 +287,6 @@ def case_builder_view():
                                 ui.icon(icon_name, size="24px").classes("text-slate-700")
                                 ui.label(comp.name).classes("text-xl font-bold text-slate-800")
 
-                                # Compartment Badge
                                 badge_text = f"{comp.cols} Cols × {comp.rows} Rows ({len(comp.slots)} Bays)"
                                 ui.badge(badge_text, color="slate").props("outline")
 
@@ -301,78 +305,9 @@ def case_builder_view():
 
                                 ui.button(icon="delete", on_click=make_delete_comp(comp_idx)).props("flat dense color=red")
 
-                        # Grid Visualizer: Enforce strict Column-Major Silkscreen Geometry
-                        # Horizontal scroll container ensures no wrapping happens on narrower displays
+                        # Grid Visualizer: Strictly Non-Wrapping Column-Major Grid
                         with ui.element("div").classes("w-full overflow-x-auto pb-4"):
                             grid_style = f"display: grid; grid-template-columns: repeat({comp.cols}, 175px); grid-template-rows: repeat({comp.rows}, 125px); gap: 10px;"
                             with ui.element("div").style(grid_style):
                                 for row in range(comp.rows):
                                     for col in range(comp.cols):
-                                        # Strict Column-Major Silkscreen Mapping: slot_idx = col * rows + row
-                                        slot_idx = col * comp.rows + row
-
-                                        if slot_idx < len(comp.slots):
-                                            slot = comp.slots[slot_idx]
-                                            is_occupied = bool(slot.device_path or slot.serial)
-
-                                            # Bay Card Styling
-                                            card_bg = "bg-slate-50 border-slate-300 hover:border-blue-400" if is_occupied else "bg-slate-100/60 border-dashed border-slate-300 hover:border-slate-400"
-                                            card_cursor = "cursor-pointer"
-
-                                            with ui.card().classes(
-                                                f"w-[175px] h-[125px] p-2 rounded-lg border flex flex-col justify-between {card_bg} {card_cursor} transition-all shadow-none select-none"
-                                            ):
-                                                # Click to configure bay
-                                                def make_click_handler(c=comp, s_i=slot_idx):
-                                                    return lambda: open_slot_editor(c, s_i)
-
-                                                ui.button().classes("absolute inset-0 opacity-0").on("click", make_click_handler())
-
-                                                # Header: Bay Silkscreen Label + Address
-                                                with ui.row().classes("w-full justify-between items-center no-wrap"):
-                                                    ui.label(slot.label or f"Bay {slot_idx:02d}").classes("text-xs font-bold text-slate-700 truncate")
-                                                    if slot.temp:
-                                                        ui.badge(f"{slot.temp}°C", color="emerald" if slot.temp < 45 else "red").classes("text-[10px] px-1 py-0")
-                                                    elif is_occupied:
-                                                        ui.badge("OK", color="blue").classes("text-[10px] px-1 py-0")
-
-                                                # Body: Device info or Empty status
-                                                if is_occupied:
-                                                    with ui.column().classes("gap-0 leading-tight w-full overflow-hidden"):
-                                                        ui.label(slot.device_path or "Assigned").classes("text-xs font-mono font-bold text-blue-700 truncate")
-                                                        ui.label(slot.capacity or slot.model or "Unknown").classes("text-[11px] text-slate-600 truncate")
-                                                        if slot.serial:
-                                                            ui.label(slot.serial).classes("text-[10px] font-mono text-slate-400 truncate")
-
-                                                    # Footer: Pool badge
-                                                    with ui.row().classes("w-full justify-between items-center text-[10px] text-slate-500 pt-1 border-t border-slate-200/60"):
-                                                        pool_txt = f"[{slot.pool}]" if slot.pool else "No Pool"
-                                                        ui.label(pool_txt).classes("font-semibold text-slate-600 truncate")
-                                                        if slot.address:
-                                                            ui.label(slot.address).classes("text-[9px] text-slate-400")
-                                                else:
-                                                    with ui.column().classes("w-full h-full justify-center items-center"):
-                                                        ui.label("EMPTY").classes("text-[11px] font-bold text-slate-400 tracking-wider")
-
-                        # Quick Compartment Geometry Resizer
-                        with ui.expansion("Compartment Dimensions & Layout Settings").classes("w-full mt-2 text-sm text-slate-600"):
-                            with ui.row().classes("items-center gap-4 p-2"):
-                                name_edit = ui.input("Name", value=comp.name).classes("w-60")
-                                cols_edit = ui.number("Columns", value=comp.cols, min=1, max=12).classes("w-28")
-                                rows_edit = ui.number("Rows", value=comp.rows, min=1, max=12).classes("w-28")
-                                int_edit = ui.checkbox("Internal / Non-Hotswap", value=comp.is_internal)
-
-                                def save_geometry(c=comp, n=name_edit, co=cols_edit, ro=rows_edit, ie=int_edit):
-                                    c.name = n.value.strip() or c.name
-                                    c.cols = int(co.value or c.cols)
-                                    c.rows = int(ro.value or c.rows)
-                                    c.is_internal = bool(ie.value)
-                                    _sync_compartment_slots(c)
-                                    chassis_engine.save_config()
-                                    ui.notify(f"Updated {c.name} dimensions", type="positive")
-                                    render_editor.refresh()
-
-                                ui.button("Apply Changes", on_click=save_geometry).props("dense outline color=primary")
-
-    # Initial Render
-    render_editor()
