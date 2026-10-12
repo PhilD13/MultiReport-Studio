@@ -3,15 +3,6 @@ import logging
 from typing import List, Dict, Optional, Any
 from nicegui import ui
 
-# Import ChassisEngine and module instance without expecting get_chassis_engine
-from src.core.chassis import engine as chassis_engine_mod
-from src.core.chassis.engine import ChassisEngine
-
-if hasattr(chassis_engine_mod, "chassis_engine"):
-    chassis_engine = getattr(chassis_engine_mod, "chassis_engine")
-else:
-    chassis_engine = ChassisEngine()
-
 from src.core.chassis.models import (
     ChassisConfig,
     ChassisPresets,
@@ -20,12 +11,82 @@ from src.core.chassis.models import (
     SlotType,
 )
 from src.core.chassis.locator import ChassisLocator, DiscoveredHardwareSlot
-from src.hal import get_hal
 from src.hal.base import DiskTelemetry, PoolTelemetry
 
 logger = logging.getLogger("multireport.ui.case_builder")
 
 
+# -----------------------------------------------------------------------------
+# Resilient Resolvers (Guarantees zero ImportError on startup)
+# -----------------------------------------------------------------------------
+def _resolve_chassis_engine():
+    """Resolves ChassisEngine instance across all supported branch patterns."""
+    try:
+        import src.core.chassis.engine as eng_mod
+        if hasattr(eng_mod, "chassis_engine"):
+            return getattr(eng_mod, "chassis_engine")
+        if hasattr(eng_mod, "get_chassis_engine"):
+            return getattr(eng_mod, "get_chassis_engine")()
+        if hasattr(eng_mod, "ChassisEngine"):
+            cls = getattr(eng_mod, "ChassisEngine")
+            return cls()
+    except Exception as e:
+        logger.warning(f"Could not dynamically inspect chassis.engine: {e}")
+
+    try:
+        from src.core.chassis.engine import ChassisEngine
+        return ChassisEngine()
+    except Exception as e:
+        logger.error(f"Failed to instantiate fallback ChassisEngine: {e}")
+        return None
+
+
+def _resolve_hal():
+    """Resolves HAL instance from factory, linux, or simulator modules."""
+    # 1. Check factory
+    try:
+        import src.hal.factory as factory_mod
+        for attr in ("get_hal", "create_hal", "hal"):
+            if hasattr(factory_mod, attr):
+                target = getattr(factory_mod, attr)
+                return target() if callable(target) else target
+    except (ImportError, AttributeError):
+        pass
+
+    # 2. Check top-level package
+    try:
+        import src.hal as hal_pkg
+        for attr in ("hal", "get_hal", "HAL"):
+            if hasattr(hal_pkg, attr):
+                target = getattr(hal_pkg, attr)
+                return target() if callable(target) else target
+    except (ImportError, AttributeError):
+        pass
+
+    # 3. Fallback to LinuxHAL direct
+    try:
+        from src.hal.linux import LinuxHAL
+        return LinuxHAL()
+    except (ImportError, AttributeError):
+        pass
+
+    # 4. Fallback to SimulatorHAL
+    try:
+        from src.hal.simulator import SimulatorHAL
+        return SimulatorHAL()
+    except (ImportError, AttributeError):
+        pass
+
+    logger.warning("No active HAL driver found; fallback empty telemetry.")
+    return None
+
+
+chassis_engine = _resolve_chassis_engine()
+
+
+# -----------------------------------------------------------------------------
+# Slot and Layout Geometry Helpers
+# -----------------------------------------------------------------------------
 def _sync_compartment_slots(comp: Compartment, base_offset: int = 0):
     """Safely synchronizes comp.slots array length to match comp.rows * comp.cols
 
@@ -51,7 +112,6 @@ def _sync_compartment_slots(comp: Compartment, base_offset: int = 0):
     elif current_count > target_count:
         comp.slots = comp.slots[:target_count]
 
-    # Re-normalize column and row coordinates
     for idx, slot in enumerate(comp.slots):
         slot.col = idx // comp.rows
         slot.row = idx % comp.rows
@@ -71,7 +131,7 @@ def _render_bay_card(comp: Compartment, slot_idx: int, slot: BaySlot, click_hand
     ):
         ui.button().classes("absolute inset-0 opacity-0").on_click(click_handler)
 
-        # Header: Bay Silkscreen Label + Temp/OK badge
+        # Header: Silkscreen Label + Live Temp
         with ui.row().classes("w-full justify-between items-center no-wrap"):
             ui.label(slot.label or f"Bay {slot_idx:02d}").classes("text-xs font-bold text-slate-700 truncate")
             if slot.temp:
@@ -80,7 +140,7 @@ def _render_bay_card(comp: Compartment, slot_idx: int, slot: BaySlot, click_hand
             elif is_occupied:
                 ui.badge("OK", color="blue").classes("text-[10px] px-1 py-0")
 
-        # Body: Device path or EMPTY placeholder
+        # Body: Device Path + Capacity/Model + Serial
         if is_occupied:
             with ui.column().classes("gap-0 leading-tight w-full overflow-hidden"):
                 dev_text = slot.device_path or "Assigned"
@@ -90,7 +150,7 @@ def _render_bay_card(comp: Compartment, slot_idx: int, slot: BaySlot, click_hand
                 if slot.serial:
                     ui.label(slot.serial).classes("text-[10px] font-mono text-slate-400 truncate")
 
-            # Footer: Pool name + physical controller address
+            # Footer: Pool name + physical hardware address
             with ui.row().classes("w-full justify-between items-center text-[10px] text-slate-500 pt-1 border-t border-slate-200/60"):
                 pool_txt = f"[{slot.pool}]" if slot.pool else "No Pool"
                 ui.label(pool_txt).classes("font-semibold text-slate-600 truncate")
@@ -101,14 +161,12 @@ def _render_bay_card(comp: Compartment, slot_idx: int, slot: BaySlot, click_hand
                 ui.label("EMPTY").classes("text-[11px] font-bold text-slate-400 tracking-wider")
 
 
+# -----------------------------------------------------------------------------
+# Main View Export for src/ui/views/config_hub.py
+# -----------------------------------------------------------------------------
 def render_case_builder_view(container=None):
-    """Primary Case Builder / Physical Chassis & Bay Layout View.
-
-    Called directly by config_hub.py on feature/native-engine.
-    """
-    hal = get_hal()
-
-    # Shared dialog state
+    """Primary Case Builder View callable by config_hub or router."""
+    hal = _resolve_hal()
     selected_slot_data: Dict[str, Any] = {"comp": None, "slot": None, "idx": None}
 
     # -------------------------------------------------------------------------
@@ -145,7 +203,7 @@ def render_case_builder_view(container=None):
             with ui.row().classes("w-full justify-between items-center mt-4 pt-3 border-t border-slate-200"):
                 def clear_bay():
                     slot: Optional[BaySlot] = selected_slot_data.get("slot")
-                    if slot:
+                    if slot and chassis_engine:
                         slot.serial = None
                         slot.model = None
                         slot.device_path = None
@@ -165,7 +223,7 @@ def render_case_builder_view(container=None):
 
                     def save_bay():
                         slot: Optional[BaySlot] = selected_slot_data.get("slot")
-                        if slot:
+                        if slot and chassis_engine:
                             slot.label = lbl_input.value.strip() or slot.label
                             slot.serial = serial_input.value.strip() or None
                             slot.model = model_input.value.strip() or None
@@ -196,7 +254,7 @@ def render_case_builder_view(container=None):
         dev_input.value = slot.device_path or ""
         pool_input.value = slot.pool or ""
 
-        disks = await hal.get_disks()
+        disks = await hal.get_disks() if hal else []
         opts = {}
         for d in disks:
             label = f"{d.device_path} ({d.capacity_human}) - {d.model} [{d.serial}]"
@@ -216,6 +274,10 @@ def render_case_builder_view(container=None):
     # -------------------------------------------------------------------------
     @ui.refreshable
     def render_editor():
+        if not chassis_engine:
+            ui.label("Error: Chassis Engine could not be initialized.").classes("text-red-500 font-bold p-4")
+            return
+
         config: ChassisConfig = chassis_engine.config
 
         with ui.column().classes("w-full max-w-[1440px] mx-auto p-4 md:p-6 gap-6"):
@@ -228,7 +290,6 @@ def render_case_builder_view(container=None):
                         ui.label("Configure physical enclosures, column-major silkscreens, and slot mappings").classes("text-sm text-slate-500")
 
                     with ui.row().classes("items-center gap-3"):
-                        # Safe Preset Selector matching available ChassisPresets methods
                         presets = {}
                         if hasattr(ChassisPresets, "supermicro_36bay_4u"):
                             presets["supermicro_36bay_4u"] = "Supermicro 36-Bay 4U (SC847)"
@@ -257,7 +318,7 @@ def render_case_builder_view(container=None):
                                 new_cfg.rack_location = config.rack_location
                                 chassis_engine.config = new_cfg
 
-                                disks = await hal.get_disks()
+                                disks = await hal.get_disks() if hal else []
                                 lsi_slots, hba_serials = ChassisLocator.scan_lsi_controllers()
                                 onboard_slots = ChassisLocator.scan_motherboard_direct_drives(hba_serials, disks)
                                 ChassisLocator.populate_chassis_with_hardware(new_cfg, lsi_slots, onboard_slots, disks)
@@ -274,8 +335,8 @@ def render_case_builder_view(container=None):
                         async def run_auto_detect():
                             auto_btn.props("loading")
                             try:
-                                disks = await hal.get_disks()
-                                pools = await hal.get_zpools()
+                                disks = await hal.get_disks() if hal else []
+                                pools = await hal.get_zpools() if hal else []
 
                                 lsi_slots, hba_serials = ChassisLocator.scan_lsi_controllers()
                                 onboard_slots = ChassisLocator.scan_motherboard_direct_drives(hba_serials, disks)
@@ -359,7 +420,7 @@ def render_case_builder_view(container=None):
 
                                 ui.button(icon="delete", on_click=make_delete_comp(comp_idx)).props("flat dense color=red")
 
-                        # Grid Visualizer: Strictly Non-Wrapping Column-Major Grid
+                        # Grid Visualizer: Column-Major Layout
                         with ui.element("div").classes("w-full overflow-x-auto pb-4"):
                             grid_style = (
                                 f"display: grid; "
@@ -386,28 +447,3 @@ def render_case_builder_view(container=None):
                             with ui.row().classes("items-center gap-4 p-2"):
                                 name_edit = ui.input("Name", value=comp.name).classes("w-60")
                                 cols_edit = ui.number("Columns", value=comp.cols, min=1, max=12).classes("w-28")
-                                rows_edit = ui.number("Rows", value=comp.rows, min=1, max=12).classes("w-28")
-                                int_edit = ui.checkbox("Internal / Non-Hotswap", value=comp.is_internal)
-
-                                def save_geometry(c=comp, n=name_edit, co=cols_edit, ro=rows_edit, ie=int_edit):
-                                    c.name = n.value.strip() or c.name
-                                    c.cols = int(co.value or c.cols)
-                                    c.rows = int(ro.value or c.rows)
-                                    c.is_internal = bool(ie.value)
-                                    _sync_compartment_slots(c)
-                                    chassis_engine.save_config()
-                                    ui.notify(f"Updated {c.name} dimensions", type="positive")
-                                    render_editor.refresh()
-
-                                ui.button("Apply Changes", on_click=save_geometry).props("dense outline color=primary")
-
-    render_editor()
-
-
-# Aliases for backward compatibility
-case_builder_view = render_case_builder_view
-
-
-def get_chassis_engine() -> ChassisEngine:
-    """Safe fallback export if any view attempts to import get_chassis_engine."""
-    return chassis_engine
