@@ -51,6 +51,11 @@ class ChassisLocator:
     ]
 
     @classmethod
+    def scan_sysfs_scsi_fallback(cls) -> List[DiscoveredHardwareSlot]:
+        """SysFS SCSI fallback wrapper pointing to motherboard direct scans."""
+        return cls.scan_motherboard_direct_drives(set())
+
+    @classmethod
     def find_tool(cls, tool_name: str) -> Optional[str]:
         cmd = shutil.which(tool_name)
         if cmd and os.access(cmd, os.X_OK):

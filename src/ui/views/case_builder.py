@@ -170,14 +170,14 @@ def render_case_builder_view(config_mgr=None, hal=None, chassis_engine=None, *ar
             with ui.row().classes("w-full gap-4 items-center flex-wrap"):
                 ui.input(
                     label="Chassis / Server Display Name",
-                    value=config.name
-                ).bind_value(config, "name").classes("w-72").props("dense outlined")
+                    value=chassis_engine.config.name
+                ).bind_value(chassis_engine.config, "name").classes("w-72").props("dense outlined")
 
                 ui.input(
                     label="Rack Physical Location",
                     placeholder="e.g. Rack 01 (U14 - U17)",
-                    value=config.rack_location
-                ).bind_value(config, "rack_location").classes("w-72").props("dense outlined")
+                    value=chassis_engine.config.rack_location
+                ).bind_value(chassis_engine.config, "rack_location").classes("w-72").props("dense outlined")
 
                 # Preset Selector
                 with ui.row().classes("items-center gap-2 ml-auto"):
