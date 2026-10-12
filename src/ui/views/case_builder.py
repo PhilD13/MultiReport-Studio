@@ -1,14 +1,14 @@
 import re
 import logging
-from typing import List, Dict, Optional, Any, Tuple
+from typing import List, Dict, Optional, Any
 from nicegui import ui
 
-# Robust import handling for ChassisEngine / chassis_engine instance
-from src.core.chassis import engine as chassis_module
+# Import ChassisEngine and module instance without expecting get_chassis_engine
+from src.core.chassis import engine as chassis_engine_mod
 from src.core.chassis.engine import ChassisEngine
 
-if hasattr(chassis_module, "chassis_engine"):
-    chassis_engine = getattr(chassis_module, "chassis_engine")
+if hasattr(chassis_engine_mod, "chassis_engine"):
+    chassis_engine = getattr(chassis_engine_mod, "chassis_engine")
 else:
     chassis_engine = ChassisEngine()
 
@@ -51,16 +51,60 @@ def _sync_compartment_slots(comp: Compartment, base_offset: int = 0):
     elif current_count > target_count:
         comp.slots = comp.slots[:target_count]
 
-    # Re-normalize row and col coordinates safely
+    # Re-normalize column and row coordinates
     for idx, slot in enumerate(comp.slots):
         slot.col = idx // comp.rows
         slot.row = idx % comp.rows
 
 
+def _render_bay_card(comp: Compartment, slot_idx: int, slot: BaySlot, click_handler):
+    """Renders a single physical drive bay card cleanly with fixed dimensions."""
+    is_occupied = bool(slot.device_path or slot.serial)
+    card_bg = (
+        "bg-slate-50 border-slate-300 hover:border-blue-400"
+        if is_occupied
+        else "bg-slate-100/60 border-dashed border-slate-300 hover:border-slate-400"
+    )
+
+    with ui.card().classes(
+        f"w-[175px] h-[125px] p-2 rounded-lg border flex flex-col justify-between {card_bg} cursor-pointer transition-all shadow-none select-none relative"
+    ):
+        ui.button().classes("absolute inset-0 opacity-0").on_click(click_handler)
+
+        # Header: Bay Silkscreen Label + Temp/OK badge
+        with ui.row().classes("w-full justify-between items-center no-wrap"):
+            ui.label(slot.label or f"Bay {slot_idx:02d}").classes("text-xs font-bold text-slate-700 truncate")
+            if slot.temp:
+                temp_color = "emerald" if slot.temp < 45 else "red"
+                ui.badge(f"{slot.temp}°C", color=temp_color).classes("text-[10px] px-1 py-0")
+            elif is_occupied:
+                ui.badge("OK", color="blue").classes("text-[10px] px-1 py-0")
+
+        # Body: Device path or EMPTY placeholder
+        if is_occupied:
+            with ui.column().classes("gap-0 leading-tight w-full overflow-hidden"):
+                dev_text = slot.device_path or "Assigned"
+                ui.label(dev_text).classes("text-xs font-mono font-bold text-blue-700 truncate")
+                cap_text = slot.capacity or slot.model or "Unknown"
+                ui.label(cap_text).classes("text-[11px] text-slate-600 truncate")
+                if slot.serial:
+                    ui.label(slot.serial).classes("text-[10px] font-mono text-slate-400 truncate")
+
+            # Footer: Pool name + physical controller address
+            with ui.row().classes("w-full justify-between items-center text-[10px] text-slate-500 pt-1 border-t border-slate-200/60"):
+                pool_txt = f"[{slot.pool}]" if slot.pool else "No Pool"
+                ui.label(pool_txt).classes("font-semibold text-slate-600 truncate")
+                if slot.address:
+                    ui.label(slot.address).classes("text-[9px] text-slate-400")
+        else:
+            with ui.column().classes("w-full h-full justify-center items-center"):
+                ui.label("EMPTY").classes("text-[11px] font-bold text-slate-400 tracking-wider")
+
+
 def render_case_builder_view(container=None):
     """Primary Case Builder / Physical Chassis & Bay Layout View.
 
-    Exported for src/ui/views/config_hub.py.
+    Called directly by config_hub.py on feature/native-engine.
     """
     hal = get_hal()
 
@@ -184,16 +228,24 @@ def render_case_builder_view(container=None):
                         ui.label("Configure physical enclosures, column-major silkscreens, and slot mappings").classes("text-sm text-slate-500")
 
                     with ui.row().classes("items-center gap-3"):
-                        # Preset Selector
-                        presets = {
-                            "supermicro_36bay_4u": "Supermicro 36-Bay 4U (SC847)",
-                            "supermicro_12_4_2": "Supermicro 12+4+2 (4U)",
-                            "supermicro_24bay_4u": "Supermicro 24-Bay (2U/4U)",
-                            "supermicro_12bay_2u": "Supermicro 12-Bay (2U/3U)",
-                        }
+                        # Safe Preset Selector matching available ChassisPresets methods
+                        presets = {}
+                        if hasattr(ChassisPresets, "supermicro_36bay_4u"):
+                            presets["supermicro_36bay_4u"] = "Supermicro 36-Bay 4U (SC847)"
+                        if hasattr(ChassisPresets, "supermicro_12_4_2"):
+                            presets["supermicro_12_4_2"] = "Supermicro 12+4+2 (4U)"
+                        if hasattr(ChassisPresets, "supermicro_24bay_4u"):
+                            presets["supermicro_24bay_4u"] = "Supermicro 24-Bay (2U/4U)"
+                        if hasattr(ChassisPresets, "supermicro_12bay_2u"):
+                            presets["supermicro_12bay_2u"] = "Supermicro 12-Bay (2U/3U)"
+
+                        default_val = "supermicro_36bay_4u" if len(config.compartments) >= 2 and any(c.id == "rear" for c in config.compartments) else "supermicro_12_4_2"
+                        if default_val not in presets and presets:
+                            default_val = list(presets.keys())[0]
+
                         preset_dropdown = ui.select(
                             options=presets,
-                            value="supermicro_36bay_4u" if len(config.compartments) >= 2 and any(c.id == "rear" for c in config.compartments) else "supermicro_12_4_2",
+                            value=default_val,
                             label="Chassis Preset"
                         ).classes("w-64")
 
@@ -221,28 +273,30 @@ def render_case_builder_view(container=None):
 
                         async def run_auto_detect():
                             auto_btn.props("loading")
-                            disks = await hal.get_disks()
-                            pools = await hal.get_zpools()
+                            try:
+                                disks = await hal.get_disks()
+                                pools = await hal.get_zpools()
 
-                            lsi_slots, hba_serials = ChassisLocator.scan_lsi_controllers()
-                            onboard_slots = ChassisLocator.scan_motherboard_direct_drives(hba_serials, disks)
-                            auto_btn.props(remove="loading")
+                                lsi_slots, hba_serials = ChassisLocator.scan_lsi_controllers()
+                                onboard_slots = ChassisLocator.scan_motherboard_direct_drives(hba_serials, disks)
 
-                            if not lsi_slots and not onboard_slots:
-                                ui.notify("No hardware controllers or backplane slots could be detected.", type="warning")
-                                return
+                                if not lsi_slots and not onboard_slots:
+                                    ui.notify("No hardware controllers or backplane slots could be detected.", type="warning")
+                                    return
 
-                            new_cfg, msg = ChassisLocator.auto_detect_chassis(disks, pools, lsi_slots, onboard_slots)
-                            if new_cfg:
-                                if config.name:
-                                    new_cfg.name = config.name
-                                if config.rack_location:
-                                    new_cfg.rack_location = config.rack_location
+                                new_cfg, msg = ChassisLocator.auto_detect_chassis(disks, pools, lsi_slots, onboard_slots)
+                                if new_cfg:
+                                    if config.name:
+                                        new_cfg.name = config.name
+                                    if config.rack_location:
+                                        new_cfg.rack_location = config.rack_location
 
-                                chassis_engine.config = new_cfg
-                                chassis_engine.save_config()
-                                ui.notify(msg, type="positive")
-                                render_editor.refresh()
+                                    chassis_engine.config = new_cfg
+                                    chassis_engine.save_config()
+                                    ui.notify(msg, type="positive")
+                                    render_editor.refresh()
+                            finally:
+                                auto_btn.props(remove="loading")
 
                         auto_btn.on_click(run_auto_detect)
 
@@ -307,7 +361,53 @@ def render_case_builder_view(container=None):
 
                         # Grid Visualizer: Strictly Non-Wrapping Column-Major Grid
                         with ui.element("div").classes("w-full overflow-x-auto pb-4"):
-                            grid_style = f"display: grid; grid-template-columns: repeat({comp.cols}, 175px); grid-template-rows: repeat({comp.rows}, 125px); gap: 10px;"
+                            grid_style = (
+                                f"display: grid; "
+                                f"grid-template-columns: repeat({comp.cols}, 175px); "
+                                f"grid-template-rows: repeat({comp.rows}, 125px); "
+                                f"gap: 10px;"
+                            )
                             with ui.element("div").style(grid_style):
                                 for row in range(comp.rows):
                                     for col in range(comp.cols):
+                                        slot_idx = col * comp.rows + row
+                                        if slot_idx < len(comp.slots):
+                                            slot = comp.slots[slot_idx]
+
+                                            def make_click_fn(c=comp, s_i=slot_idx):
+                                                async def fn():
+                                                    await open_slot_editor(c, s_i)
+                                                return fn
+
+                                            _render_bay_card(comp, slot_idx, slot, make_click_fn(comp, slot_idx))
+
+                        # Compartment Geometry Resizer
+                        with ui.expansion("Compartment Dimensions & Layout Settings").classes("w-full mt-2 text-sm text-slate-600"):
+                            with ui.row().classes("items-center gap-4 p-2"):
+                                name_edit = ui.input("Name", value=comp.name).classes("w-60")
+                                cols_edit = ui.number("Columns", value=comp.cols, min=1, max=12).classes("w-28")
+                                rows_edit = ui.number("Rows", value=comp.rows, min=1, max=12).classes("w-28")
+                                int_edit = ui.checkbox("Internal / Non-Hotswap", value=comp.is_internal)
+
+                                def save_geometry(c=comp, n=name_edit, co=cols_edit, ro=rows_edit, ie=int_edit):
+                                    c.name = n.value.strip() or c.name
+                                    c.cols = int(co.value or c.cols)
+                                    c.rows = int(ro.value or c.rows)
+                                    c.is_internal = bool(ie.value)
+                                    _sync_compartment_slots(c)
+                                    chassis_engine.save_config()
+                                    ui.notify(f"Updated {c.name} dimensions", type="positive")
+                                    render_editor.refresh()
+
+                                ui.button("Apply Changes", on_click=save_geometry).props("dense outline color=primary")
+
+    render_editor()
+
+
+# Aliases for backward compatibility
+case_builder_view = render_case_builder_view
+
+
+def get_chassis_engine() -> ChassisEngine:
+    """Safe fallback export if any view attempts to import get_chassis_engine."""
+    return chassis_engine
