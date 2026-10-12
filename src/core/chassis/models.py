@@ -111,12 +111,33 @@ class ChassisPresets:
 
     @staticmethod
     def supermicro_12_4_2(name="Supermicro 12x4x2", rack="Rack 01 (4U)") -> "ChassisConfig":
-        """Supermicro 12 Front (3x4) + 4 Inside Top Sleds (1x4) + 2 Rear Boot Sleds (Motherboard SATA)."""
-        front_slots = [BaySlot(slot_id=f"Bay {i:02d}") for i in range(1, 13)]
-        top_slots = [BaySlot(slot_id=f"Bay {i:02d}", slot_type=SlotType.INTERNAL_SLED) for i in range(13, 17)]
+        """
+        Supermicro 12 Front (3x4) + 4 Inside Top Sleds (1x4) + 2 Rear Boot Sleds (Motherboard SATA).
+        Front follows Supermicro Column-Major ordering (Slot 00 at bottom-left):
+          Row 3 (Top):    Slot 02, Slot 05, Slot 08, Slot 11
+          Row 2 (Middle): Slot 01, Slot 04, Slot 07, Slot 10
+          Row 1 (Bottom): Slot 00, Slot 03, Slot 06, Slot 09
+        """
+        # Formatted in visual display order (Row 3, then Row 2, then Row 1)
+        front_slots = [
+            # Top visual row
+            BaySlot(slot_id="Slot 02"), BaySlot(slot_id="Slot 05"), BaySlot(slot_id="Slot 08"), BaySlot(slot_id="Slot 11"),
+            # Middle visual row
+            BaySlot(slot_id="Slot 01"), BaySlot(slot_id="Slot 04"), BaySlot(slot_id="Slot 07"), BaySlot(slot_id="Slot 10"),
+            # Bottom visual row
+            BaySlot(slot_id="Slot 00"), BaySlot(slot_id="Slot 03"), BaySlot(slot_id="Slot 06"), BaySlot(slot_id="Slot 09"),
+        ]
+
+        top_slots = [
+            BaySlot(slot_id="Inside 00", slot_type=SlotType.INTERNAL_SLED),
+            BaySlot(slot_id="Inside 01", slot_type=SlotType.INTERNAL_SLED),
+            BaySlot(slot_id="Inside 02", slot_type=SlotType.INTERNAL_SLED),
+            BaySlot(slot_id="Inside 03", slot_type=SlotType.INTERNAL_SLED),
+        ]
+
         rear_slots = [
-            BaySlot(slot_id="Rear Boot 1 (SATA)", slot_type=SlotType.HOTSWAP_BAY),
-            BaySlot(slot_id="Rear Boot 2 (SATA)", slot_type=SlotType.HOTSWAP_BAY),
+            BaySlot(slot_id="Rear Boot-L (SATA)", slot_type=SlotType.HOTSWAP_BAY),
+            BaySlot(slot_id="Rear Boot-R (SATA)", slot_type=SlotType.HOTSWAP_BAY),
         ]
 
         return ChassisConfig(
@@ -128,15 +149,32 @@ class ChassisPresets:
                 Compartment(id="rear", name="Rear Boot Sleds (Motherboard SATA)", rows=1, cols=2, slots=rear_slots),
             ]
         )
+
     @staticmethod
     def supermicro_36bay_4u(name="Supermicro 36-Bay 4U", rack="Rack 01 (4U)") -> "ChassisConfig":
-        """Supermicro SC847 4U: 24 Front (6x4) + 12 Rear (3x4) + 2 Internal Boot Devices."""
-        front_slots = [BaySlot(slot_id=f"Bay {i:02d}") for i in range(1, 25)]
-        rear_slots = [BaySlot(slot_id=f"Rear {i:02d}") for i in range(25, 37)]
+        """
+        Supermicro SC847 4U: 24 Front (6x4) + 12 Rear (3x4) + 2 Internal Boot.
+        Follows Supermicro Column-Major ordering (Slot 00 at bottom-left).
+        """
+        front_slots = []
+        # 6 rows x 4 cols: generate from top row (Row 5) down to bottom row (Row 0)
+        for r in reversed(range(6)):
+            for c in range(4):
+                slot_num = (c * 6) + r
+                front_slots.append(BaySlot(slot_id=f"Slot {slot_num:02d}"))
+
+        rear_slots = []
+        # Rear 3 rows x 4 cols: Slots 24 to 35
+        for r in reversed(range(3)):
+            for c in range(4):
+                slot_num = 24 + (c * 3) + r
+                rear_slots.append(BaySlot(slot_id=f"Rear {slot_num:02d}"))
+
         boot_slots = [
-            BaySlot(slot_id="OS Boot 1", slot_type=SlotType.SATADOM),
-            BaySlot(slot_id="OS Boot 2", slot_type=SlotType.SATADOM),
+            BaySlot(slot_id="OS Boot-L", slot_type=SlotType.SATADOM),
+            BaySlot(slot_id="OS Boot-R", slot_type=SlotType.SATADOM),
         ]
+
         return ChassisConfig(
             name=name,
             rack_location=rack,
