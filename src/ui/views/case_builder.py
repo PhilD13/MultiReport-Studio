@@ -18,8 +18,23 @@ from src.core.chassis import (
 from src.core.chassis.drift import ChassisDriftAuditor, ChassisDriftSummary
 
 
-def render_case_builder_view(config_mgr: ConfigManager, hal: StorageHardwareBackend, chassis_engine: ChassisEngine):
-    config = chassis_engine.config
+def render_case_builder_view(config_mgr=None, hal=None, chassis_engine=None, *args, **kwargs):
+    # Fallback resolver if called via positional arguments or container context
+    if not config_mgr or not hal or not chassis_engine:
+        from src.config.manager import ConfigManager
+        from src.hal.live import HostSystemBackend
+        from src.hal.simulator import SimulatorBackend
+        from src.core.chassis import ChassisEngine
+
+        cfg_m = ConfigManager()
+        cfg_m.config.system.simulator_mode
+        h = SimulatorBackend() if cfg_m.config.system.simulator_mode else HostSystemBackend()
+        ce = ChassisEngine()
+        config_mgr = config_mgr or cfg_m
+        hal = hal or h
+        chassis_engine = chassis_engine or ce
+
+    config = config_mgr.config
 
     drift_state = {"summary": None, "live_slots": []}
 
