@@ -110,13 +110,13 @@ class ChassisPresets:
     """Factory creating pre-configured layouts for common enterprise & custom cases."""
 
     @staticmethod
-    def supermicro_12_4_2(name="Supermicro 12x4x2", rack="Rack 01 (4U)") -> ChassisConfig:
-        """Your exact configuration: 12 Front (3x4), 4 Top (1x4), 2 Rear (1x2)."""
-        front_slots = [BaySlot(slot_id=f"Bay {i}") for i in range(1, 13)]
-        top_slots = [BaySlot(slot_id=f"Bay {i}", slot_type=SlotType.INTERNAL_SLED) for i in range(13, 17)]
+    def supermicro_12_4_2(name="Supermicro 12x4x2", rack="Rack 01 (4U)") -> "ChassisConfig":
+        """Supermicro 12 Front (3x4) + 4 Inside Top Sleds (1x4) + 2 Rear Boot Sleds (Motherboard SATA)."""
+        front_slots = [BaySlot(slot_id=f"Bay {i:02d}") for i in range(1, 13)]
+        top_slots = [BaySlot(slot_id=f"Bay {i:02d}", slot_type=SlotType.INTERNAL_SLED) for i in range(13, 17)]
         rear_slots = [
-            BaySlot(slot_id="Boot-L (Bay 17)", slot_type=SlotType.HOTSWAP_BAY),
-            BaySlot(slot_id="Boot-R (Bay 18)", slot_type=SlotType.HOTSWAP_BAY),
+            BaySlot(slot_id="Rear Boot 1 (SATA)", slot_type=SlotType.HOTSWAP_BAY),
+            BaySlot(slot_id="Rear Boot 2 (SATA)", slot_type=SlotType.HOTSWAP_BAY),
         ]
 
         return ChassisConfig(
@@ -125,7 +125,7 @@ class ChassisPresets:
             compartments=[
                 Compartment(id="front", name="Front Hot-Swap (12 Bays)", rows=3, cols=4, slots=front_slots),
                 Compartment(id="top", name="Inside Top Sleds (4 Bays)", is_internal=True, rows=1, cols=4, slots=top_slots),
-                Compartment(id="rear", name="Rear Boot Sleds (2 Bays)", rows=1, cols=2, slots=rear_slots),
+                Compartment(id="rear", name="Rear Boot Sleds (Motherboard SATA)", rows=1, cols=2, slots=rear_slots),
             ]
         )
     @staticmethod

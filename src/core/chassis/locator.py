@@ -368,18 +368,28 @@ class ChassisLocator:
             if serial and any(h_s in serial or serial in h_s for h_s in hba_serials):
                 continue
 
-            # Classify Onboard Storage Type
+            # Classify Onboard Storage Type (Detecting Rear Boot Sleds vs Motherboard DOMs)
             if "nvme" in dev_name:
                 s_type = SlotType.M2_NVME
                 label = f"M.2 NVMe Slot {m2_idx}"
+                c_id = "onboard"
+                c_name = "Motherboard & Internal NVMe"
+                is_int = True
                 m2_idx += 1
             elif "DOM" in model.upper() or "SATADOM" in model.upper():
                 s_type = SlotType.SATADOM
                 label = f"SATADOM {satadom_idx}"
+                c_id = "onboard"
+                c_name = "Motherboard Boot (SATADOM)"
+                is_int = True
                 satadom_idx += 1
             else:
-                s_type = SlotType.INTERNAL_SLED
-                label = f"Internal SATA {satadom_idx}"
+                # Direct-attached motherboard SATA SSDs (e.g. rear 2.5" boot caddies on Supermicro)
+                s_type = SlotType.HOTSWAP_BAY
+                label = f"Rear Boot {satadom_idx}"
+                c_id = "rear"
+                c_name = "Rear Boot Sleds (Motherboard SATA)"
+                is_int = False
                 satadom_idx += 1
 
             discovered.append(
@@ -393,9 +403,9 @@ class ChassisLocator:
                     col=len(discovered) + 1,
                     row=1,
                     bay_label=label,
-                    compartment_id="onboard",
-                    compartment_name="Motherboard & Boot Devices",
-                    is_internal=True,
+                    compartment_id=c_id,
+                    compartment_name=c_name,
+                    is_internal=is_int,
                     slot_type=s_type,
                     source="onboard_direct",
                 )

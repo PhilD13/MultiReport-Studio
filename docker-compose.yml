@@ -18,14 +18,16 @@ services:
       - /dev:/dev
       - /sys:/sys:ro
       - /run/udev:/run/udev:ro
+      # TrueNAS Host Tools pass-through (provides sas2ircu, sas3ircu, storcli)
+      - /usr/sbin:/host/sbin:ro
+      - /usr/local/sbin:/host/local_sbin:ro
       # TrueNAS Host OS identification & Local Timezone
       - /etc/version:/etc/version:ro
       - /etc/localtime:/etc/localtime:ro
       - /etc/timezone:/etc/timezone:ro
-      # Live development & legacy script mounts:
+      # Live development & script mounts:
       - ./src:/app/src
       - ./legacy:/app/legacy
-      # Persistent storage & logs:
       - ./config:/config
       - ./reports:/reports
       - ./DS_Logs:/DS_Logs
