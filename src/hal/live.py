@@ -16,6 +16,28 @@ from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry, V
 logger = logging.getLogger("multireport.hal.live")
 
 
+def _read_scsi_vpd_page80(dev_name: str) -> Optional[str]:
+    """Reads ASCII Unit Serial Number directly from kernel SCSI VPD Page 0x80."""
+    candidates = [
+        Path(f"/sys/block/{dev_name}/device/vpd_pg80"),
+        Path(f"/sys/class/block/{dev_name}/device/vpd_pg80"),
+    ]
+    for p in candidates:
+        if p.exists():
+            try:
+                raw = p.read_bytes()
+                # SCSI VPD 0x80: Byte 0=device type, Byte 1=page code (0x80),
+                # Bytes 2-3=page length, Bytes 4..4+len = serial number
+                if len(raw) >= 4 and raw[1] == 0x80:
+                    length = int.from_bytes(raw[2:4], "big")
+                    sn = raw[4:4 + length].decode("ascii", errors="replace").strip()
+                    if sn and sn.isprintable():
+                        return sn
+            except Exception:
+                pass
+    return None
+
+
 class HostSystemBackend(StorageHardwareBackend):
     def __init__(self):
         self._zpool_bin = self._find_binary("zpool")
@@ -113,26 +135,40 @@ class HostSystemBackend(StorageHardwareBackend):
                 temp = smart_data.get("temperature", {}).get("current", 0)
 
                 # -------------------------------------------------------------
-                # 1. AUTHORITATIVE SERIAL NUMBER & MODEL RESOLUTION (SAS & SATA)
+                # 1. AUTHORITATIVE SERIAL NUMBER & MODEL (SAS / SCSI / SATA / NVME)
                 # -------------------------------------------------------------
-                # smartctl is authoritative because it queries SCSI VPD page 0x80 / ATA IDENTIFY directly
+                serial = ""
+                # Priority 1: smartctl JSON output
                 smart_serial = (smart_data.get("serial_number") or "").strip()
                 if smart_serial:
                     serial = smart_serial
-                elif raw_lsblk_serial and raw_lsblk_serial.upper() != "UNKNOWN_SERIAL":
-                    serial = raw_lsblk_serial
-                else:
-                    # SysFS fallback for SAS drives
-                    sys_serial_file = Path(f"/sys/block/{name}/device/serial")
-                    if sys_serial_file.exists():
-                        try:
-                            serial = sys_serial_file.read_text(encoding="utf-8", errors="replace").strip()
-                        except Exception:
-                            serial = "UNKNOWN_SERIAL"
-                    else:
-                        serial = "UNKNOWN_SERIAL"
 
-                # Authoritative model resolution (handles scsi_model_name for SAS)
+                # Priority 2: Kernel SCSI VPD page 0x80 (direct sysfs binary query for SAS)
+                if not serial or serial.upper() == "UNKNOWN_SERIAL":
+                    vpd_sn = _read_scsi_vpd_page80(name)
+                    if vpd_sn:
+                        serial = vpd_sn
+
+                # Priority 3: sysfs serial text attribute
+                if not serial or serial.upper() == "UNKNOWN_SERIAL":
+                    for sf in (Path(f"/sys/block/{name}/device/serial"), Path(f"/sys/block/{name}/device/device/serial")):
+                        if sf.exists():
+                            try:
+                                s_val = sf.read_text(encoding="utf-8", errors="replace").strip()
+                                if s_val:
+                                    serial = s_val
+                                    break
+                            except Exception:
+                                pass
+
+                # Priority 4: lsblk serial
+                if not serial and raw_lsblk_serial and raw_lsblk_serial.upper() != "UNKNOWN_SERIAL":
+                    serial = raw_lsblk_serial
+
+                if not serial:
+                    serial = "UNKNOWN_SERIAL"
+
+                # Authoritative model resolution
                 smart_model = (
                     smart_data.get("model_name")
                     or smart_data.get("scsi_model_name")
@@ -227,6 +263,12 @@ class HostSystemBackend(StorageHardwareBackend):
                 # Normalized power_on_hours across all protocols
                 if not poh:
                     poh = smart_data.get("power_on_time", {}).get("hours", 0)
+
+                # Fallback temperature check for SAS drives
+                if temp == 0 and is_scsi:
+                    scsi_temp = smart_data.get("scsi_temperature", {}).get("current", 0)
+                    if scsi_temp:
+                        temp = scsi_temp
 
                 disks.append(
                     DiskTelemetry(

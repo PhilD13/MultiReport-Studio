@@ -506,77 +506,126 @@ class ChassisLocator:
     ) -> int:
         """
         Populates an existing chassis layout with live hardware, binding strictly
-        by serial number or normalized backplane slot addresses.
+        by 1:1 normalized slot index. Prevents drive duplication and clears empty bays.
         """
         disk_map = {d.serial.strip().upper(): d for d in disks if d.serial}
         mapped_count = 0
 
+        # Group hardware slots strictly by enclosure
         front_by_slot = {s.slot_normalized: s for s in lsi_slots if s.enclosure_id == "2"}
         top_by_slot = {s.slot_normalized: s for s in lsi_slots if s.enclosure_id == "1"}
         rear_by_slot = {s.slot_normalized: s for s in lsi_slots if s.enclosure_id == "3"}
 
         for comp in chassis.compartments:
+            # Determine if this compartment's slot names are 0-indexed or 1-indexed
+            all_nums = []
+            for s in comp.slots:
+                m = re.search(r'\d+', s.slot_id)
+                if m:
+                    all_nums.append(int(m.group(0)))
+            is_zero_indexed = (min(all_nums) == 0) if all_nums else True
+
+            # -------------------------------------------------------------
+            # 1. FRONT COMPARTMENT (Enc: 2)
+            # -------------------------------------------------------------
             if comp.id == "front":
-                for idx, slot in enumerate(comp.slots):
-                    target_hw = None
+                for slot_pos, slot in enumerate(comp.slots):
                     m = re.search(r'\d+', slot.slot_id)
-                    if m:
-                        num = int(m.group(0))
-                        target_hw = front_by_slot.get(num) or front_by_slot.get(num - 1)
-                    if not target_hw and idx in front_by_slot:
-                        target_hw = front_by_slot[idx]
+                    slot_target_idx = (int(m.group(0)) if is_zero_indexed else int(m.group(0)) - 1) if m else slot_pos
 
+                    target_hw = front_by_slot.get(slot_target_idx)
                     if target_hw:
                         cls._assign_slot(slot, target_hw, disk_map)
                         mapped_count += 1
+                    else:
+                        cls._clear_slot(slot)
 
+            # -------------------------------------------------------------
+            # 2. MID-CHASSIS INTERNAL COMPARTMENT (Enc: 1)
+            # -------------------------------------------------------------
             elif comp.id == "top":
-                for idx, slot in enumerate(comp.slots):
-                    target_hw = None
+                for slot_pos, slot in enumerate(comp.slots):
                     m = re.search(r'\d+', slot.slot_id)
-                    if m:
-                        num = int(m.group(0))
-                        target_hw = top_by_slot.get(num) or top_by_slot.get(num - 1)
-                    if not target_hw and idx in top_by_slot:
-                        target_hw = top_by_slot[idx]
+                    slot_target_idx = (int(m.group(0)) if is_zero_indexed else int(m.group(0)) - 1) if m else slot_pos
 
+                    target_hw = top_by_slot.get(slot_target_idx)
                     if target_hw:
                         cls._assign_slot(slot, target_hw, disk_map)
                         mapped_count += 1
+                    else:
+                        cls._clear_slot(slot)
 
-            elif comp.id in ("rear", "boot"):
+            # -------------------------------------------------------------
+            # 3. REAR HOT-SWAP COMPARTMENT (Enc: 3 or Onboard SATA)
+            # -------------------------------------------------------------
+            elif comp.id == "rear":
                 if rear_by_slot:
-                    for idx, slot in enumerate(comp.slots):
-                        target_hw = None
+                    # Enclosure 3 SAS/SATA backplane (e.g. SC847 rear 12 bays)
+                    for slot_pos, slot in enumerate(comp.slots):
                         m = re.search(r'\d+', slot.slot_id)
-                        if m:
-                            num = int(m.group(0))
-                            target_hw = rear_by_slot.get(num) or rear_by_slot.get(num - 1)
-                        if not target_hw and idx in rear_by_slot:
-                            target_hw = rear_by_slot[idx]
+                        slot_target_idx = (int(m.group(0)) if is_zero_indexed else int(m.group(0)) - 1) if m else slot_pos
 
+                        target_hw = rear_by_slot.get(slot_target_idx)
                         if target_hw:
                             cls._assign_slot(slot, target_hw, disk_map)
                             mapped_count += 1
+                        else:
+                            cls._clear_slot(slot)
                 else:
-                    for idx, ob in enumerate(onboard_slots):
-                        if idx < len(comp.slots):
-                            cls._assign_slot(comp.slots[idx], ob, disk_map)
+                    # Onboard SATA rear boot kit (e.g. Neo CSE829 rear 2 SSDs)
+                    onboard_rear = [ob for ob in onboard_slots if ob.compartment_id == "rear"]
+                    for idx, slot in enumerate(comp.slots):
+                        if idx < len(onboard_rear):
+                            cls._assign_slot(slot, onboard_rear[idx], disk_map)
                             mapped_count += 1
+                        else:
+                            cls._clear_slot(slot)
+
+            # -------------------------------------------------------------
+            # 4. INTERNAL BOOT COMPARTMENT (SATADOM / M.2 NVMe)
+            # -------------------------------------------------------------
+            elif comp.id in ("boot", "dom"):
+                onboard_boot = [ob for ob in onboard_slots if ob.compartment_id == "boot"]
+                for idx, slot in enumerate(comp.slots):
+                    if idx < len(onboard_boot):
+                        cls._assign_slot(slot, onboard_boot[idx], disk_map)
+                        mapped_count += 1
+                    else:
+                        cls._clear_slot(slot)
 
         return mapped_count
 
     @staticmethod
     def _assign_slot(slot: BaySlot, hw: DiscoveredHardwareSlot, disk_map: Dict[str, DiskTelemetry]):
-        """Injects hardware telemetry into a BaySlot."""
-        slot.serial = hw.serial
-        slot.model = hw.model
+        """Injects hardware telemetry into an occupied BaySlot."""
+        slot.serial = hw.serial.strip()
+        slot.model = hw.model.strip()
         slot.address = f"Enc:{hw.enclosure_id} Slot:{hw.slot_raw}"
         slot.slot_type = hw.slot_type
 
-        matched_d = disk_map.get(hw.serial.strip().upper())
+        clean_sn = hw.serial.strip().upper()
+        matched_d = disk_map.get(clean_sn)
         if matched_d:
             slot.device_path = matched_d.device_path
             slot.capacity = matched_d.capacity_human
             slot.pool = matched_d.pool
             slot.temp = matched_d.temperature_c if matched_d.temperature_c > 0 else None
+            slot.led_color = "amber" if matched_d.reallocated_sectors > 0 or matched_d.temperature_c >= 45 else "green"
+        else:
+            slot.device_path = ""
+            slot.capacity = ""
+            slot.pool = ""
+            slot.temp = None
+            slot.led_color = "grey"
+
+    @staticmethod
+    def _clear_slot(slot: BaySlot):
+        """Resets an unpopulated slot to a clean available state."""
+        slot.serial = ""
+        slot.model = ""
+        slot.device_path = ""
+        slot.capacity = ""
+        slot.pool = ""
+        slot.temp = None
+        slot.address = ""
+        slot.led_color = "grey"

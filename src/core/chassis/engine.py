@@ -139,7 +139,6 @@ class ChassisEngine:
                     if matched.pool:
                         slot.pool = matched.pool
 
-                    # Check custom offset for reallocated sectors
                     offset = 0
                     if custom_drives and matched.serial in custom_drives:
                         override_obj = custom_drives[matched.serial]
@@ -148,10 +147,6 @@ class ChassisEngine:
                     net_realloc = max(0, matched.reallocated_sectors - offset)
                     is_ack_realloc = (matched.reallocated_sectors > 0 and net_realloc == 0)
 
-                    # LED Status Logic:
-                    # Red: Unacknowledged bad sectors, pending, uncorrectable, or media errors
-                    # Amber: Acknowledged baseline defects, high temp (>=45°C), or UDMA cable errors
-                    # Green: Zero defects
                     if (
                         net_realloc > 0
                         or matched.current_pending_sectors > 0
