@@ -16,6 +16,16 @@ from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry, V
 logger = logging.getLogger("multireport.hal.live")
 
 
+def normalize_serial(serial: str) -> str:
+    """Normalizes drive serials, stripping Seagate 20-byte SAS VPD padding."""
+    s = (serial or "").strip().upper()
+    # Seagate SAS drives frequently return 20 chars in SCSI VPD 0x80: e.g. 'ZAD32BW00000C730KZK3'
+    # where the first 8 characters ('ZAD32BW0') are the true unit serial number.
+    if len(s) == 20 and s[8:13] == "00000":
+        return s[:8]
+    return s
+
+
 def _read_scsi_vpd_page80(dev_name: str) -> Optional[str]:
     """Reads ASCII Unit Serial Number directly from kernel SCSI VPD Page 0x80."""
     candidates = [
@@ -26,13 +36,11 @@ def _read_scsi_vpd_page80(dev_name: str) -> Optional[str]:
         if p.exists():
             try:
                 raw = p.read_bytes()
-                # SCSI VPD 0x80: Byte 0=device type, Byte 1=page code (0x80),
-                # Bytes 2-3=page length, Bytes 4..4+len = serial number
                 if len(raw) >= 4 and raw[1] == 0x80:
                     length = int.from_bytes(raw[2:4], "big")
                     sn = raw[4:4 + length].decode("ascii", errors="replace").strip()
                     if sn and sn.isprintable():
-                        return sn
+                        return normalize_serial(sn)
             except Exception:
                 pass
     return None
@@ -135,35 +143,35 @@ class HostSystemBackend(StorageHardwareBackend):
                 temp = smart_data.get("temperature", {}).get("current", 0)
 
                 # -------------------------------------------------------------
-                # 1. AUTHORITATIVE SERIAL NUMBER & MODEL (SAS / SCSI / SATA / NVME)
+                # 1. AUTHORITATIVE SERIAL & MODEL RESOLUTION (SAS, SATA, NVMe)
                 # -------------------------------------------------------------
                 serial = ""
-                # Priority 1: smartctl JSON output
+                # Priority 1: smartctl serial_number
                 smart_serial = (smart_data.get("serial_number") or "").strip()
                 if smart_serial:
-                    serial = smart_serial
+                    serial = normalize_serial(smart_serial)
 
-                # Priority 2: Kernel SCSI VPD page 0x80 (direct sysfs binary query for SAS)
+                # Priority 2: Kernel SCSI VPD page 0x80 direct binary read
                 if not serial or serial.upper() == "UNKNOWN_SERIAL":
                     vpd_sn = _read_scsi_vpd_page80(name)
                     if vpd_sn:
                         serial = vpd_sn
 
-                # Priority 3: sysfs serial text attribute
+                # Priority 3: sysfs serial attribute
                 if not serial or serial.upper() == "UNKNOWN_SERIAL":
                     for sf in (Path(f"/sys/block/{name}/device/serial"), Path(f"/sys/block/{name}/device/device/serial")):
                         if sf.exists():
                             try:
                                 s_val = sf.read_text(encoding="utf-8", errors="replace").strip()
                                 if s_val:
-                                    serial = s_val
+                                    serial = normalize_serial(s_val)
                                     break
                             except Exception:
                                 pass
 
                 # Priority 4: lsblk serial
                 if not serial and raw_lsblk_serial and raw_lsblk_serial.upper() != "UNKNOWN_SERIAL":
-                    serial = raw_lsblk_serial
+                    serial = normalize_serial(raw_lsblk_serial)
 
                 if not serial:
                     serial = "UNKNOWN_SERIAL"
@@ -230,7 +238,6 @@ class HostSystemBackend(StorageHardwareBackend):
                 # 3. SAS / SCSI Log Page Telemetry (Seagate Enterprise SAS)
                 # ---------------------------------------------------------
                 elif is_scsi:
-                    # SCSI Grown Defect List (Reallocated Sectors)
                     scsi_defects = smart_data.get("scsi_grown_defect_list")
                     if scsi_defects is not None:
                         try:
@@ -238,13 +245,16 @@ class HostSystemBackend(StorageHardwareBackend):
                         except (ValueError, TypeError):
                             reallocated = 0
 
-                    # SCSI Error Counter Log (Read, Write, and Verify uncorrected errors)
                     scsi_errors = smart_data.get("scsi_error_counter_log", {})
                     if scsi_errors:
                         read_uncorr = scsi_errors.get("read", {}).get("total_uncorrected_errors", 0)
                         write_uncorr = scsi_errors.get("write", {}).get("total_uncorrected_errors", 0)
                         verify_uncorr = scsi_errors.get("verify", {}).get("total_uncorrected_errors", 0)
                         uncorrectable = read_uncorr + write_uncorr + verify_uncorr
+
+                    # SCSI Temperature Log Page fallback
+                    if temp == 0:
+                        temp = smart_data.get("scsi_temperature", {}).get("current", 0)
 
                 # ---------------------------------------------------------
                 # 4. NVMe Health Log Telemetry
@@ -260,15 +270,8 @@ class HostSystemBackend(StorageHardwareBackend):
                         if not temp:
                             temp = nvme_log.get("temperature", 0)
 
-                # Normalized power_on_hours across all protocols
                 if not poh:
                     poh = smart_data.get("power_on_time", {}).get("hours", 0)
-
-                # Fallback temperature check for SAS drives
-                if temp == 0 and is_scsi:
-                    scsi_temp = smart_data.get("scsi_temperature", {}).get("current", 0)
-                    if scsi_temp:
-                        temp = scsi_temp
 
                 disks.append(
                     DiskTelemetry(

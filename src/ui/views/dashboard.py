@@ -60,9 +60,9 @@ def render_dashboard_view(config_mgr: ConfigManager, hal: StorageHardwareBackend
             title_str = f"{bay.slot_id} — /dev/{dev_clean}" if dev_clean else f"{bay.slot_id} — (Unassigned)"
             bay_dialog_title.set_text(title_str)
             bay_dialog_body.clear()
-
+            from src.core.chassis.locator import serials_match
             # Find matching disk for full metrics
-            matched_d = next((d for d in disk_table.rows if d.get("serial") == bay.serial), {})
+           matched_d = next((d for d in disk_table.rows if serials_match(d.get("serial", ""), bay.serial)), {})
 
             with bay_dialog_body:
                 with ui.row().classes("justify-between w-full border-b py-1"):

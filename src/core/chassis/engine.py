@@ -1,3 +1,8 @@
+"""
+src/core/chassis/engine.py
+Manages chassis layout persistence, telemetry enrichment, and rendering to HTML.
+"""
+
 import os
 import sys
 import json
@@ -17,6 +22,7 @@ from src.core.chassis.models import (
     SlotType,
 )
 from src.core.chassis.renderer import ChassisRenderer
+from src.core.chassis.locator import normalize_serial, serials_match
 from src.hal.base import DiskTelemetry, PoolTelemetry
 
 logger = logging.getLogger("multireport.chassis.engine")
@@ -33,8 +39,6 @@ def _resolve_chassis_paths() -> Tuple[Path, Path, Path]:
         app_root = PROJECT_ROOT
 
     user_chassis_file = cfg_root / "user" / "chassis_layout.json"
-
-    # Backward compatibility: migrate /config/chassis_layout.json if present
     legacy_file = cfg_root / "chassis_layout.json"
     if not user_chassis_file.exists() and legacy_file.exists():
         user_chassis_file.parent.mkdir(parents=True, exist_ok=True)
@@ -61,7 +65,6 @@ class ChassisEngine:
 
     @staticmethod
     def recommend_preset(disk_count: int) -> str:
-        """Suggests the best-matching chassis preset based on physical drive counts."""
         if disk_count <= 8:
             return "Standard 8-Bay 2U"
         elif disk_count <= 16:
@@ -82,7 +85,6 @@ class ChassisEngine:
             except Exception as e:
                 logger.error(f"Failed to load {self.config_path}: {e}")
 
-        # Start unconfigured on a fresh server so the user can accept a recommendation
         return ChassisConfig(name="Storage Server", rack_location="", compartments=[])
 
     def save_config(self, cfg: Optional[ChassisConfig] = None):
@@ -118,14 +120,30 @@ class ChassisEngine:
         pools: List[PoolTelemetry],
         custom_drives: Optional[Dict[str, Any]] = None,
     ):
-        disk_by_serial = {d.serial.strip().upper(): d for d in disks if d.serial}
+        disk_by_serial: Dict[str, DiskTelemetry] = {}
+        for d in disks:
+            if d.serial:
+                disk_by_serial[d.serial.strip().upper()] = d
+                norm = normalize_serial(d.serial)
+                if norm:
+                    disk_by_serial[norm] = d
+
         disk_by_dev = {d.name.strip(): d for d in disks if d.name}
 
         for comp in self.config.compartments:
             for slot in comp.slots:
                 matched: Optional[DiskTelemetry] = None
-                if slot.serial and slot.serial.strip().upper() in disk_by_serial:
-                    matched = disk_by_serial[slot.serial.strip().upper()]
+                slot_sn = slot.serial.strip().upper() if slot.serial else ""
+                norm_sn = normalize_serial(slot.serial) if slot.serial else ""
+
+                if slot_sn:
+                    matched = disk_by_serial.get(slot_sn) or disk_by_serial.get(norm_sn)
+                    if not matched:
+                        for k, v in disk_by_serial.items():
+                            if serials_match(slot_sn, k):
+                                matched = v
+                                break
+
                 elif slot.device_path:
                     dev_clean = slot.device_path.replace("/dev/", "").strip()
                     if dev_clean in disk_by_dev:
