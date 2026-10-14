@@ -74,15 +74,29 @@ class ChassisLocator:
         "/usr/local/sbin",
         "/usr/bin",
         "/usr/local/bin",
+        "/sbin",
+        "/bin",
         "/host/sbin",
         "/host/local_sbin",
+        "/host/bin",
+        "/host/local_bin",
+        "/opt/lsi/bin",
+        "/opt/MegaRAID/storcli",
+        "/app/legacy",
+        "/app",
     ]
 
     EXPANDER_PATTERNS = ["SAS2X", "SAS3X", "EXPANDER", "ENCLOSURE"]
 
     @classmethod
+    def scan_sysfs_scsi_fallback(cls) -> List[DiscoveredHardwareSlot]:
+        """SysFS SCSI fallback wrapper pointing to motherboard direct scans."""
+        logger.info("Using SysFS SCSI direct device fallback scan.")
+        return cls.scan_motherboard_direct_drives(set())
+
+    @classmethod
     def find_tool(cls, tool_name: str) -> Optional[str]:
-        """Locates binary in system PATH or container host mount paths."""
+        """Locates binary in system PATH, host mounts, or application directories."""
         cmd = shutil.which(tool_name)
         if cmd and os.access(cmd, os.X_OK):
             return cmd
@@ -112,7 +126,7 @@ class ChassisLocator:
                 text=True,
                 timeout=10
             )
-            if proc.returncode == 0 and proc.stdout:
+            if proc.stdout:
                 matches = re.findall(r'^\s*(\d+)\s+', proc.stdout, re.MULTILINE)
                 for m in matches:
                     try:
@@ -120,9 +134,9 @@ class ChassisLocator:
                     except ValueError:
                         pass
         except Exception as e:
-            logger.debug(f"Could not parse '{tool_bin} list': {e}")
+            logger.warning(f"Could not execute '{tool_bin} list': {e}")
 
-        # Fallback to checking index 0, 1, 2 if tool list returned no parseable lines
+        # Fallback to checking indices 0, 1, 2, 3 if tool list returned no parseable lines
         return indexes if indexes else [0, 1, 2, 3]
 
     @classmethod
@@ -143,9 +157,10 @@ class ChassisLocator:
             path = cls.find_tool(t)
             if path:
                 tools_to_check.append(path)
+                logger.info(f"Discovered HBA management tool: {path}")
 
         if not tools_to_check:
-            logger.info("No LSI HBA tools found (sas2ircu/sas3ircu/storcli).")
+            logger.warning("No LSI HBA tools found (sas2ircu/sas3ircu/storcli) in search paths.")
             return discovered, hba_serials, controllers
 
         seen_keys: Set[str] = set()
@@ -162,10 +177,8 @@ class ChassisLocator:
                         text=True,
                         timeout=15
                     )
-                    if disp_proc.returncode != 0:
-                        continue
 
-                    stdout_text = disp_proc.stdout
+                    stdout_text = disp_proc.stdout or ""
                     has_serial = "Serial" in stdout_text
 
                     ctrl_obj = DiscoveredController(
@@ -174,12 +187,11 @@ class ChassisLocator:
                         is_active=has_serial,
                     )
 
-                    # Skip empty controllers or JBODs that aren't currently hosting disks
+                    # Skip empty controllers or standby JBOD cards
                     if not has_serial:
                         controllers.append(ctrl_obj)
                         continue
 
-                    # Filter out expander slots first to get true disk slot counts
                     raw_slots_found = []
                     for match in re.finditer(r'Slot\s*#\s*:\s*(\d+)', stdout_text):
                         raw_slots_found.append(int(match.group(1)))
@@ -222,10 +234,8 @@ class ChassisLocator:
                             # Enclosure-Aware Routing Semantics (matching map_disks.py)
                             # -------------------------------------------------------------
                             if enc == "2":
-                                # Enc: 2 is the primary front backplane
-                                # SC847 24-front: slots 0-23 (6 rows x 4 cols)
-                                # CSE829 12-front: slots 0-11 (3 rows x 4 cols)
-                                # Check if maximum front slot exceeds 11 (24-bay large backplane)
+                                # Enc: 2 is Front backplane
+                                # Determine if 24-bay large backplane (Owen) vs 12-bay (Neo)
                                 is_24bay = any(s > 11 for s in raw_slots_found if s != 24)
                                 rows = 6 if is_24bay else 3
                                 col_num = (raw_slot // rows) + 1
@@ -251,7 +261,6 @@ class ChassisLocator:
 
                             elif enc == "1":
                                 # Enc: 1 is Supermicro internal 4-bay mid-chassis bracket
-                                # Slots are typically reported as 4, 5, 6, 7
                                 internal_idx = (raw_slot - 4) if raw_slot >= 4 else raw_slot
                                 slot_obj = DiscoveredHardwareSlot(
                                     serial=serial,
@@ -272,7 +281,7 @@ class ChassisLocator:
                                 )
 
                             elif enc == "3":
-                                # Enc: 3 is Supermicro rear hot-swap backplane (e.g. SC847 12-bay rear)
+                                # Enc: 3 is Supermicro rear hot-swap backplane
                                 rows = 3
                                 col_num = (raw_slot // rows) + 1
                                 row_num = (raw_slot % rows) + 1
@@ -296,7 +305,6 @@ class ChassisLocator:
                                 )
 
                             else:
-                                # Generic/External JBOD Enclosure
                                 slot_obj = DiscoveredHardwareSlot(
                                     serial=serial,
                                     model=model,
@@ -353,7 +361,7 @@ class ChassisLocator:
 
             # 1. Direct sysfs fast read
             if sys_dev.exists():
-                for s_file in (sys_dev / "serial", sys_dev / "device" / "serial"):
+                for s_file in (sys_dev / "serial", sys_dev / "device" / "serial", sys_dev / "vpd_pg80"):
                     if s_file.exists():
                         try:
                             val = s_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -372,7 +380,7 @@ class ChassisLocator:
                         except Exception:
                             pass
 
-            # 2. smartctl / lsblk fallback
+            # 2. smartctl fallback
             if not serial or not model:
                 try:
                     smart_proc = subprocess.run(
@@ -413,7 +421,7 @@ class ChassisLocator:
                 is_int = True
                 satadom_idx += 1
             else:
-                # Direct Motherboard SATA (e.g. Neo's 2 rear boot SSDs: sdn and sdr)
+                # Direct Motherboard SATA (e.g. Neo rear boot SSDs: sdn and sdr)
                 s_type = SlotType.HOTSWAP_BAY
                 label = f"Rear Boot-{rear_boot_idx} (SATA)"
                 c_id = "rear"
@@ -452,7 +460,9 @@ class ChassisLocator:
         Determines the optimal server chassis layout from discovered controllers,
         enclosures, and disks. Used on first setup or when reset to defaults.
         """
-        lsi_slots, hba_serials, controllers = cls.scan_lsi_controllers()
+        scan_res = cls.scan_lsi_controllers()
+        lsi_slots = scan_res[0]
+        hba_serials = scan_res[1]
         onboard_slots = cls.scan_motherboard_direct_drives(hba_serials)
 
         if not lsi_slots and not onboard_slots:
@@ -508,7 +518,6 @@ class ChassisLocator:
         for comp in chassis.compartments:
             if comp.id == "front":
                 for idx, slot in enumerate(comp.slots):
-                    # Check matching slot index (supporting both 0-indexed and 1-indexed bay names)
                     target_hw = None
                     m = re.search(r'\d+', slot.slot_id)
                     if m:
@@ -536,7 +545,6 @@ class ChassisLocator:
                         mapped_count += 1
 
             elif comp.id in ("rear", "boot"):
-                # Prefer LSI Enclosure 3 rear bays if present (Owen SC847 rear)
                 if rear_by_slot:
                     for idx, slot in enumerate(comp.slots):
                         target_hw = None
@@ -551,7 +559,6 @@ class ChassisLocator:
                             cls._assign_slot(slot, target_hw, disk_map)
                             mapped_count += 1
                 else:
-                    # Fall back to onboard direct SATA / NVMe (Neo rear boot sleds)
                     for idx, ob in enumerate(onboard_slots):
                         if idx < len(comp.slots):
                             cls._assign_slot(comp.slots[idx], ob, disk_map)
