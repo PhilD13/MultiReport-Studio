@@ -11,6 +11,8 @@ config/user/*
 !config/user/.gitkeep
 config/*.json
 config/*.tmp
+keep/*
+tests/*
 
 # Legacy Runtime Sandbox (Git only tracks executable scripts in legacy/)
 legacy/disklayout_config.json

@@ -157,17 +157,17 @@ class ChassisPresets:
         Follows Supermicro Column-Major ordering (Slot 00 at bottom-left).
         """
         front_slots = []
-        # 6 rows x 4 cols: generate from top row (Row 5) down to bottom row (Row 0)
+        # 6 rows x 4 cols: generate from top visual row down to bottom row
         for r in reversed(range(6)):
             for c in range(4):
                 slot_num = (c * 6) + r
                 front_slots.append(BaySlot(slot_id=f"Slot {slot_num:02d}"))
 
         rear_slots = []
-        # Rear 3 rows x 4 cols: Slots 24 to 35
+        # Rear 3 rows x 4 cols: Slots 00 to 11
         for r in reversed(range(3)):
             for c in range(4):
-                slot_num = 24 + (c * 3) + r
+                slot_num = (c * 3) + r
                 rear_slots.append(BaySlot(slot_id=f"Rear {slot_num:02d}"))
 
         boot_slots = [
