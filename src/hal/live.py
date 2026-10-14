@@ -1,8 +1,15 @@
+"""
+src/hal/live.py
+Hardware Abstraction Layer implementation querying live Linux block devices,
+smartctl (SATA, SAS/SCSI, NVMe), and OpenZFS pool status.
+"""
+
 import json
 import logging
 import asyncio
 import shutil
 import os
+from pathlib import Path
 from typing import List, Dict, Any, Optional
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry, VdevNode
 
@@ -92,19 +99,49 @@ class HostSystemBackend(StorageHardwareBackend):
                     continue
 
                 path = dev.get("path", f"/dev/{name}")
-                serial = dev.get("serial") or "UNKNOWN_SERIAL"
-                model = dev.get("model") or "Generic Device"
+                raw_lsblk_serial = (dev.get("serial") or "").strip()
+                model = (dev.get("model") or "").strip()
                 size = int(dev.get("size") or 0)
                 is_rotational = dev.get("rota", True)
                 transport = (dev.get("tran") or "").lower()
 
-                drive_type = "NVME" if "nvme" in name or transport == "nvme" else ("HDD" if is_rotational else "SSD")
                 assigned_pool = pool_map.get(name, "")
 
                 # Detailed smartctl JSON query
                 smart_data = await self.get_raw_smart(path)
                 smart_passed = smart_data.get("smart_status", {}).get("passed", True)
                 temp = smart_data.get("temperature", {}).get("current", 0)
+
+                # -------------------------------------------------------------
+                # 1. AUTHORITATIVE SERIAL NUMBER & MODEL RESOLUTION (SAS & SATA)
+                # -------------------------------------------------------------
+                # smartctl is authoritative because it queries SCSI VPD page 0x80 / ATA IDENTIFY directly
+                smart_serial = (smart_data.get("serial_number") or "").strip()
+                if smart_serial:
+                    serial = smart_serial
+                elif raw_lsblk_serial and raw_lsblk_serial.upper() != "UNKNOWN_SERIAL":
+                    serial = raw_lsblk_serial
+                else:
+                    # SysFS fallback for SAS drives
+                    sys_serial_file = Path(f"/sys/block/{name}/device/serial")
+                    if sys_serial_file.exists():
+                        try:
+                            serial = sys_serial_file.read_text(encoding="utf-8", errors="replace").strip()
+                        except Exception:
+                            serial = "UNKNOWN_SERIAL"
+                    else:
+                        serial = "UNKNOWN_SERIAL"
+
+                # Authoritative model resolution (handles scsi_model_name for SAS)
+                smart_model = (
+                    smart_data.get("model_name")
+                    or smart_data.get("scsi_model_name")
+                    or smart_data.get("scsi_product")
+                )
+                if smart_model:
+                    model = smart_model.strip()
+                elif not model:
+                    model = "Generic Device"
 
                 reallocated = 0
                 pending = 0
@@ -120,16 +157,20 @@ class HostSystemBackend(StorageHardwareBackend):
                 is_scsi = (protocol == "SCSI" or transport == "sas")
 
                 if "nvme" in name or transport == "nvme":
+                    drive_type = "NVME"
                     interface_type = "NVME"
                 elif is_scsi:
+                    drive_type = "HDD" if is_rotational else "SSD"
                     interface_type = "SAS"
                 elif transport == "usb":
+                    drive_type = "HDD" if is_rotational else "SSD"
                     interface_type = "USB"
                 else:
+                    drive_type = "HDD" if is_rotational else "SSD"
                     interface_type = "SATA"
 
                 # ---------------------------------------------------------
-                # 1. ATA / SATA Specific Attributes
+                # 2. ATA / SATA Specific Attributes
                 # ---------------------------------------------------------
                 if not is_scsi and interface_type != "NVME":
                     ata_table = smart_data.get("ata_smart_attributes", {}).get("table", [])
@@ -150,13 +191,16 @@ class HostSystemBackend(StorageHardwareBackend):
                             wear_rem = attr.get("value", 100)
 
                 # ---------------------------------------------------------
-                # 2. SAS / SCSI Log Page Telemetry (Seagate Enterprise SAS)
+                # 3. SAS / SCSI Log Page Telemetry (Seagate Enterprise SAS)
                 # ---------------------------------------------------------
                 elif is_scsi:
                     # SCSI Grown Defect List (Reallocated Sectors)
                     scsi_defects = smart_data.get("scsi_grown_defect_list")
                     if scsi_defects is not None:
-                        reallocated = int(scsi_defects)
+                        try:
+                            reallocated = int(scsi_defects)
+                        except (ValueError, TypeError):
+                            reallocated = 0
 
                     # SCSI Error Counter Log (Read, Write, and Verify uncorrected errors)
                     scsi_errors = smart_data.get("scsi_error_counter_log", {})
@@ -167,7 +211,7 @@ class HostSystemBackend(StorageHardwareBackend):
                         uncorrectable = read_uncorr + write_uncorr + verify_uncorr
 
                 # ---------------------------------------------------------
-                # 3. NVMe Health Log Telemetry
+                # 4. NVMe Health Log Telemetry
                 # ---------------------------------------------------------
                 elif interface_type == "NVME":
                     nvme_log = smart_data.get("nvme_smart_health_information_log", {})
@@ -194,7 +238,7 @@ class HostSystemBackend(StorageHardwareBackend):
                         interface_type=interface_type,
                         pool=assigned_pool,
                         capacity_bytes=size,
-                        capacity_human=f"{round(size / (1024**3), 1)} GB",
+                        capacity_human=f"{round(size / (1024**3), 1)} GB" if size < (1024**4) else f"{round(size / (1024**4), 2)} TB",
                         temperature_c=temp,
                         smart_status="PASSED" if smart_passed else "FAILED",
                         reallocated_sectors=reallocated,
@@ -259,6 +303,7 @@ class HostSystemBackend(StorageHardwareBackend):
         return pools
 
     async def get_raw_smart(self, device_path: str) -> Dict[str, Any]:
+        """Queries smartctl JSON representation with automatic SCSI/SAS fallback."""
         try:
             proc = await asyncio.create_subprocess_exec(
                 "smartctl", "-j", "-a", device_path,
@@ -266,6 +311,20 @@ class HostSystemBackend(StorageHardwareBackend):
                 stderr=asyncio.subprocess.PIPE
             )
             stdout, _ = await proc.communicate()
-            return json.loads(stdout.decode("utf-8"))
+            data = json.loads(stdout.decode("utf-8", errors="replace"))
+            if data and data.get("serial_number"):
+                return data
+        except Exception:
+            pass
+
+        # Explicit SCSI/SAS device type query fallback
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "smartctl", "-j", "-a", "-d", "scsi", device_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            stdout, _ = await proc.communicate()
+            return json.loads(stdout.decode("utf-8", errors="replace"))
         except Exception:
             return {}

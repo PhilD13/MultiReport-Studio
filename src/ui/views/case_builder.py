@@ -453,6 +453,14 @@ def render_case_builder_view(
                 sn_str = d.serial if d.serial else "NO_SERIAL"
                 disk_options[d.serial] = f"S/N: {sn_str} — /dev/{d.name} ({d.model} - {d.capacity_human}) [{pool_name}]"
 
+            # Retain any slots that already have hardware assigned so they are never blanked out
+            for comp in cfg.compartments:
+                for slot in comp.slots:
+                    if slot.serial and slot.serial not in disk_options:
+                        dev_hint = f" (/dev/{slot.drive_id})" if slot.device_path else ""
+                        model_hint = f" [{slot.model}]" if slot.model else ""
+                        disk_options[slot.serial] = f"S/N: {slot.serial}{dev_hint}{model_hint} [Backplane Slot]"
+
             with editor_container:
                 if not cfg.compartments:
                     with ui.card().classes("w-full p-8 text-center bg-slate-50 border border-slate-200"):
