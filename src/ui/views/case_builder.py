@@ -37,7 +37,7 @@ def render_case_builder_view(
     hal: Optional[StorageHardwareBackend] = None,
     chassis_engine: Optional[ChassisEngine] = None,
     *args,
-    **kwargs
+    **kwargs,
 ):
     """Renders the comprehensive chassis builder, hardware detector, and bay mapper."""
 
@@ -143,7 +143,7 @@ def render_case_builder_view(
                     auto_btn = ui.button(
                         "Auto-Detect Backplane & Bays",
                         icon="auto_fix_high",
-                        on_click=run_auto_detect
+                        on_click=run_auto_detect,
                     ).props("dense flat color=indigo text-xs")
 
                     # Drift Checker Trigger
@@ -170,7 +170,7 @@ def render_case_builder_view(
                             ui.notify(
                                 f"Hardware drift detected ({summary.moved_count} moved, "
                                 f"{summary.replaced_count} replaced, {summary.missing_count} missing).",
-                                type="warning"
+                                type="warning",
                             )
                         else:
                             ui.notify("Physical hardware is perfectly aligned with saved layout.", type="positive")
@@ -178,13 +178,13 @@ def render_case_builder_view(
                     drift_btn = ui.button(
                         "Check Hardware Drift",
                         icon="fact_check",
-                        on_click=run_drift_check
+                        on_click=run_drift_check,
                     ).props("dense flat color=teal text-xs")
 
                     ui.button(
                         "Add Custom Compartment",
                         icon="add_box",
-                        on_click=lambda: add_comp_dialog.open()
+                        on_click=lambda: add_comp_dialog.open(),
                     ).props("dense flat color=secondary text-xs")
 
                     def save_layout():
@@ -214,7 +214,7 @@ def render_case_builder_view(
                             ui.label("Physical Hardware Drift Detected").classes("text-base")
                             ui.badge(
                                 f"{summary.moved_count} Moved | {summary.replaced_count} Replaced | {summary.missing_count} Missing",
-                                color="amber-9"
+                                color="amber-9",
                             ).props("text-color=white text-xs")
 
                         def resolve_drift():
@@ -241,13 +241,296 @@ def render_case_builder_view(
             ui.label("Chassis Metadata & Rack Location").classes("font-bold text-base text-slate-800 mb-2")
 
             with ui.row().classes("w-full gap-4 items-center flex-wrap"):
-                ui.input(
+                name_input = ui.input(
                     label="Chassis / Server Display Name",
-                    value=chassis_engine.config.name
-                ).bind_value(chassis_engine.config, "name").classes("w-72").props("dense outlined")
+                    value=chassis_engine.config.name,
+                ).classes("w-72").props("dense outlined")
+                name_input.bind_value(chassis_engine.config, "name")
 
-                ui.input(
+                rack_input = ui.input(
                     label="Rack Physical Location",
                     placeholder="e.g. Rack 01 (U14 - U17)",
-                    value=chassis_engine.config.rack_location
-                ).bind_value(chassis_engine.
+                    value=chassis_engine.config.rack_location,
+                ).classes("w-72").props("dense outlined")
+                rack_input.bind_value(chassis_engine.config, "rack_location")
+
+                # Preset Selector
+                with ui.row().classes("items-center gap-2 ml-auto"):
+                    preset_select = ui.select(
+                        options=list(preset_map.keys()),
+                        value="Supermicro 36-Bay 4U (24 Front + 12 Rear)",
+                        label="Chassis Preset",
+                    ).classes("w-72").props("dense outlined")
+
+                    def apply_preset():
+                        factory = preset_map.get(preset_select.value)
+                        if factory:
+                            new_cfg = factory()
+                            new_cfg.name = chassis_engine.config.name or new_cfg.name
+                            new_cfg.rack_location = chassis_engine.config.rack_location
+                            chassis_engine.config = new_cfg
+                            chassis_engine.save_config()
+                            ui.notify(f"Applied preset: {preset_select.value}", type="info")
+                            render_editor.refresh()
+
+                    ui.button("Apply Preset", icon="view_quilt", on_click=apply_preset).props("dense flat color=secondary")
+
+        # =========================================================
+        # 4. MODAL: AUTO-DISCOVERY & TOPOLOGY REVIEW
+        # =========================================================
+        with ui.dialog() as auto_detect_dialog, ui.card().classes("w-[780px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
+            with ui.row().classes("items-center gap-2 border-b pb-2 w-full"):
+                ui.icon("auto_fix_high", size="1.8rem").classes("text-indigo-600")
+                with ui.column().classes("gap-0"):
+                    ui.label("Backplane & Controller Auto-Discovery").classes("text-lg font-bold text-slate-800")
+                    ui.label("Inspect discovered storage controllers and drive enclosures before updating.").classes("text-xs text-slate-500")
+
+            discovery_modal_body = ui.column().classes("w-full gap-3 my-2")
+
+            def render_discovery_modal():
+                discovery_modal_body.clear()
+                with discovery_modal_body:
+                    controllers: List[DiscoveredController] = detected_state["controllers"]
+                    all_live: List[DiscoveredHardwareSlot] = detected_state["all_live"]
+                    rec_msg: str = detected_state["rec_msg"]
+
+                    # 1. Controller Summary Strip
+                    ui.label("Detected Storage Controllers (HBAs / Onboard)").classes("font-bold text-xs text-slate-700")
+                    with ui.row().classes("w-full gap-2 flex-wrap"):
+                        if controllers:
+                            for ctrl in controllers:
+                                bg_c = "bg-green-50 border-green-300" if ctrl.is_active else "bg-slate-100 border-slate-300"
+                                badge_c = "green-8" if ctrl.is_active else "slate"
+                                stat_txt = f"{ctrl.drive_count} Drives" if ctrl.is_active else "Empty / Standby"
+                                with ui.card().classes(f"p-2 border {bg_c} rounded shadow-2xs flex-1 min-w-[200px]"):
+                                    with ui.row().classes("justify-between items-center w-full"):
+                                        ui.label(f"{ctrl.tool.upper()} [Index {ctrl.index}]").classes("font-bold text-xs text-slate-800")
+                                        ui.badge(stat_txt, color=badge_c).props("text-color=white text-[10px]")
+                                    enc_str = ", ".join(f"Enc:{e}" for e in sorted(ctrl.enclosures)) if ctrl.enclosures else "No Enclosures"
+                                    ui.label(enc_str).classes("text-[10px] text-slate-500 font-mono mt-1")
+                        else:
+                            ui.label("Direct SAS/SATA sysfs discovery").classes("text-xs text-slate-500 italic")
+
+                    # 2. Enclosure Breakdown
+                    ui.label("Discovered Enclosure Topologies").classes("font-bold text-xs text-slate-700 mt-2")
+                    enc2 = [s for s in all_live if s.enclosure_id == "2"]
+                    enc1 = [s for s in all_live if s.enclosure_id == "1"]
+                    enc3 = [s for s in all_live if s.enclosure_id == "3"]
+                    onboard = [s for s in all_live if s.enclosure_id == "onboard"]
+
+                    with ui.column().classes("w-full bg-slate-50 p-3 rounded border border-slate-200 text-xs gap-1 font-mono"):
+                        if enc2:
+                            ui.label(f"• Enc: 2 [Front Backplane]: {len(enc2)} drives detected (Slots {min(s.slot_raw for s in enc2)}–{max(s.slot_raw for s in enc2)})").classes("text-blue-900 font-bold")
+                        if enc1:
+                            ui.label(f"• Enc: 1 [Mid-Chassis Internal]: {len(enc1)} drives detected (Slots {min(s.slot_raw for s in enc1)}–{max(s.slot_raw for s in enc1)})").classes("text-amber-900 font-bold")
+                        if enc3:
+                            ui.label(f"• Enc: 3 [Rear Backplane]: {len(enc3)} drives detected (Slots {min(s.slot_raw for s in enc3)}–{max(s.slot_raw for s in enc3)})").classes("text-indigo-900 font-bold")
+                        if onboard:
+                            ui.label(f"• Onboard [Direct Motherboard SATA/NVMe]: {len(onboard)} drives detected").classes("text-emerald-900 font-bold")
+
+                    # 3. Recommended Preset Banner
+                    with ui.card().classes("w-full p-3 bg-indigo-50 border border-indigo-200 rounded"):
+                        ui.label("Chassis Recommendation:").classes("font-bold text-xs text-indigo-950")
+                        ui.label(rec_msg).classes("text-xs text-indigo-800 font-semibold")
+
+            with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2"):
+                ui.button("Cancel", on_click=auto_detect_dialog.close).props("flat dense")
+
+                with ui.row().classes("gap-2 items-center"):
+                    # Option A: Map drives into active layout (preserves custom compartment names)
+                    def apply_to_active_layout():
+                        lsi_slots = detected_state["lsi_slots"]
+                        onboard_slots = detected_state["onboard_slots"]
+                        disks = detected_state["disks"]
+                        count = ChassisLocator.populate_chassis_with_hardware(
+                            chassis_engine.config, lsi_slots, onboard_slots, disks
+                        )
+                        chassis_engine.save_config()
+                        auto_detect_dialog.close()
+                        ui.notify(f"Mapped {count} drives into active chassis layout!", type="positive")
+                        render_editor.refresh()
+
+                    # Option B: Adopt recommended preset
+                    def apply_recommended_preset():
+                        rec_cfg: Optional[ChassisConfig] = detected_state["rec_cfg"]
+                        if rec_cfg:
+                            rec_cfg.name = chassis_engine.config.name or rec_cfg.name
+                            rec_cfg.rack_location = chassis_engine.config.rack_location
+                            chassis_engine.config = rec_cfg
+                            chassis_engine.save_config()
+                            auto_detect_dialog.close()
+                            ui.notify("Adopted recommended chassis preset and mapped all drives!", type="positive")
+                            render_editor.refresh()
+
+                    if chassis_engine.config.compartments:
+                        ui.button(
+                            "Map into Current Layout",
+                            icon="input",
+                            on_click=apply_to_active_layout,
+                        ).props("dense flat color=primary text-xs")
+
+                    ui.button(
+                        "Adopt Recommended Preset",
+                        icon="done_all",
+                        on_click=apply_recommended_preset,
+                    ).props("dense color=primary text-xs")
+
+        # =========================================================
+        # 5. DIALOG: ADD CUSTOM COMPARTMENT
+        # =========================================================
+        with ui.dialog() as add_comp_dialog, ui.card().classes("w-[520px] p-6 gap-3 border border-slate-300 shadow-2xl"):
+            ui.label("Add Custom Compartment").classes("text-lg font-bold text-slate-800")
+            ui.label("Define a custom chassis section, drawer, or internal boot area.").classes("text-xs text-slate-500 mb-2")
+
+            comp_name_in = ui.input(label="Compartment Title", value="Custom Bays").classes("w-full").props("dense outlined")
+            comp_rack_in = ui.input(label="Rack Unit / Location Tag (Optional)", placeholder="e.g. U14-U17").classes("w-full").props("dense outlined")
+            comp_internal_cb = ui.checkbox("Internal Device / Lid Required (e.g. SATADOM / Sleds)", value=False).props("dense")
+
+            with ui.row().classes("w-full gap-4"):
+                comp_rows_in = ui.number("Rows", value=3, min=1, max=20).classes("flex-1").props("dense outlined")
+                comp_cols_in = ui.number("Columns", value=4, min=1, max=20).classes("flex-1").props("dense outlined")
+
+            with ui.row().classes("w-full gap-4"):
+                comp_prefix_in = ui.input("Bay Label Prefix", value="Bay ").classes("flex-1").props("dense outlined")
+                comp_start_in = ui.number("Start Numbering At", value=1, min=0).classes("flex-1").props("dense outlined")
+
+            with ui.row().classes("justify-end w-full gap-2 mt-4"):
+                ui.button("Cancel", on_click=add_comp_dialog.close).props("flat dense")
+
+                def create_custom_compartment():
+                    rows = int(comp_rows_in.value or 1)
+                    cols = int(comp_cols_in.value or 1)
+                    prefix = comp_prefix_in.value or "Bay "
+                    start_num = int(comp_start_in.value or 1)
+
+                    generated_slots = []
+                    for i in range(rows * cols):
+                        slot_num = start_num + i
+                        slot_type = SlotType.SATADOM if comp_internal_cb.value else SlotType.HOTSWAP_BAY
+                        generated_slots.append(
+                            BaySlot(
+                                slot_id=f"{prefix}{slot_num:02d}",
+                                slot_type=slot_type,
+                            )
+                        )
+
+                    new_comp = Compartment(
+                        id=f"comp_{uuid.uuid4().hex[:6]}",
+                        name=comp_name_in.value.strip() or "Custom Section",
+                        rack_unit=comp_rack_in.value.strip(),
+                        is_internal=comp_internal_cb.value,
+                        rows=rows,
+                        cols=cols,
+                        slots=generated_slots,
+                    )
+
+                    chassis_engine.config.compartments.append(new_comp)
+                    chassis_engine.save_config()
+                    add_comp_dialog.close()
+                    ui.notify(f"Added compartment '{new_comp.name}' with {len(generated_slots)} bays!", type="positive")
+                    render_editor.refresh()
+
+                ui.button("Create Compartment", icon="check", on_click=create_custom_compartment).props("color=primary dense")
+
+        # =========================================================
+        # 6. INTERACTIVE DRIVE ASSIGNMENT EDITOR
+        # =========================================================
+        editor_container = ui.column().classes("w-full gap-4")
+
+        @ui.refreshable
+        async def render_editor():
+            editor_container.clear()
+            disks = await hal.get_disks()
+            pools = await hal.get_zpools()
+
+            chassis_engine.enrich_with_telemetry(disks, pools)
+            cfg = chassis_engine.config
+
+            # Build drive selector options keyed directly by physical Serial Number
+            disk_options: Dict[str, str] = {"": "— Unassigned / Empty Bay —"}
+            for d in disks:
+                pool_name = d.pool or "No Pool"
+                sn_str = d.serial if d.serial else "NO_SERIAL"
+                disk_options[d.serial] = f"S/N: {sn_str} — /dev/{d.name} ({d.model} - {d.capacity_human}) [{pool_name}]"
+
+            with editor_container:
+                if not cfg.compartments:
+                    with ui.card().classes("w-full p-8 text-center bg-slate-50 border border-slate-200"):
+                        ui.icon("dns", size="3rem").classes("text-slate-400 mb-2")
+                        ui.label("No Chassis Compartments Defined").classes("font-bold text-base text-slate-700")
+                        ui.label("Click 'Auto-Detect Backplane & Bays' above or select a preset to begin.").classes("text-xs text-slate-500 mb-4")
+                        ui.button("Auto-Detect Hardware Now", icon="auto_fix_high", on_click=run_auto_detect).props("color=primary dense")
+                    return
+
+                for comp in cfg.compartments:
+                    with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
+                        with ui.row().classes("justify-between items-center w-full mb-3 border-b pb-2 flex-wrap gap-2"):
+                            with ui.row().classes("items-center gap-2"):
+                                ui.icon("dns" if not comp.is_internal else "memory", size="1.4rem").classes("text-blue-700")
+                                ui.label(comp.name).classes("font-bold text-base text-slate-800")
+                                tag_text = "INTERNAL (LID REQUIRED)" if comp.is_internal else "HOT-SWAP"
+                                ui.badge(tag_text, color="amber-9" if comp.is_internal else "blue-8").props("text-color=white text-xs")
+
+                            with ui.row().classes("items-center gap-2"):
+                                ui.label(f"Grid: {comp.rows} rows × {comp.cols} cols ({len(comp.slots)} bays)").classes("text-xs text-slate-500 font-semibold")
+
+                                def delete_comp(target_comp=comp):
+                                    cfg.compartments.remove(target_comp)
+                                    chassis_engine.save_config()
+                                    ui.notify(f"Removed '{target_comp.name}'", type="info")
+                                    render_editor.refresh()
+
+                                ui.button(icon="delete", on_click=delete_comp).props("flat dense color=red text-xs").tooltip("Delete this compartment")
+
+                        # Locked Physical Grid Geometry (No wrapping across columns)
+                        with ui.column().classes("w-full overflow-x-auto pb-2"):
+                            with ui.element("div").style(
+                                f"display: grid; grid-template-columns: repeat({comp.cols}, 175px); gap: 8px; justify-content: start; min-width: fit-content;"
+                            ):
+                                for slot in comp.slots:
+                                    with ui.card().classes("w-[175px] p-2 bg-slate-50 border border-slate-200 shadow-2xs rounded"):
+                                        with ui.row().classes("justify-between items-center w-full mb-1"):
+                                            ui.input(value=slot.slot_id).bind_value(slot, "slot_id").classes("w-20").props("dense outlined text-xs")
+
+                                            ui.select(
+                                                options=[t.value for t in SlotType],
+                                                value=slot.slot_type.value,
+                                            ).on_value_change(
+                                                lambda e, s=slot: setattr(s, "slot_type", SlotType(e.value))
+                                            ).classes("w-20").props("dense outlined text-[10px]")
+
+                                        def assign_drive(selected_serial: str, target_slot: BaySlot = slot):
+                                            target_slot.serial = selected_serial
+                                            if selected_serial:
+                                                d = next((x for x in disks if x.serial == selected_serial), None)
+                                                if d:
+                                                    target_slot.device_path = d.device_path
+                                                    target_slot.model = d.model
+                                                    target_slot.capacity = d.capacity_human
+                                                    target_slot.temp = d.temperature_c if d.temperature_c > 0 else None
+                                                    target_slot.pool = d.pool
+                                            else:
+                                                target_slot.device_path = ""
+                                                target_slot.model = ""
+                                                target_slot.capacity = ""
+                                                target_slot.pool = ""
+                                                target_slot.temp = None
+
+                                        ui.select(
+                                            options=disk_options,
+                                            value=slot.serial if slot.serial in disk_options else "",
+                                            label="Assigned Drive",
+                                            on_change=lambda e, s=slot: assign_drive(e.value, s),
+                                        ).classes("w-full mt-1").props("dense outlined text-xs")
+
+                                        if slot.is_occupied:
+                                            with ui.row().classes("justify-between items-center w-full text-[11px] text-slate-500 mt-1"):
+                                                ui.label(f"Dev: /dev/{slot.device_path.replace('/dev/', '')}").classes("font-mono font-bold text-blue-700 truncate")
+                                                temp_str = f"{slot.temp}°C" if slot.temp else "—"
+                                                ui.label(f"Temp: {temp_str}").classes("font-semibold")
+
+                # Live Layout Preview
+                ui.label("Live Layout & Email Preview").classes("text-lg font-bold text-slate-800 mt-4")
+                ChassisRenderer.render_gui_chassis(cfg)
+
+        ui.timer(0.2, render_editor, once=True)
