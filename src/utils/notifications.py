@@ -1,11 +1,19 @@
+"""
+src/utils/notifications.py
+Handles TrueNAS middlewared mail auto-discovery, manual SMTP configuration,
+credential persistence, and direct email delivery.
+"""
+
 import os
 import json
 import smtplib
+import subprocess
+import shutil
 import logging
 from pathlib import Path
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from typing import Tuple, Dict, Any
+from typing import Tuple, Dict, Any, Optional
 
 from src.config.models import NotificationConfig
 
@@ -30,27 +38,90 @@ MAIL_CONFIG_PATH = _get_mail_config_path()
 
 
 class EmailNotifier:
-    """Direct Python SMTP dispatcher for testing and system alerts."""
+    """Direct Python SMTP dispatcher with automatic TrueNAS discovery."""
 
     @classmethod
-    def _get_smtp_credentials(cls, notif_cfg: NotificationConfig) -> Dict[str, Any]:
-        """Reads credentials from TrueNAS exported mail_config.json or master config."""
+    def auto_discover_truenas_mail(cls) -> Tuple[bool, str, Dict[str, Any]]:
+        """
+        Attempts to query TrueNAS middlewared for mail.config automatically
+        via midclt without requiring the user to run shell commands.
+        """
+        candidates = [
+            "/host/bin/midclt",
+            "/host/sbin/midclt",
+            "/usr/local/bin/midclt",
+            "/usr/bin/midclt",
+            "midclt",
+        ]
+
+        midclt_bin = None
+        for c in candidates:
+            if shutil.which(c) or (Path(c).exists() and os.access(c, os.X_OK)):
+                midclt_bin = c
+                break
+
+        if not midclt_bin:
+            return False, "midclt utility not found in host mounts.", {}
+
+        try:
+            proc = subprocess.run(
+                [midclt_bin, "call", "mail.config"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout.strip())
+                server = data.get("outgoingserver", "")
+                if server:
+                    # Save to persistent mail_config.json
+                    cls.save_mail_config(data)
+                    return True, f"Imported settings for {server}:{data.get('port', 587)}", data
+                return False, "TrueNAS reported no outgoing SMTP server configured.", data
+            return False, f"midclt error: {proc.stderr.strip()[:100]}", {}
+        except Exception as e:
+            return False, f"Auto-discovery error: {e}", {}
+
+    @classmethod
+    def save_mail_config(cls, data: Dict[str, Any]) -> bool:
+        """Saves SMTP credentials to config/user/mail_config.json atomically."""
+        try:
+            target = _get_mail_config_path()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temp = target.with_suffix(".tmp")
+            with open(temp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            temp.replace(target)
+            return True
+        except Exception as e:
+            logger.error(f"Error saving mail config: {e}")
+            return False
+
+    @classmethod
+    def get_smtp_credentials(cls, notif_cfg: NotificationConfig) -> Dict[str, Any]:
+        """Resolves credentials from mail_config.json or master_config fallback."""
         mail_file = _get_mail_config_path()
         if mail_file.exists():
             try:
                 with open(mail_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    return {
-                        "server": data.get("outgoingserver", ""),
-                        "port": int(data.get("port", 465)),
-                        "security": data.get("security", "SSL"),
-                        "user": data.get("user", ""),
-                        "password": data.get("pass", ""),
-                        "from_addr": data.get("fromemail", notif_cfg.from_address),
-                    }
+                    server = data.get("outgoingserver") or data.get("server", "")
+                    if server:
+                        return {
+                            "server": server,
+                            "port": int(data.get("port", 465)),
+                            "security": data.get("security", "SSL"),
+                            "user": data.get("user", ""),
+                            "password": data.get("pass") or data.get("password", ""),
+                            "from_addr": data.get("fromemail") or data.get("from_addr", notif_cfg.from_address),
+                            "from_name": data.get("fromname", "TrueNAS Storage Monitor"),
+                            "source": "TrueNAS mail_config.json",
+                            "oauth": data.get("oauth", {}),
+                        }
             except Exception as e:
                 logger.warning(f"Could not read {mail_file}: {e}")
 
+        # Fallback to manual in-app fields in NotificationConfig
         return {
             "server": notif_cfg.smtp_server,
             "port": notif_cfg.smtp_port,
@@ -58,12 +129,15 @@ class EmailNotifier:
             "user": notif_cfg.smtp_username,
             "password": notif_cfg.smtp_password,
             "from_addr": notif_cfg.from_address,
+            "from_name": "TrueNAS Storage Monitor",
+            "source": "Manual App Configuration",
+            "oauth": {},
         }
 
     @classmethod
     def send_test_email(cls, notif_cfg: NotificationConfig) -> Tuple[bool, str]:
         """Dispatches an instant test message to verify mail delivery."""
-        creds = cls._get_smtp_credentials(notif_cfg)
+        creds = cls.get_smtp_credentials(notif_cfg)
         server_host = creds["server"]
         port = creds["port"]
         security = creds["security"]
@@ -76,12 +150,12 @@ class EmailNotifier:
             return False, "No recipient email address configured."
 
         if not server_host:
-            return False, "No outgoing SMTP server configured. Export via 'midclt call mail.config > config/user/mail_config.json'."
+            return False, "No outgoing SMTP server configured. Use Auto-Import or enter SMTP details below."
 
         try:
             msg = MIMEMultipart("alternative")
             msg["Subject"] = "[Multi-Report] SMTP Test Notification"
-            msg["From"] = f"TrueNAS Storage Monitor <{from_email}>"
+            msg["From"] = f"{creds.get('from_name', 'Storage Monitor')} <{from_email}>"
             msg["To"] = ", ".join(to_addrs)
 
             html_body = f"""
@@ -89,14 +163,15 @@ class EmailNotifier:
             <body style="font-family: sans-serif; background: #f8fafc; padding: 20px; color: #1e293b;">
                 <div style="max-width: 600px; margin: 0 auto; background: white; border: 1px solid #cbd5e1; border-radius: 8px; padding: 24px;">
                     <h2 style="color: #0284c7; margin-top: 0;">Multi-Report Test Email</h2>
-                    <p>This is a test notification confirming that email delivery from your TrueNAS storage container is fully operational.</p>
+                    <p>This notification confirms that email delivery from your TrueNAS storage container is fully operational.</p>
                     <table style="width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 14px;">
+                        <tr><td style="padding: 6px; font-weight: bold;">Configuration Source:</td><td style="padding: 6px;">{creds['source']}</td></tr>
                         <tr><td style="padding: 6px; font-weight: bold;">SMTP Server:</td><td style="padding: 6px;">{server_host}:{port}</td></tr>
-                        <tr><td style="padding: 6px; font-weight: bold;">Security:</td><td style="padding: 6px;">{security}</td></tr>
-                        <tr><td style="padding: 6px; font-weight: bold;">Sender:</td><td style="padding: 6px;">{from_email}</td></tr>
+                        <tr><td style="padding: 6px; font-weight: bold;">Security Protocol:</td><td style="padding: 6px;">{security}</td></tr>
+                        <tr><td style="padding: 6px; font-weight: bold;">Sender Address:</td><td style="padding: 6px;">{from_email}</td></tr>
                         <tr><td style="padding: 6px; font-weight: bold;">Recipients:</td><td style="padding: 6px;">{', '.join(to_addrs)}</td></tr>
                     </table>
-                    <p style="margin-top: 20px; font-size: 12px; color: #64748b;">Dispatched by multireport-gui v5.0 Native</p>
+                    <p style="margin-top: 20px; font-size: 12px; color: #64748b;">Dispatched by Multi-Report Native Engine</p>
                 </div>
             </body>
             </html>
@@ -117,7 +192,7 @@ class EmailNotifier:
                     s.sendmail(from_email, to_addrs, msg.as_string())
 
             logger.info(f"Test email successfully sent to {to_addrs}")
-            return True, f"Test email sent to {', '.join(to_addrs)}!"
+            return True, f"Test email successfully delivered to {', '.join(to_addrs)}!"
 
         except Exception as e:
             logger.error(f"Failed to send test email: {e}")
@@ -125,8 +200,8 @@ class EmailNotifier:
 
     @classmethod
     def send_report_email(cls, notif_cfg: NotificationConfig, subject: str, html_body: str) -> Tuple[bool, str]:
-        """Dispatches the compiled HTML storage report using TrueNAS SMTP settings."""
-        creds = cls._get_smtp_credentials(notif_cfg)
+        """Dispatches the compiled HTML storage report."""
+        creds = cls.get_smtp_credentials(notif_cfg)
         server_host = creds["server"]
         port = creds["port"]
         security = creds["security"]
@@ -138,12 +213,12 @@ class EmailNotifier:
         if not to_addrs:
             return False, "No recipient email address configured."
         if not server_host:
-            return False, "No outgoing SMTP server configured in /config/user/mail_config.json."
+            return False, "No outgoing SMTP server configured."
 
         try:
             msg = MIMEMultipart("alternative")
             msg["Subject"] = subject
-            msg["From"] = f"TrueNAS Storage Monitor <{from_email}>"
+            msg["From"] = f"{creds.get('from_name', 'Storage Monitor')} <{from_email}>"
             msg["To"] = ", ".join(to_addrs)
             msg.attach(MIMEText(html_body, "html"))
 
