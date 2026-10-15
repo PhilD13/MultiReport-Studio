@@ -6,32 +6,32 @@ services:
             container_name: multireport-gui
             restart: unless-stopped
             privileged: true
-                network_mode: "host"
-                    security_opt:
-                        - apparmor:unconfined
-                        environment:
-                            - PYTHONUNBUFFERED=1
-                            - PYTHONPATH=/app
-                            - CONFIG_FILE=/config/master_config.json
-                            volumes:
-                                # Hardware, Udev & Kernel metrics
-                                - /dev:/dev
-                                - /sys:/sys:ro
-                                - /run/udev:/run/udev:ro
-                                # TrueNAS Middleware Socket (enables direct midclt mail & pool queries)
-                                - /var/run/middleware/middlewared.sock:/var/run/middleware/middlewared.sock:ro
-                                # TrueNAS Host Tools pass-through (provides sas2ircu, sas3ircu, storcli, midclt)
-                                - /usr/sbin:/host/sbin:ro
-                                - /usr/local/sbin:/host/local_sbin:ro
-                                - /usr/bin:/host/bin:ro
-                                - /usr/local/bin:/host/local_bin:ro
-                                # TrueNAS Host OS identification & Local Timezone
-                                - /etc/version:/etc/version:ro
-                                - /etc/localtime:/etc/localtime:ro
-                                - /etc/timezone:/etc/timezone:ro
-                                # Live development & script mounts:
-                                - ./src:/app/src
-                                - ./legacy:/app/legacy
-                                - ./config:/config
-                                - ./reports:/reports
-                                - ./DS_Logs:/DS_Logs
+            network_mode: "host"
+            security_opt:
+              - apparmor:unconfined
+            environment:
+              - PYTHONUNBUFFERED=1
+              - PYTHONPATH=/app
+              - CONFIG_FILE=/config/master_config.json
+            volumes:
+            # Hardware, Udev & Kernel metrics
+              - /dev:/dev
+              - /sys:/sys:ro
+              - /run/udev:/run/udev:ro
+            # TrueNAS Middleware Socket (enables direct midclt mail & pool queries)
+              - /var/run/middleware/middlewared.sock:/var/run/middleware/middlewared.sock:ro
+            # TrueNAS Host Tools pass-through (provides sas2ircu, sas3ircu, storcli, midclt)
+              - /usr/sbin:/host/sbin:ro
+              - /usr/local/sbin:/host/local_sbin:ro
+              - /usr/bin:/host/bin:ro
+              - /usr/local/bin:/host/local_bin:ro
+            # TrueNAS Host OS identification & Local Timezone
+              - /etc/version:/etc/version:ro
+              - /etc/localtime:/etc/localtime:ro
+              - /etc/timezone:/etc/timezone:ro
+            # Live development & script mounts:
+              - ./src:/app/src
+              - ./legacy:/app/legacy
+              - ./config:/config
+              - ./reports:/reports
+              - ./DS_Logs:/DS_Logs
