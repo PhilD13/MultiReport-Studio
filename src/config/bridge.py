@@ -1,13 +1,43 @@
+"""
+src/config/bridge.py
+Serializes the typed MasterConfig Pydantic model into the exact
+multi_report_config.txt Bash format expected by legacy multi_report.sh
+and drive_selftest.sh scripts.
+"""
+
 import os
 import re
+import json
 import logging
 from pathlib import Path
+from typing import Optional, List, Dict, Any
+
 from src.config.models import MasterConfig
 
 logger = logging.getLogger("multireport.config.bridge")
 
-SCRIPT_PATH = Path("/app/legacy/multi_report.sh")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+SCRIPT_PATH = (
+    Path("/app/legacy/multi_report.sh")
+    if Path("/app/legacy/multi_report.sh").exists()
+    else PROJECT_ROOT / "legacy" / "multi_report.sh"
+)
 VERSION_FILE = Path("/etc/version")
+
+
+def _resolve_mail_config_file() -> Optional[Path]:
+    """Finds existing mail configuration file across container and local paths."""
+    candidates = (
+        Path("/config/user/mail_config.json"),
+        Path("/config/mail_config.json"),
+        PROJECT_ROOT / "config" / "user" / "mail_config.json",
+        PROJECT_ROOT / "config" / "mail_config.json",
+    )
+    for p in candidates:
+        if p.exists():
+            return p
+    return None
 
 
 def get_dynamic_script_header() -> str:
@@ -23,7 +53,10 @@ def get_dynamic_script_header() -> str:
             if v_match:
                 version = v_match.group(1)
 
-            d_match = re.search(r'valid_config_version_date="?([0-9]{4}-[0-9]{2}-[0-9]{2})"?', content)
+            d_match = re.search(
+                r'valid_config_version_date="?([0-9]{4}-[0-9]{2}-[0-9]{2})"?',
+                content,
+            )
             if not d_match:
                 d_match = re.search(r'dtd:([0-9]{4}-[0-9]{2}-[0-9]{2})', content)
             if d_match:
@@ -47,22 +80,74 @@ class ConfigBridge:
     def generate_bash_config(config: MasterConfig) -> str:
         """Serializes MasterConfig to the exact multi_report_config.txt Bash format."""
         header_line = get_dynamic_script_header()
+        c = config
+        notif = c.notifications
 
-        to_email = ",".join(config.notifications.to_addresses) if config.notifications.to_addresses else "email@example.com"
-        from_email = config.notifications.from_address or to_email
-        alert_email = config.notifications.alert_email or to_email
+        # -------------------------------------------------------------
+        # 1. Resolve Emails with Fallback to mail_config.json
+        # -------------------------------------------------------------
+        mail_file = _resolve_mail_config_file()
+        fallback_email = "email@example.com"
 
-        realloc_entries = [f"{sn}:{data.reallocated_sectors_offset}" for sn, data in config.custom_drives.items() if data.reallocated_sectors_offset > 0]
+        if mail_file and mail_file.exists():
+            try:
+                with open(mail_file, "r", encoding="utf-8") as f:
+                    m_data = json.load(f)
+                    candidate = (
+                        m_data.get("fromemail")
+                        or m_data.get("user")
+                        or m_data.get("from_addr")
+                    )
+                    if candidate and candidate.strip():
+                        fallback_email = candidate.strip()
+            except Exception as e:
+                logger.debug(f"Could not read mail fallback from {mail_file}: {e}")
+
+        # Check for unconfigured placeholder recipient
+        valid_to = [
+            addr.strip()
+            for addr in notif.to_addresses
+            if addr.strip() and addr.strip() != "email@example.com"
+        ]
+        to_email = ",".join(valid_to) if valid_to else fallback_email
+
+        # Sender and Alert addresses
+        from_email = (
+            notif.from_address
+            if notif.from_address and notif.from_address != "email@example.com"
+            else fallback_email
+        )
+        alert_email = (
+            notif.alert_email
+            if notif.alert_email and notif.alert_email != "email@example.com"
+            else to_email
+        )
+
+        # -------------------------------------------------------------
+        # 2. Reallocated Sector Overrides & Baselines
+        # -------------------------------------------------------------
+        realloc_entries = [
+            f"{sn}:{data.reallocated_sectors_offset}"
+            for sn, data in c.custom_drives.items()
+            if data.reallocated_sectors_offset > 0
+        ]
         realloc_str = ",".join(realloc_entries)
 
-        c = config
+        # -------------------------------------------------------------
+        # 3. Dynamic Hostname Template Resolution for Subject Lines
+        # -------------------------------------------------------------
+        hostname = c.system.host_display_name or "TrueNAS"
+        subj_crit = notif.subject_critical.replace("{hostname}", hostname)
+        subj_warn = notif.subject_warning.replace("{hostname}", hostname)
+        subj_norm = notif.subject_normal.replace("{hostname}", hostname)
+
         g_hdd = c.global_drive_settings.hdd
         g_ssd = c.global_drive_settings.ssd
         g_nvm = c.global_drive_settings.nvme
         st = c.smart_selftest
         ad = c.addons
 
-        # Defensive attribute resolution with safe fallbacks
+        # Defensive threshold attribute resolution with safe defaults
         sectors_warn = getattr(g_hdd, "sectors_warn", getattr(g_hdd, "realloc_sect_warn", 1))
         sectors_crit = getattr(g_hdd, "sectors_crit", getattr(g_hdd, "realloc_sect_crit", 10))
         realloc_warn = getattr(g_hdd, "realloc_warn", getattr(g_hdd, "realloc_evnt_warn", 0))
@@ -78,10 +163,10 @@ class ConfigBridge:
             f'Email="{to_email}"',
             f'From="{from_email}"',
             f'AlertEmail="{alert_email}"',
-            f'AlertOnWarningTemp="{"enable" if c.notifications.alert_on_warning_temp else "disable"}"',
-            f'AlertOnWarningError="{"enable" if c.notifications.alert_on_warning_error else "disable"}"',
-            f'AlertOnCriticalError="{"enable" if c.notifications.alert_on_critical_error else "disable"}"',
-            f'Email_On_Alarm_Only="{"enable" if c.notifications.email_on_alarm_only else "disable"}"',
+            f'AlertOnWarningTemp="{"enable" if notif.alert_on_warning_temp else "disable"}"',
+            f'AlertOnWarningError="{"enable" if notif.alert_on_warning_error else "disable"}"',
+            f'AlertOnCriticalError="{"enable" if notif.alert_on_critical_error else "disable"}"',
+            f'Email_On_Alarm_Only="{"enable" if notif.email_on_alarm_only else "disable"}"',
             'Email_On_Alarm_Only_And_Attachments="enable"',
             "",
             "###### HDD/SSD/NVMe SMART Testing ######",
@@ -107,7 +192,7 @@ class ConfigBridge:
             f'Partition_Check="{"enable" if ad.partition_check else "disable"}"',
             f'Partition_Backup="{"enable" if ad.partition_backup else "disable"}"',
             f'spencer_enable="{"enable" if ad.spencer_enable else "disable"}"',
-            'Multipath=\'off\'',
+            "Multipath='off'",
             "",
             "###### GENERAL THRESHOLDS ######",
             f"PoolUsedWarn={c.zpool_settings.used_warn_percent}",
@@ -175,9 +260,9 @@ class ConfigBridge:
             'SDF_DataEmail="enable"',
             'SDF_DataEmailDay="Mon"',
             "",
-            f'Subject_Line_Critical="{c.notifications.subject_critical}"',
-            f'Subject_Line_Warning="{c.notifications.subject_warning}"',
-            f'Subject_Line_Normal="{c.notifications.subject_normal}"',
+            f'Subject_Line_Critical="{subj_crit}"',
+            f'Subject_Line_Warning="{subj_warn}"',
+            f'Subject_Line_Normal="{subj_norm}"',
             f'HDDreportTitle="{g_hdd.report_title}"',
             f'SSDreportTitle="{g_ssd.report_title}"',
             f'NVMreportTitle="{g_nvm.report_title}"',
@@ -222,7 +307,12 @@ class ConfigBridge:
         return "\n".join(lines) + "\n"
 
     @classmethod
-    def sync_to_file(cls, config: MasterConfig, target_path: str = "/app/legacy/multi_report_config.txt") -> bool:
+    def sync_to_file(
+        cls,
+        config: MasterConfig,
+        target_path: str = "/app/legacy/multi_report_config.txt",
+    ) -> bool:
+        """Atomically synchronizes the MasterConfig state into multi_report_config.txt."""
         try:
             dest = Path(target_path)
             dest.parent.mkdir(parents=True, exist_ok=True)

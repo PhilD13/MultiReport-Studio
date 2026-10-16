@@ -53,16 +53,17 @@ RUN set -x && \
         libio-socket-ssl-perl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install permanent midclt compatibility shim (serving disk queries and TrueNAS host mail config)
+# Install permanent midclt compatibility shim
 RUN printf '#!/usr/bin/env bash\n\
 if [ "$1" = "call" ]; then\n\
     case "$2" in\n\
         system.general.config)\n\
             echo "{\\"ui_port\\": 80, \\"ui_httpsport\\": 443}" ;;\n\
         mail.config)\n\
-            if [ -f /config/mail_config.json ]; then\n\
-                cat /config/mail_config.json\n\
+            if [ -f /config/user/mail_config.json ]; then\n\
+                cat /config/user/mail_config.json\n\
             elif [ -f /config/mail_config.json ]; then\n\
+                cat /config/mail_config.json\n\
             else\n\
                 echo "{}"\n\
             fi ;;\n\
@@ -83,11 +84,9 @@ exit 0\n' > /usr/local/bin/midclt && chmod +x /usr/local/bin/midclt
 
 WORKDIR /app
 
-# Install all Python dependencies (including requests and google-api-client for sendemail.py)
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application and entrypoint
 COPY legacy/ /app/legacy/
 RUN chmod +x /app/legacy/*.sh /app/legacy/*.py 2>/dev/null || true
 

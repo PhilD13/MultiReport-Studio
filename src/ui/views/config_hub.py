@@ -27,7 +27,7 @@ def render_config_hub_view(
     scheduler: AutomatedScheduler,
     chassis_engine: ChassisEngine,
 ):
-    active_nav = {"section": "server"}
+    active_nav = {"section": "wizard"}
     is_dirty = {"modified": False}
 
     if not config_mgr.config.system.host_display_name or config_mgr.config.system.host_display_name == "TrueNAS":
@@ -37,13 +37,13 @@ def render_config_hub_view(
             pass
 
     nav_items = [
+		("wizard", "🚀 Quick-Start Setup Wizard", "Fast initial system configuration"),
         ("server", "🖥️ Server & Email Setup", "Identity, TrueNAS mail sync & SMTP"),
         ("chassis", "🗄️ Chassis & Bay Layout", "Physical backplanes & drive bays"),
         ("zpool", "🏊 Zpool / ZFS Thresholds", "Pool capacity, scrub age & alarms"),
         ("drives", "💽 Global Drive Thresholds", "HDD, SSD & NVMe alert limits"),
         ("custom", "🔧 Custom Drive Overrides", "Per-drive offsets & baselines"),
         ("schedule", "⏱️ S.M.A.R.T. & Multi-Report", "Testing cadence & report triggers"),
-        ("wizard", "🚀 Quick-Start Setup Wizard", "Fast initial system configuration"),
     ]
 
     with ui.row().classes("w-full items-start gap-4 flex-nowrap"):
@@ -119,7 +119,9 @@ def render_config_hub_view(
             section = active_nav["section"]
 
             with canvas_container:
-                if section == "server":
+				if section == "wizard":
+                    render_quickstart_wizard(config_mgr, chassis_engine, active_nav, render_sidebar, render_canvas)
+                elif section == "server":
                     render_server_setup(config_mgr, chassis_engine)
                 elif section == "chassis":
                     render_case_builder_view(config_mgr, hal, chassis_engine)
@@ -131,8 +133,6 @@ def render_config_hub_view(
                     render_custom_drives_view(config_mgr, hal)
                 elif section == "schedule":
                     render_scheduler_view(config_mgr, scheduler, hal)
-                elif section == "wizard":
-                    render_quickstart_wizard(config_mgr, chassis_engine, active_nav, render_sidebar, render_canvas)
 
         render_canvas()
 
