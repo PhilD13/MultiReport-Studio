@@ -34,59 +34,76 @@ def _get_mail_config_path() -> Path:
     return Path("/config/user/mail_config.json")
 
 
-MAIL_CONFIG_PATH = _get_mail_config_path()
-
-
 class EmailNotifier:
     """Direct Python SMTP dispatcher with automatic TrueNAS discovery."""
 
     @classmethod
     def auto_discover_truenas_mail(cls) -> Tuple[bool, str, Dict[str, Any]]:
         """
-        Attempts to query TrueNAS middlewared for mail.config automatically
-        via midclt without requiring the user to run shell commands.
+        Attempts to discover TrueNAS mail configuration:
+        1. Reads existing mail_config.json if already present.
+        2. Executes midclt in the host mount namespace via nsenter (bypassing python version mismatch).
+        3. Falls back gracefully with friendly user guidance.
         """
-        candidates = [
-            "/host/bin/midclt",
-            "/host/sbin/midclt",
-            "/usr/local/bin/midclt",
-            "/usr/bin/midclt",
-            "midclt",
-        ]
+        # Step 1: Check existing files on disk
+        existing_file = _get_mail_config_path()
+        if existing_file.exists():
+            try:
+                with open(existing_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    server = data.get("outgoingserver") or data.get("server")
+                    if server:
+                        # Synchronize into config/user/mail_config.json if from legacy location
+                        cls.save_mail_config(data)
+                        return True, f"Loaded settings for {server}:{data.get('port', 587)}", data
+            except Exception as e:
+                logger.debug(f"Could not parse existing {existing_file}: {e}")
 
-        midclt_bin = None
-        for c in candidates:
-            if shutil.which(c) or (Path(c).exists() and os.access(c, os.X_OK)):
-                midclt_bin = c
-                break
+        # Step 2: Query host via nsenter in host mount namespace
+        nsenter_bin = shutil.which("nsenter")
+        if nsenter_bin:
+            try:
+                proc = subprocess.run(
+                    [nsenter_bin, "-t", "1", "-m", "/usr/bin/midclt", "call", "mail.config"],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout.strip())
+                    server = data.get("outgoingserver", "")
+                    if server:
+                        cls.save_mail_config(data)
+                        return True, f"Imported TrueNAS host settings for {server}:{data.get('port', 587)}", data
+            except Exception as e:
+                logger.debug(f"nsenter midclt attempt failed: {e}")
 
-        if not midclt_bin:
-            return False, "midclt utility not found in host mounts.", {}
+        # Step 3: Direct midclt fallback (if compatible)
+        for midclt_cmd in ["/usr/local/bin/midclt", "/usr/bin/midclt"]:
+            if shutil.which(midclt_cmd):
+                try:
+                    proc = subprocess.run(
+                        [midclt_cmd, "call", "mail.config"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    if proc.returncode == 0 and proc.stdout.strip():
+                        data = json.loads(proc.stdout.strip())
+                        server = data.get("outgoingserver", "")
+                        if server:
+                            cls.save_mail_config(data)
+                            return True, f"Imported settings for {server}", data
+                except Exception:
+                    pass
 
-        try:
-            proc = subprocess.run(
-                [midclt_bin, "call", "mail.config"],
-                capture_output=True,
-                text=True,
-                timeout=8,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                data = json.loads(proc.stdout.strip())
-                server = data.get("outgoingserver", "")
-                if server:
-                    # Save to persistent mail_config.json
-                    cls.save_mail_config(data)
-                    return True, f"Imported settings for {server}:{data.get('port', 587)}", data
-                return False, "TrueNAS reported no outgoing SMTP server configured.", data
-            return False, f"midclt error: {proc.stderr.strip()[:100]}", {}
-        except Exception as e:
-            return False, f"Auto-discovery error: {e}", {}
+        return False, "Could not automatically probe TrueNAS settings. Please enter SMTP details below.", {}
 
     @classmethod
     def save_mail_config(cls, data: Dict[str, Any]) -> bool:
         """Saves SMTP credentials to config/user/mail_config.json atomically."""
         try:
-            target = _get_mail_config_path()
+            target = Path("/config/user/mail_config.json")
             target.parent.mkdir(parents=True, exist_ok=True)
             temp = target.with_suffix(".tmp")
             with open(temp, "w", encoding="utf-8") as f:
@@ -121,7 +138,6 @@ class EmailNotifier:
             except Exception as e:
                 logger.warning(f"Could not read {mail_file}: {e}")
 
-        # Fallback to manual in-app fields in NotificationConfig
         return {
             "server": notif_cfg.smtp_server,
             "port": notif_cfg.smtp_port,
@@ -130,7 +146,7 @@ class EmailNotifier:
             "password": notif_cfg.smtp_password,
             "from_addr": notif_cfg.from_address,
             "from_name": "TrueNAS Storage Monitor",
-            "source": "Manual App Configuration",
+            "source": "Manual Configuration",
             "oauth": {},
         }
 
@@ -150,7 +166,7 @@ class EmailNotifier:
             return False, "No recipient email address configured."
 
         if not server_host:
-            return False, "No outgoing SMTP server configured. Use Auto-Import or enter SMTP details below."
+            return False, "No outgoing SMTP server configured. Please enter your SMTP details below."
 
         try:
             msg = MIMEMultipart("alternative")

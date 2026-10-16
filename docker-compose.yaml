@@ -7,6 +7,7 @@ services:
     restart: unless-stopped
     privileged: true
     network_mode: "host"
+    pid: "host"
     security_opt:
       - apparmor:unconfined
     environment:
@@ -20,7 +21,7 @@ services:
       - /dev:/dev
       - /sys:/sys:ro
       - /run/udev:/run/udev:ro
-      # TrueNAS Middleware Socket (enables in-container midclt mail auto-discovery)
+      # TrueNAS Middleware Socket
       - /var/run/middleware/middlewared.sock:/var/run/middleware/middlewared.sock:ro
       # TrueNAS Host Tools pass-through (provides sas2ircu, sas3ircu, storcli, midclt)
       - /usr/sbin:/host/sbin:ro
