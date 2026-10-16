@@ -22,10 +22,10 @@ from src.ui.views.case_builder import render_case_builder_view
 
 
 def render_config_hub_view(
-    config_mgr: ConfigManager,
-    hal: StorageHardwareBackend,
-    scheduler: AutomatedScheduler,
-    chassis_engine: ChassisEngine,
+        config_mgr: ConfigManager,
+        hal: StorageHardwareBackend,
+        scheduler: AutomatedScheduler,
+        chassis_engine: ChassisEngine,
 ):
     active_nav = {"section": "wizard"}
     is_dirty = {"modified": False}
@@ -37,7 +37,7 @@ def render_config_hub_view(
             pass
 
     nav_items = [
-		("wizard", "🚀 Quick-Start Setup Wizard", "Fast initial system configuration"),
+        ("wizard", "🚀 Quick-Start Setup Wizard", "Fast initial system configuration"),
         ("server", "🖥️ Server & Email Setup", "Identity, TrueNAS mail sync & SMTP"),
         ("chassis", "🗄️ Chassis & Bay Layout", "Physical backplanes & drive bays"),
         ("zpool", "🏊 Zpool / ZFS Thresholds", "Pool capacity, scrub age & alarms"),
@@ -52,7 +52,7 @@ def render_config_hub_view(
         # LEFT COLUMN: HIGH-CONTRAST REACTIVE SIDEBAR NAVIGATION
         # -------------------------------------------------------------
         with ui.card().classes(
-            "w-full md:w-80 lg:w-96 p-3 bg-white border border-slate-300 shadow-sm shrink-0"
+                "w-full md:w-80 lg:w-96 p-3 bg-white border border-slate-300 shadow-sm shrink-0"
         ):
             with ui.row().classes("items-center gap-2 mb-3 pb-2 border-b w-full"):
                 ui.icon("settings", size="1.5rem").classes("text-slate-800")
@@ -81,6 +81,7 @@ def render_config_hub_view(
                                 active_nav["section"] = nav_key
                                 render_sidebar.refresh()
                                 render_canvas.refresh()
+
                             return on_click
 
                         with ui.row().classes(row_cls).on("click", make_click()):
@@ -117,9 +118,8 @@ def render_config_hub_view(
         def render_canvas():
             canvas_container.clear()
             section = active_nav["section"]
-
             with canvas_container:
-				if section == "wizard":
+                if section == "wizard":
                     render_quickstart_wizard(config_mgr, chassis_engine, active_nav, render_sidebar, render_canvas)
                 elif section == "server":
                     render_server_setup(config_mgr, chassis_engine)
@@ -134,7 +134,7 @@ def render_config_hub_view(
                 elif section == "schedule":
                     render_scheduler_view(config_mgr, scheduler, hal)
 
-        render_canvas()
+render_canvas()
 
 
 def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine):
@@ -169,7 +169,6 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                         )
 
                 with ui.row().classes("items-center gap-2"):
-
                     def test_mail_action():
                         test_btn.props("loading")
                         success, msg = EmailNotifier.send_test_email(notif)
@@ -365,7 +364,8 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                 ).bind_value(notif, "subject_normal").classes("w-full").props("dense outlined text-xs")
 
 
-def render_quickstart_wizard(config_mgr: ConfigManager, chassis_engine: ChassisEngine, active_nav, render_sidebar, render_canvas):
+def render_quickstart_wizard(config_mgr: ConfigManager, chassis_engine: ChassisEngine, active_nav, render_sidebar,
+                             render_canvas):
     """Streamlined initial setup focusing purely on Identity, Email, and Schedules."""
     config = config_mgr.config
     sys_cfg = config.system
