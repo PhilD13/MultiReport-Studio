@@ -23,7 +23,7 @@ services:
       - /run/udev:/run/udev:ro
       # TrueNAS Middleware Socket
       - /var/run/middleware/middlewared.sock:/var/run/middleware/middlewared.sock:ro
-      # TrueNAS Host Tools pass-through (provides sas2ircu, sas3ircu, storcli, midclt)
+      # TrueNAS Host Tools pass-through
       - /usr/sbin:/host/sbin:ro
       - /usr/local/sbin:/host/local_sbin:ro
       - /usr/bin:/host/bin:ro
@@ -38,3 +38,4 @@ services:
       - ./config:/config
       - ./reports:/reports
       - ./DS_Logs:/DS_Logs
+      - ./entrypoint.sh:/app/entrypoint.sh
