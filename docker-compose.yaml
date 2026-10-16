@@ -13,6 +13,8 @@ services:
       - PYTHONUNBUFFERED=1
       - PYTHONPATH=/app
       - CONFIG_FILE=/config/master_config.json
+    tmpfs:
+      - /tmp:size=512M,mode=1777
     volumes:
       # Hardware, Udev & Kernel metrics
       - /dev:/dev

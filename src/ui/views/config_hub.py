@@ -1,8 +1,18 @@
+"""
+src/ui/views/config_hub.py
+Unified Configuration Hub with reliable reactive sidebar highlighting,
+consolidated Server & Email setup, and streamlined Quick-Start.
+"""
+
+import socket
+from typing import Dict, Any, List
 from nicegui import ui
+
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
 from src.process.scheduler import AutomatedScheduler
 from src.core.chassis import ChassisEngine
+from src.utils.notifications import EmailNotifier
 
 from src.ui.views.config_zpool import render_zpool_config_view
 from src.ui.views.config_global_drives import render_global_drives_view
@@ -17,68 +27,89 @@ def render_config_hub_view(
     scheduler: AutomatedScheduler,
     chassis_engine: ChassisEngine,
 ):
-    active_nav = {"section": "wizard"}
+    active_nav = {"section": "server"}
     is_dirty = {"modified": False}
 
+    if not config_mgr.config.system.host_display_name or config_mgr.config.system.host_display_name == "TrueNAS":
+        try:
+            config_mgr.config.system.host_display_name = socket.gethostname()
+        except Exception:
+            pass
+
     nav_items = [
-        ("wizard", "🚀 Quick-Start Setup Wizard", "Getting started & essential setup"),
-        ("server", "🖥️ Server & Email Setup", "Hostname, server name & SMTP routing"),
-        ("chassis", "🗄️ Chassis & Bay Layout", "Chassis presets & physical drive bays"),
+        ("server", "🖥️ Server & Email Setup", "Identity, TrueNAS mail sync & SMTP"),
+        ("chassis", "🗄️ Chassis & Bay Layout", "Physical backplanes & drive bays"),
         ("zpool", "🏊 Zpool / ZFS Thresholds", "Pool capacity, scrub age & alarms"),
         ("drives", "💽 Global Drive Thresholds", "HDD, SSD & NVMe alert limits"),
-        ("custom", "🔧 Custom Drive Overrides", "Per-drive offsets & ignore lists"),
-        ("schedule", "⏱️ S.M.A.R.T. & Multi-Report", "Schedule cadence & automated testing"),
+        ("custom", "🔧 Custom Drive Overrides", "Per-drive offsets & baselines"),
+        ("schedule", "⏱️ S.M.A.R.T. & Multi-Report", "Testing cadence & report triggers"),
+        ("wizard", "🚀 Quick-Start Setup Wizard", "Fast initial system configuration"),
     ]
 
     with ui.row().classes("w-full items-start gap-4 flex-nowrap"):
 
         # -------------------------------------------------------------
-        # LEFT COLUMN (1/3 Width): PERSISTENT SIDEBAR NAVIGATION
+        # LEFT COLUMN: HIGH-CONTRAST REACTIVE SIDEBAR NAVIGATION
         # -------------------------------------------------------------
-        with ui.card().classes("w-full md:w-80 lg:w-96 p-3 bg-white border border-slate-300 shadow-sm shrink-0"):
+        with ui.card().classes(
+            "w-full md:w-80 lg:w-96 p-3 bg-white border border-slate-300 shadow-sm shrink-0"
+        ):
             with ui.row().classes("items-center gap-2 mb-3 pb-2 border-b w-full"):
                 ui.icon("settings", size="1.5rem").classes("text-slate-800")
                 ui.label("Configuration Hub").classes("font-bold text-base text-slate-800")
 
-            with ui.column().classes("w-full gap-1"):
-                for key, title, desc in nav_items:
-                    def make_click(nav_key=key):
-                        def on_click():
-                            if is_dirty["modified"]:
-                                with ui.dialog() as unsaved_dialog, ui.card().classes("w-96 p-4 gap-3"):
-                                    ui.label("Unsaved Changes").classes("font-bold text-base text-amber-700")
-                                    ui.label("You have modified settings. Do you want to save before switching sections?").classes("text-xs text-slate-600")
-                                    with ui.row().classes("justify-end w-full gap-2 mt-2"):
-                                        ui.button("Discard", on_click=lambda: (unsaved_dialog.close(), is_dirty.update(modified=False), active_nav.update(section=nav_key), render_canvas.refresh())).props("flat dense")
-                                        ui.button("Save & Switch", on_click=lambda: (config_mgr.save(), unsaved_dialog.close(), is_dirty.update(modified=False), active_nav.update(section=nav_key), render_canvas.refresh())).props("dense color=primary")
-                                unsaved_dialog.open()
-                            else:
+            sidebar_container = ui.column().classes("w-full gap-1")
+
+            @ui.refreshable
+            def render_sidebar():
+                sidebar_container.clear()
+                with sidebar_container:
+                    for key, title, desc in nav_items:
+                        is_active = active_nav["section"] == key
+
+                        # Native clickable container completely bypassing Quasar button styling conflicts
+                        row_cls = (
+                            "w-full items-center justify-between px-3 py-2.5 rounded-lg cursor-pointer transition-all "
+                        )
+                        if is_active:
+                            row_cls += "bg-blue-50 border-l-4 border-blue-600 shadow-xs"
+                        else:
+                            row_cls += "hover:bg-slate-100 border-l-4 border-transparent"
+
+                        def make_click(nav_key=key):
+                            def on_click():
                                 active_nav["section"] = nav_key
+                                render_sidebar.refresh()
                                 render_canvas.refresh()
-                        return on_click
+                            return on_click
 
-                    is_active = active_nav["section"] == key
-                    btn_cls = "w-full justify-start text-left px-3 py-2 rounded text-xs font-semibold transition-all "
-                    btn_cls += "bg-blue-50 text-blue-800 border-l-4 border-blue-600 shadow-xs" if is_active else "text-slate-700 hover:bg-slate-100"
+                        with ui.row().classes(row_cls).on("click", make_click()):
+                            with ui.column().classes("gap-0"):
+                                title_col = "text-blue-900 font-bold" if is_active else "text-slate-800 font-semibold"
+                                ui.label(title).classes(f"text-xs {title_col}")
+                                desc_col = "text-blue-700" if is_active else "text-slate-400"
+                                ui.label(desc).classes(f"text-[10px] {desc_col}")
 
-                    with ui.button(on_click=make_click()).classes(btn_cls).props("flat"):
-                        with ui.column().classes("gap-0 items-start"):
-                            ui.label(title).classes("font-bold text-xs")
-                            ui.label(desc).classes("text-[10px] text-slate-400 font-normal")
+                            if is_active:
+                                ui.icon("chevron_right", size="1.1rem").classes("text-blue-600")
 
-            # Global Save Card in Sidebar
+            render_sidebar()
+
             ui.separator().classes("my-3")
             with ui.column().classes("w-full gap-2"):
+
                 def save_all():
                     config_mgr.save()
                     chassis_engine.save_config()
                     is_dirty["modified"] = False
                     ui.notify("All configuration files saved and synchronized!", type="positive")
 
-                ui.button("Save All Settings", icon="save", on_click=save_all).classes("w-full").props("color=primary dense")
+                ui.button("Save All Settings", icon="save", on_click=save_all).classes("w-full").props(
+                    "color=primary dense"
+                )
 
         # -------------------------------------------------------------
-        # RIGHT COLUMN (2/3 Width): DYNAMIC CONFIGURATION CANVAS
+        # RIGHT COLUMN: DYNAMIC CONFIGURATION CANVAS
         # -------------------------------------------------------------
         canvas_container = ui.column().classes("flex-1 min-w-0")
 
@@ -88,38 +119,254 @@ def render_config_hub_view(
             section = active_nav["section"]
 
             with canvas_container:
-                # 1. Quick-Start Setup Wizard
-                if section == "wizard":
-                    render_quickstart_wizard(config_mgr, hal, chassis_engine)
-
-                # 2. Server & Email Setup
-                elif section == "server":
-                    render_server_setup(config_mgr)
-
-                # 3. Chassis & Drive Bay Layout
+                if section == "server":
+                    render_server_setup(config_mgr, chassis_engine)
                 elif section == "chassis":
                     render_case_builder_view(config_mgr, hal, chassis_engine)
-
-                # 4. Zpool Thresholds
                 elif section == "zpool":
                     render_zpool_config_view(config_mgr)
-
-                # 5. Global Drive Thresholds
                 elif section == "drives":
                     render_global_drives_view(config_mgr)
-
-                # 6. Custom Drive Overrides
                 elif section == "custom":
                     render_custom_drives_view(config_mgr, hal)
-
-                # 7. S.M.A.R.T. Schedules
                 elif section == "schedule":
                     render_scheduler_view(config_mgr, scheduler, hal)
+                elif section == "wizard":
+                    render_quickstart_wizard(config_mgr, chassis_engine, active_nav, render_sidebar, render_canvas)
 
         render_canvas()
 
 
-def render_quickstart_wizard(config_mgr: ConfigManager, hal: StorageHardwareBackend, chassis_engine: ChassisEngine):
+def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine):
+    """Consolidated master view for Server Identity, Outgoing SMTP, and Notification Alarms."""
+    config = config_mgr.config
+    sys_cfg = config.system
+    notif = config.notifications
+
+    creds = EmailNotifier.get_smtp_credentials(notif)
+
+    smtp_state = {
+        "server": creds.get("server", ""),
+        "port": creds.get("port", 587),
+        "security": creds.get("security", "TLS"),
+        "user": creds.get("user", ""),
+        "password": creds.get("password", ""),
+        "from_addr": creds.get("from_addr", notif.from_address),
+        "from_name": creds.get("from_name", "TrueNAS Storage Monitor"),
+    }
+
+    with ui.column().classes("w-full gap-4"):
+
+        # Top Control Bar Card with prominent Test Email Button
+        with ui.card().classes("w-full p-4 bg-slate-50 border border-slate-200 shadow-sm"):
+            with ui.row().classes("justify-between items-center w-full flex-wrap gap-2"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.icon("dns", size="1.8rem").classes("text-slate-800")
+                    with ui.column().classes("gap-0"):
+                        ui.label("Server & Email Delivery Setup").classes("text-xl font-bold text-slate-800")
+                        ui.label("Manage server identification, TrueNAS mail integration, and routing.").classes(
+                            "text-xs text-slate-500"
+                        )
+
+                with ui.row().classes("items-center gap-2"):
+
+                    def test_mail_action():
+                        test_btn.props("loading")
+                        success, msg = EmailNotifier.send_test_email(notif)
+                        test_btn.props(remove="loading")
+                        ui.notify(msg, type="positive" if success else "negative")
+
+                    test_btn = ui.button(
+                        "Send Test Email",
+                        icon="send",
+                        on_click=test_mail_action,
+                    ).props("dense flat color=secondary text-xs")
+
+                    def save_server_and_mail():
+                        config_mgr.save()
+                        chassis_engine.save_config()
+
+                        mail_payload = {
+                            "id": 1,
+                            "outgoingserver": smtp_state["server"].strip(),
+                            "port": int(smtp_state["port"]),
+                            "security": smtp_state["security"],
+                            "smtp": True,
+                            "user": smtp_state["user"].strip(),
+                            "pass": smtp_state["password"],
+                            "fromemail": smtp_state["from_addr"].strip(),
+                            "fromname": smtp_state["from_name"].strip(),
+                            "oauth": creds.get("oauth", {}),
+                        }
+                        EmailNotifier.save_mail_config(mail_payload)
+                        ui.notify("Server identity and email delivery configuration saved!", type="positive")
+
+                    ui.button("Save Page", icon="save", on_click=save_server_and_mail).props(
+                        "dense color=primary text-xs"
+                    )
+
+        # 1. Server Identity & Physical Location
+        with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
+            ui.label("1. Server Identity & Location").classes("font-bold text-base text-slate-800 mb-2")
+
+            with ui.row().classes("w-full gap-4 items-center flex-wrap"):
+                ui.input(
+                    label="Server Display Name (Hostname)",
+                    value=sys_cfg.host_display_name,
+                ).bind_value(sys_cfg, "host_display_name").classes("w-72").props("dense outlined")
+
+                ui.input(
+                    label="Physical Rack Location (Optional)",
+                    placeholder="e.g. Rack 01 (U14-U17)",
+                    value=chassis_engine.config.rack_location,
+                ).bind_value(chassis_engine.config, "rack_location").classes("w-72").props("dense outlined")
+
+        # 2. Outgoing SMTP Transport
+        with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
+            with ui.row().classes("justify-between items-center w-full mb-3 pb-2 border-b flex-wrap gap-2"):
+                with ui.column().classes("gap-0"):
+                    ui.label("2. Outgoing Mail Transport (SMTP & Credentials)").classes(
+                        "font-bold text-base text-slate-800"
+                    )
+                    ui.label(f"Current Source: {creds['source']}").classes("text-xs text-blue-700 font-mono")
+
+                async def run_truenas_import():
+                    import_btn.props("loading")
+                    success, msg, data = EmailNotifier.auto_discover_truenas_mail()
+                    import_btn.props(remove="loading")
+                    if success:
+                        smtp_state["server"] = data.get("outgoingserver", "")
+                        smtp_state["port"] = int(data.get("port", 587))
+                        smtp_state["security"] = data.get("security", "TLS")
+                        smtp_state["user"] = data.get("user", "")
+                        smtp_state["password"] = data.get("pass", "")
+                        smtp_state["from_addr"] = data.get("fromemail", notif.from_address)
+                        smtp_state["from_name"] = data.get("fromname", "TrueNAS Storage Monitor")
+
+                        notif.from_address = smtp_state["from_addr"]
+                        config_mgr.save()
+                        render_canvas.refresh()
+                        ui.notify(msg, type="positive")
+                    else:
+                        ui.notify(f"Auto-import: {msg}", type="warning")
+
+                import_btn = ui.button(
+                    "Auto-Import from TrueNAS",
+                    icon="sync",
+                    on_click=run_truenas_import,
+                ).props("dense flat color=indigo text-xs")
+
+            with ui.row().classes("w-full gap-4 flex-wrap items-center"):
+                ui.input(
+                    label="Outgoing SMTP Server",
+                    placeholder="e.g. smtp.gmail.com or mail.mydomain.com",
+                    value=smtp_state["server"],
+                ).bind_value(smtp_state, "server").classes("flex-1 min-w-[240px]").props("dense outlined")
+
+                ui.number(
+                    label="Port",
+                    value=smtp_state["port"],
+                    min=1,
+                    max=65535,
+                ).bind_value(smtp_state, "port").classes("w-28").props("dense outlined")
+
+                ui.select(
+                    options=["TLS", "SSL", "Plain"],
+                    value=smtp_state["security"],
+                    label="Security",
+                ).bind_value(smtp_state, "security").classes("w-32").props("dense outlined")
+
+            with ui.row().classes("w-full gap-4 flex-wrap items-center mt-2"):
+                ui.input(
+                    label="SMTP Username / Login Email",
+                    value=smtp_state["user"],
+                ).bind_value(smtp_state, "user").classes("flex-1 min-w-[240px]").props("dense outlined")
+
+                ui.input(
+                    label="SMTP Password",
+                    value=smtp_state["password"],
+                    password=True,
+                    password_toggle_button=True,
+                ).bind_value(smtp_state, "password").classes("flex-1 min-w-[240px]").props("dense outlined")
+
+            if creds.get("oauth"):
+                with ui.row().classes("w-full p-2 bg-blue-50 border border-blue-200 rounded items-center gap-2 mt-2"):
+                    ui.icon("vpn_key", size="1.2rem").classes("text-blue-700")
+                    ui.label("TrueNAS OAuth 2.0 Credentials Active for Gmail / Microsoft 365.").classes(
+                        "text-xs text-blue-900 font-semibold"
+                    )
+
+        # 3. Notification Routing & Recipients
+        with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
+            with ui.row().classes("justify-between items-center w-full mb-3 pb-2 border-b"):
+                ui.label("3. Notification Routing & Recipients").classes("font-bold text-base text-slate-800")
+                ui.switch("Enable Email Delivery", value=notif.email_enabled).bind_value(
+                    notif, "email_enabled"
+                ).props("dense color=primary")
+
+            with ui.row().classes("w-full gap-4 flex-wrap"):
+                ui.input(
+                    label="Primary Recipient Email(s) (Comma-separated)",
+                    placeholder="admin@mydomain.com, ops@mydomain.com",
+                    value=", ".join(notif.to_addresses) if notif.to_addresses else "",
+                ).classes("flex-1 min-w-[260px]").props("dense outlined").on_value_change(
+                    lambda e: setattr(
+                        notif,
+                        "to_addresses",
+                        [x.strip() for x in e.value.split(",") if x.strip()],
+                    )
+                )
+
+                ui.input(
+                    label="Alert / Warning Recipient Email",
+                    value=notif.alert_email,
+                ).bind_value(notif, "alert_email").classes("flex-1 min-w-[240px]").props("dense outlined")
+
+                ui.input(
+                    label="From Address",
+                    value=notif.from_address,
+                ).bind_value(notif, "from_address").classes("flex-1 min-w-[240px]").props("dense outlined")
+
+        # 4. Trigger Conditions & Alarms
+        with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
+            ui.label("4. Notification Triggers & Filter Conditions").classes(
+                "font-bold text-base text-slate-800 mb-2"
+            )
+
+            with ui.row().classes("w-full gap-6 flex-wrap"):
+                ui.checkbox("Send on Warning Temp").bind_value(notif, "alert_on_warning_temp").props("dense")
+                ui.checkbox("Send on Warning Error").bind_value(notif, "alert_on_warning_error").props("dense")
+                ui.checkbox("Send on Critical Error").bind_value(notif, "alert_on_critical_error").props("dense")
+                ui.checkbox("Send on Alarm Only (Suppress Healthy Routine Emails)").bind_value(
+                    notif, "email_on_alarm_only"
+                ).props("dense")
+
+        # 5. Dynamic Email Subject Lines
+        with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
+            ui.label("5. Dynamic Email Subject Line Templates").classes("font-bold text-base text-slate-800 mb-1")
+            ui.label("Use '{hostname}' to automatically substitute your server's display name.").classes(
+                "text-xs text-slate-500 mb-2"
+            )
+
+            with ui.column().classes("w-full gap-2"):
+                ui.input(
+                    "Critical Subject Line",
+                    value=notif.subject_critical,
+                ).bind_value(notif, "subject_critical").classes("w-full").props("dense outlined text-xs")
+
+                ui.input(
+                    "Warning Subject Line",
+                    value=notif.subject_warning,
+                ).bind_value(notif, "subject_warning").classes("w-full").props("dense outlined text-xs")
+
+                ui.input(
+                    "Normal Subject Line",
+                    value=notif.subject_normal,
+                ).bind_value(notif, "subject_normal").classes("w-full").props("dense outlined text-xs")
+
+
+def render_quickstart_wizard(config_mgr: ConfigManager, chassis_engine: ChassisEngine, active_nav, render_sidebar, render_canvas):
+    """Streamlined initial setup focusing purely on Identity, Email, and Schedules."""
     config = config_mgr.config
     sys_cfg = config.system
     notif = config.notifications
@@ -129,92 +376,67 @@ def render_quickstart_wizard(config_mgr: ConfigManager, hal: StorageHardwareBack
             ui.icon("rocket_launch", size="2rem").classes("text-blue-600")
             with ui.column().classes("gap-0"):
                 ui.label("Quick-Start Storage Setup Wizard").classes("text-lg font-bold text-slate-800")
-                ui.label("Configure essential settings in 60 seconds with recommended storage defaults.").classes("text-xs text-slate-500")
+                ui.label("Configure essential server settings and automated delivery in 60 seconds.").classes(
+                    "text-xs text-slate-500"
+                )
 
-        # Step 1: Server Identity
-        ui.label("1. Server Identity & Location").classes("font-bold text-sm text-slate-700")
+        ui.label("1. Server Identity").classes("font-bold text-sm text-slate-700")
         with ui.row().classes("w-full gap-4"):
-            ui.input("Server Display Name", value=sys_cfg.host_display_name).bind_value(sys_cfg, "host_display_name").classes("flex-1").props("dense outlined")
-            ui.input("Rack Physical Location", placeholder="e.g. Rack 01 (U14-U17)", value=chassis_engine.config.rack_location).bind_value(chassis_engine.config, "rack_location").classes("flex-1").props("dense outlined")
+            ui.input("Server Display Name", value=sys_cfg.host_display_name).bind_value(
+                sys_cfg, "host_display_name"
+            ).classes("flex-1").props("dense outlined")
+            ui.input(
+                "Rack Location",
+                placeholder="e.g. Rack 01 (U14-U17)",
+                value=chassis_engine.config.rack_location,
+            ).bind_value(chassis_engine.config, "rack_location").classes("flex-1").props("dense outlined")
 
-        # Step 2: Email Routing
-        ui.label("2. Email Notification Delivery").classes("font-bold text-sm text-slate-700 mt-2")
-        with ui.row().classes("w-full gap-4"):
+        ui.label("2. Email Delivery Recipient").classes("font-bold text-sm text-slate-700 mt-2")
+        with ui.row().classes("w-full gap-4 items-center"):
             ui.input(
                 "Primary Recipient Email",
-                value=notif.to_addresses[0] if notif.to_addresses else ""
+                value=notif.to_addresses[0] if notif.to_addresses else "",
             ).classes("flex-1").props("dense outlined").on_value_change(
                 lambda e: setattr(notif, "to_addresses", [e.value.strip()] if e.value else [])
             )
 
-        # Step 3: Chassis Recommendation Banner
-        ui.label("3. Chassis Layout Recommendation").classes("font-bold text-sm text-slate-700 mt-2")
+            def quick_truenas_import():
+                success, msg, data = EmailNotifier.auto_discover_truenas_mail()
+                if success:
+                    notif.from_address = data.get("fromemail", notif.from_address)
+                    config_mgr.save()
+                    ui.notify(msg, type="positive")
+                else:
+                    ui.notify(f"Auto-import: {msg}", type="warning")
 
-        async def load_suggestion():
-            disks = await hal.get_disks()
-            count = len(disks)
-            suggested = chassis_engine.recommend_preset(count)
+            ui.button("Auto-Import TrueNAS Mail", icon="sync", on_click=quick_truenas_import).props(
+                "dense flat color=indigo text-xs"
+            )
 
-            with chassis_banner:
-                chassis_banner.clear()
-                with ui.row().classes("w-full p-3 bg-blue-50 border border-blue-200 rounded justify-between items-center"):
-                    with ui.column().classes("gap-0"):
-                        ui.label(f"Detected {count} Physical Disks Across Your Pools").classes("font-bold text-xs text-blue-950")
-                        ui.label(f"Recommended Preset: {suggested}").classes("text-xs text-blue-700 font-semibold")
+        ui.label("3. Routine Report Schedule").classes("font-bold text-sm text-slate-700 mt-2")
+        with ui.row().classes("w-full gap-4 items-center"):
+            ui.select(["Daily", "Weekly", "Disabled"], value=sys_cfg.schedule_mode, label="Frequency").bind_value(
+                sys_cfg, "schedule_mode"
+            ).classes("w-44").props("dense outlined")
 
-                    def apply_suggested():
-                        from src.core.chassis import ChassisPresets
-                        factory_map = {
-                            "Supermicro 36-Bay 4U (24 Front + 12 Rear)": ChassisPresets.supermicro_36bay_4u,
-                            "Standard 24-Bay 4U (Front Only)": ChassisPresets.standard_24bay_4u,
-                            "Standard 16-Bay 3U": ChassisPresets.standard_16bay_3u,
-                            "Standard 8-Bay 2U": ChassisPresets.standard_8bay_2u,
-                            "45Drives Storinator S45 (45 Bays)": ChassisPresets.storinator_s45,
-                            "204-Bay High-Density Cluster": ChassisPresets.multi_enclosure_204bay,
-                        }
-                        f = factory_map.get(suggested, ChassisPresets.standard_24bay_4u)
-                        new_c = f()
-                        new_c.name = sys_cfg.host_display_name
-                        new_c.rack_location = chassis_engine.config.rack_location
-                        chassis_engine.config = new_c
-                        chassis_engine.save_config()
-                        ui.notify(f"Applied layout: {suggested}", type="positive")
+            ui.input("Delivery Time (24h HH:MM)", value=sys_cfg.schedule_time).bind_value(
+                sys_cfg, "schedule_time"
+            ).classes("w-44").props("dense outlined")
 
-                    ui.button("Accept Recommended Chassis", icon="check", on_click=apply_suggested).props("dense color=primary text-xs")
+            ui.switch("Auto-Send Email on Schedule", value=sys_cfg.schedule_auto_email).bind_value(
+                sys_cfg, "schedule_auto_email"
+            ).props("dense color=blue")
 
-        chassis_banner = ui.column().classes("w-full")
-        ui.timer(0.1, load_suggestion, once=True)
-
-        # Actions
         with ui.row().classes("justify-end w-full gap-3 mt-4 border-t pt-3"):
+
             def apply_quickstart():
                 config_mgr.save()
                 chassis_engine.save_config()
-                ui.notify("Quick-Start configuration saved successfully!", type="positive")
+                ui.notify("Quick-Start saved! Navigating to Chassis & Bay Layout...", type="positive")
+                active_nav["section"] = "chassis"
+                render_sidebar.refresh()
+                render_canvas.refresh()
 
-            ui.button("Save & Apply Quick-Start", icon="done_all", on_click=apply_quickstart).props("color=primary")
-
-
-def render_server_setup(config_mgr: ConfigManager):
-    config = config_mgr.config
-    sys_cfg = config.system
-    notif = config.notifications
-
-    with ui.card().classes("w-full p-6 bg-white border border-slate-300 shadow-sm gap-4"):
-        ui.label("Server Identity & Email Templates").classes("text-lg font-bold text-slate-800 border-b pb-2 w-full")
-
-        with ui.row().classes("w-full gap-4"):
-            ui.input("Server Display Name", value=sys_cfg.host_display_name).bind_value(sys_cfg, "host_display_name").classes("flex-1").props("dense outlined")
-            ui.input("Primary Recipient Email", value=notif.to_addresses[0] if notif.to_addresses else "").classes("flex-1").props("dense outlined").on_value_change(
-                lambda e: setattr(notif, "to_addresses", [e.value.strip()] if e.value else [])
+            ui.button("Save & Proceed to Chassis Layout", icon="arrow_forward", on_click=apply_quickstart).props(
+                "color=primary"
             )
-
-        ui.label("Dynamic Email Subject Line Templates").classes("font-bold text-sm text-slate-700 mt-2")
-        ui.label("Use '{hostname}' to automatically substitute your server's display name.").classes("text-xs text-slate-500 mb-1")
-
-        ui.input("Critical Subject Line", value=notif.subject_critical).bind_value(notif, "subject_critical").classes("w-full").props("dense outlined text-xs")
-        ui.input("Warning Subject Line", value=notif.subject_warning).bind_value(notif, "subject_warning").classes("w-full").props("dense outlined text-xs")
-        ui.input("Normal Subject Line", value=notif.subject_normal).bind_value(notif, "subject_normal").classes("w-full").props("dense outlined text-xs")
-
-        with ui.row().classes("justify-end w-full mt-2"):
-            ui.button("Save Server & Email Info", icon="save", on_click=lambda: (config_mgr.save(), ui.notify("Server information saved.", type="positive"))).props("color=primary dense")
