@@ -5,20 +5,21 @@ ENV PYTHONUNBUFFERED=1
 ENV DEBIAN_FRONTEND=noninteractive
 
 # 1. Enable Debian contrib repository
-# 2. Install complete utility suite for multi_report.sh, drive_selftest.sh, and render_case.py
+# 2. Add official Debian 12 bookworm-backports for smartmontools 7.4+
+# 3. Install utility suite & smartmontools 7.4
 RUN set -x && \
     if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
         sed -i 's/Components: main/Components: main contrib/' /etc/apt/sources.list.d/debian.sources; \
     elif [ -f /etc/apt/sources.list ]; then \
         sed -i 's/main/main contrib/' /etc/apt/sources.list; \
     fi && \
+    echo "deb http://deb.debian.org/debian bookworm-backports main" > /etc/apt/sources.list.d/backports.list && \
     apt-get update && apt-get install -y --no-install-recommends \
         lsscsi \
         wget \
         curl \
         git \
         sqlite3 \
-        smartmontools \
         nvme-cli \
         util-linux \
         fdisk \
@@ -51,9 +52,12 @@ RUN set -x && \
         sendemail \
         libnet-ssleay-perl \
         libio-socket-ssl-perl \
+    && apt-get install -y --no-install-recommends -t bookworm-backports \
+        smartmontools \
+    && update-smart-drivedb || true \
     && rm -rf /var/lib/apt/lists/*
 
-# Install permanent midclt compatibility shim
+# Install permanent midclt compatibility shim (clean syntax, checks user & legacy configs)
 RUN printf '#!/usr/bin/env bash\n\
 if [ "$1" = "call" ]; then\n\
     case "$2" in\n\
