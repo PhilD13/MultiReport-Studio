@@ -1,7 +1,7 @@
 """
 src/process/supervisor.py
 Manages background shell execution, PID tracking, live log streaming,
-and non-invasive automated report archiving from /tmp (tmpfs).
+and non-invasive automated report archiving from /app/legacy and /tmp.
 """
 
 import os
@@ -106,64 +106,60 @@ class TaskSupervisor:
         self,
         stop_event: asyncio.Event,
         task_start_time: datetime,
+        watch_dirs: List[Path],
     ):
         """
-        Non-invasively monitors /tmp during task execution.
+        Non-invasively monitors working directory (/app/legacy) and /tmp.
         Captures newly created HTML reports and archives them to /reports
-        before the legacy script's cleanup trap deletes them.
+        before multi_report.sh cleanup routines delete them.
         """
-        tmp_dir = Path("/tmp")
         reports_dir = _resolve_reports_dir()
         seen_files: Dict[Path, int] = {}
-        last_archived_size = 0
-        captured_any = False
+        captured_candidates: Dict[Path, int] = {}
+
+        def check_directory(directory: Path):
+            if not directory.exists():
+                return
+            for f in directory.glob("*.html"):
+                try:
+                    st = f.stat()
+                    # File must have been created or modified during the active task
+                    if st.st_mtime >= (task_start_time.timestamp() - 2) and st.st_size > 500:
+                        prev_size = seen_files.get(f, 0)
+                        if st.st_size == prev_size:
+                            # File size has stabilized
+                            captured_candidates[f] = st.st_size
+                        else:
+                            seen_files[f] = st.st_size
+                except Exception:
+                    pass
 
         while not stop_event.is_set():
             try:
-                if tmp_dir.exists():
-                    for f in tmp_dir.glob("*.html"):
-                        try:
-                            st = f.stat()
-                            # Report must be written during the active task and contain body content
-                            if st.st_mtime >= (task_start_time.timestamp() - 2) and st.st_size > 1024:
-                                prev_size = seen_files.get(f, 0)
-                                if st.st_size == prev_size and st.st_size != last_archived_size:
-                                    # File size has stabilized (script finished writing HTML)
-                                    ts_str = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-                                    target_file = reports_dir / f"multi_report_{ts_str}.html"
-                                    shutil.copy2(f, target_file)
-                                    last_archived_size = st.st_size
-                                    captured_any = True
-                                    self._emit_line(
-                                        f"[*] Non-invasive archiver: Captured report from {f.name} -> {target_file.name}"
-                                    )
-                                else:
-                                    seen_files[f] = st.st_size
-                        except Exception:
-                            pass
+                for d in watch_dirs:
+                    check_directory(d)
             except Exception as e:
-                logger.debug(f"Report watcher poll exception: {e}")
+                logger.debug(f"Report watcher poll error: {e}")
 
             await asyncio.sleep(0.5)
 
-        # Final sweep right after process exits in case file wasn't caught during sleep
-        try:
-            if not captured_any and tmp_dir.exists():
-                for f in tmp_dir.glob("*.html"):
-                    try:
-                        st = f.stat()
-                        if st.st_mtime >= (task_start_time.timestamp() - 2) and st.st_size > 1024:
-                            ts_str = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-                            target_file = reports_dir / f"multi_report_{ts_str}.html"
-                            shutil.copy2(f, target_file)
-                            self._emit_line(
-                                f"[*] Non-invasive archiver: Captured report on exit from {f.name} -> {target_file.name}"
-                            )
-                            break
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+        # Process exit: final directory scan
+        for d in watch_dirs:
+            check_directory(d)
+
+        # Archive the most complete report found
+        if captured_candidates:
+            # Sort candidates by size descending (the full report is always larger than snippets)
+            best_candidate = max(captured_candidates.items(), key=lambda x: x[1])[0]
+            try:
+                ts_str = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+                target_file = reports_dir / f"multi_report_{ts_str}.html"
+                shutil.copy2(best_candidate, target_file)
+                self._emit_line(
+                    f"[*] Non-invasive archiver: Captured report from {best_candidate.name} ({captured_candidates[best_candidate]:,} bytes) -> {target_file.name}"
+                )
+            except Exception as e:
+                logger.error(f"Failed to copy final report: {e}")
 
     async def _run_real_subprocess(
         self,
@@ -178,12 +174,15 @@ class TaskSupervisor:
         stop_watcher = asyncio.Event()
         watcher_task = None
 
-        # Start non-invasive report archiver if task runs multi_report
+        # Watch both the execution directory (/app/legacy) and /tmp
+        work_path = Path(cwd or "/app/legacy")
+        watch_paths = [work_path, Path("/tmp")]
+
         cmd_str = " ".join(cmd).lower()
         if "multi_report" in cmd_str or "report" in self.active_task_name.lower():
             watcher_task = asyncio.create_task(
                 self._watch_and_archive_reports(
-                    stop_watcher, self.start_time or datetime.now()
+                    stop_watcher, self.start_time or datetime.now(), watch_paths
                 )
             )
 
@@ -216,7 +215,6 @@ class TaskSupervisor:
             self.state = TaskState.FAILED
             self.exit_code = -1
         finally:
-            # Stop watcher and flush any pending copy
             stop_watcher.set()
             if watcher_task:
                 try:
