@@ -1,12 +1,36 @@
+"""
+src/process/supervisor.py
+Manages background shell execution, PID tracking, live log streaming,
+and non-invasive automated report archiving from /tmp (tmpfs).
+"""
+
 import os
 import signal
+import shutil
 import asyncio
 import logging
 from datetime import datetime
-from typing import Optional, Callable, Dict, Any, List
+from pathlib import Path
+from typing import Optional, Callable, Dict, Any, List, Set
 from collections import deque
 
 logger = logging.getLogger("multireport.process.supervisor")
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _resolve_reports_dir() -> Path:
+    """Resolves /reports in Docker or falls back to project root in development."""
+    target = Path("/reports")
+    if target.exists() and os.access(target, os.W_OK):
+        return target
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    except Exception:
+        fallback = PROJECT_ROOT / "reports"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
 
 
 class TaskState:
@@ -52,7 +76,7 @@ class TaskSupervisor:
         cmd: List[str],
         env: Optional[Dict[str, str]] = None,
         cwd: Optional[str] = "/app/legacy",
-        is_simulated: bool = False
+        is_simulated: bool = False,
     ) -> bool:
         """Executes a task asynchronously with cwd set to legacy directory."""
         if self.state == TaskState.RUNNING:
@@ -78,10 +102,90 @@ class TaskSupervisor:
         asyncio.create_task(self._run_real_subprocess(cmd, env, cwd))
         return True
 
-    async def _run_real_subprocess(self, cmd: List[str], env: Optional[Dict[str, str]], cwd: Optional[str]):
+    async def _watch_and_archive_reports(
+        self,
+        stop_event: asyncio.Event,
+        task_start_time: datetime,
+    ):
+        """
+        Non-invasively monitors /tmp during task execution.
+        Captures newly created HTML reports and archives them to /reports
+        before the legacy script's cleanup trap deletes them.
+        """
+        tmp_dir = Path("/tmp")
+        reports_dir = _resolve_reports_dir()
+        seen_files: Dict[Path, int] = {}
+        last_archived_size = 0
+        captured_any = False
+
+        while not stop_event.is_set():
+            try:
+                if tmp_dir.exists():
+                    for f in tmp_dir.glob("*.html"):
+                        try:
+                            st = f.stat()
+                            # Report must be written during the active task and contain body content
+                            if st.st_mtime >= (task_start_time.timestamp() - 2) and st.st_size > 1024:
+                                prev_size = seen_files.get(f, 0)
+                                if st.st_size == prev_size and st.st_size != last_archived_size:
+                                    # File size has stabilized (script finished writing HTML)
+                                    ts_str = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+                                    target_file = reports_dir / f"multi_report_{ts_str}.html"
+                                    shutil.copy2(f, target_file)
+                                    last_archived_size = st.st_size
+                                    captured_any = True
+                                    self._emit_line(
+                                        f"[*] Non-invasive archiver: Captured report from {f.name} -> {target_file.name}"
+                                    )
+                                else:
+                                    seen_files[f] = st.st_size
+                        except Exception:
+                            pass
+            except Exception as e:
+                logger.debug(f"Report watcher poll exception: {e}")
+
+            await asyncio.sleep(0.5)
+
+        # Final sweep right after process exits in case file wasn't caught during sleep
+        try:
+            if not captured_any and tmp_dir.exists():
+                for f in tmp_dir.glob("*.html"):
+                    try:
+                        st = f.stat()
+                        if st.st_mtime >= (task_start_time.timestamp() - 2) and st.st_size > 1024:
+                            ts_str = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+                            target_file = reports_dir / f"multi_report_{ts_str}.html"
+                            shutil.copy2(f, target_file)
+                            self._emit_line(
+                                f"[*] Non-invasive archiver: Captured report on exit from {f.name} -> {target_file.name}"
+                            )
+                            break
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    async def _run_real_subprocess(
+        self,
+        cmd: List[str],
+        env: Optional[Dict[str, str]],
+        cwd: Optional[str],
+    ):
         full_env = os.environ.copy()
         if env:
             full_env.update(env)
+
+        stop_watcher = asyncio.Event()
+        watcher_task = None
+
+        # Start non-invasive report archiver if task runs multi_report
+        cmd_str = " ".join(cmd).lower()
+        if "multi_report" in cmd_str or "report" in self.active_task_name.lower():
+            watcher_task = asyncio.create_task(
+                self._watch_and_archive_reports(
+                    stop_watcher, self.start_time or datetime.now()
+                )
+            )
 
         try:
             self.process = await asyncio.create_subprocess_exec(
@@ -89,7 +193,7 @@ class TaskSupervisor:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=full_env,
-                cwd=cwd or "/app/legacy"
+                cwd=cwd or "/app/legacy",
             )
 
             while True:
@@ -102,7 +206,9 @@ class TaskSupervisor:
             self.exit_code = self.process.returncode
 
             if self.state != TaskState.ABORTED:
-                self.state = TaskState.COMPLETED if self.exit_code == 0 else TaskState.FAILED
+                self.state = (
+                    TaskState.COMPLETED if self.exit_code == 0 else TaskState.FAILED
+                )
 
         except Exception as e:
             logger.error(f"Execution error for task {self.active_task_name}: {e}")
@@ -110,6 +216,13 @@ class TaskSupervisor:
             self.state = TaskState.FAILED
             self.exit_code = -1
         finally:
+            # Stop watcher and flush any pending copy
+            stop_watcher.set()
+            if watcher_task:
+                try:
+                    await asyncio.wait_for(watcher_task, timeout=2.0)
+                except Exception:
+                    pass
             self._finish_task()
 
     async def _run_simulated_task(self, task_name: str):
@@ -124,7 +237,7 @@ class TaskSupervisor:
             "[INFO] /dev/sdc: Seagate Exos X16 - Helium Level: 100% OK",
             "[INFO] Compiling HTML report structure...",
             "[SUCCESS] Generated HTML report at: /reports/multi_report_simulated.html",
-            "[SUCCESS] Task execution completed with code 0"
+            "[SUCCESS] Task execution completed with code 0",
         ]
 
         try:
@@ -148,7 +261,9 @@ class TaskSupervisor:
         end_time = datetime.now()
         duration = (end_time - (self.start_time or end_time)).total_seconds()
         self._emit_line("============================================================")
-        self._emit_line(f"[*] Task Ended: {self.active_task_name} | State: {self.state} | Duration: {duration:.1f}s")
+        self._emit_line(
+            f"[*] Task Ended: {self.active_task_name} | State: {self.state} | Duration: {duration:.1f}s"
+        )
         self._emit_line("============================================================")
         self.process = None
 
@@ -182,8 +297,8 @@ class TaskSupervisor:
                 self._emit_line(f"[!] Error while aborting: {e}")
 
     def _generate_mock_report_file(self):
-        os.makedirs("/reports", exist_ok=True)
-        report_path = "/reports/multi_report_simulated.html"
+        reports_dir = _resolve_reports_dir()
+        report_path = reports_dir / "multi_report_simulated.html"
         html_content = f"""<!DOCTYPE html>
 <html>
 <head><title>Simulated Report</title></head>
