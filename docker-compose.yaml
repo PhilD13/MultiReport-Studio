@@ -21,8 +21,7 @@ services:
       - /dev:/dev
       - /sys:/sys:ro
       - /run/udev:/run/udev:ro
-      # 👇 Links your code-server workspace folder directly to the app's internal running directory
-      - /mnt/Pool1/docker_apps/code-server/config/workspace/multireport-gui:/app
+
       # TrueNAS Middleware Socket
       - /var/run/middleware/middlewared.sock:/var/run/middleware/middlewared.sock:ro
       # TrueNAS Host Tools pass-through
