@@ -442,12 +442,18 @@ class ChassisLocator:
 
         return discovered
 
-    @classmethod
+ @classmethod
     def auto_detect_chassis(
         cls,
         disks: List[DiskTelemetry],
         pools: List[PoolTelemetry]
     ) -> Tuple[Optional[ChassisConfig], str]:
+        """
+        Determines the optimal server chassis layout using DMI vendor interrogation,
+        HBA backplanes, NVMe counts, and the decoupled ChassisCatalog.
+        """
+        from src.core.chassis.catalog import ChassisCatalog
+
         scan_res = cls.scan_lsi_controllers()
         lsi_slots = scan_res[0]
         hba_serials = scan_res[1]
@@ -456,30 +462,80 @@ class ChassisLocator:
         if not lsi_slots and not onboard_slots:
             return None, "No hardware storage controllers or drives detected."
 
+        # Check Host DMI Vendor & Product Name
+        dmi_vendor = ""
+        dmi_product = ""
+        for v_path in (Path("/sys/class/dmi/id/sys_vendor"), Path("/sys/devices/virtual/dmi/id/sys_vendor")):
+            if v_path.exists():
+                try:
+                    dmi_vendor = v_path.read_text(encoding="utf-8", errors="replace").strip().lower()
+                    break
+                except Exception:
+                    pass
+
+        for p_path in (Path("/sys/class/dmi/id/product_name"), Path("/sys/devices/virtual/dmi/id/product_name")):
+            if p_path.exists():
+                try:
+                    dmi_product = p_path.read_text(encoding="utf-8", errors="replace").strip().lower()
+                    break
+                except Exception:
+                    pass
+
         enc2_count = sum(1 for s in lsi_slots if s.enclosure_id == "2")
         enc3_count = sum(1 for s in lsi_slots if s.enclosure_id == "3")
         enc1_count = sum(1 for s in lsi_slots if s.enclosure_id == "1")
+        nvme_count = sum(1 for s in onboard_slots if s.slot_type == SlotType.M2_NVME)
 
+        # -------------------------------------------------------------
+        # 1. DELL POWEREDGE MATCHING (R740xd, etc.)
+        # -------------------------------------------------------------
+        if "dell" in dmi_vendor or "r740xd" in dmi_product:
+            if nvme_count >= 12:
+                cfg = ChassisCatalog.get_preset_by_id("dell_r740xd_24sff_12nvme")
+            elif nvme_count >= 8:
+                cfg = ChassisCatalog.get_preset_by_id("dell_r740xd_24sff_8nvme")
+            elif nvme_count >= 4:
+                cfg = ChassisCatalog.get_preset_by_id("dell_r740xd_24sff_4nvme")
+            elif len(lsi_slots) > 12:
+                cfg = ChassisCatalog.get_preset_by_id("dell_r740xd_24sff")
+            else:
+                cfg = ChassisCatalog.get_preset_by_id("dell_r740xd_12lff_2rear")
+
+            if cfg:
+                cls.populate_chassis_with_hardware(cfg, lsi_slots, onboard_slots, disks)
+                return cfg, f"Detected Dell PowerEdge Server ({cfg.model_name})."
+
+        # -------------------------------------------------------------
+        # 2. SUPERMICRO MATCHING (SC847, CSE829 2U, SC846)
+        # -------------------------------------------------------------
         if enc3_count > 0 or enc2_count > 12:
-            new_cfg = ChassisPresets.supermicro_36bay_4u()
-            cls.populate_chassis_with_hardware(new_cfg, lsi_slots, onboard_slots, disks)
-            return new_cfg, "Detected Supermicro 36-Bay 4U Chassis (SC847: 24 Front + 12 Rear)."
+            cfg = ChassisCatalog.get_preset_by_id("supermicro_sc847_36bay")
+            if cfg:
+                cls.populate_chassis_with_hardware(cfg, lsi_slots, onboard_slots, disks)
+                return cfg, "Detected Supermicro 36-Bay 4U Chassis (SC847: 24 Front + 12 Rear)."
 
         elif enc1_count > 0 or (enc2_count <= 12 and len(onboard_slots) >= 2):
-            new_cfg = ChassisPresets.supermicro_12_4_2()
-            cls.populate_chassis_with_hardware(new_cfg, lsi_slots, onboard_slots, disks)
-            return new_cfg, "Detected Supermicro 12+4+2 Chassis (12 Front + 4 Internal + 2 Rear Boot)."
+            cfg = ChassisCatalog.get_preset_by_id("supermicro_cse829_12_4_2")
+            if cfg:
+                cls.populate_chassis_with_hardware(cfg, lsi_slots, onboard_slots, disks)
+                return cfg, "Detected Supermicro CSE829 2U Chassis (12 Front + 4 Mid-Plane + 2 Rear)."
 
+        # -------------------------------------------------------------
+        # 3. GENERIC FALLBACK
+        # -------------------------------------------------------------
         total_drives = len(lsi_slots) + len(onboard_slots)
         if total_drives <= 8:
-            new_cfg = ChassisPresets.standard_8bay_2u()
+            cfg = ChassisCatalog.get_preset_by_id("generic_8bay_2u")
         elif total_drives <= 16:
-            new_cfg = ChassisPresets.standard_16bay_3u()
+            cfg = ChassisCatalog.get_preset_by_id("generic_16bay_3u")
         else:
-            new_cfg = ChassisPresets.standard_24bay_4u()
+            cfg = ChassisCatalog.get_preset_by_id("generic_24bay_4u")
 
-        cls.populate_chassis_with_hardware(new_cfg, lsi_slots, onboard_slots, disks)
-        return new_cfg, f"Auto-configured standard layout for {total_drives} drives."
+        if not cfg:
+            cfg = ChassisCatalog.get_preset_by_id("supermicro_cse829_12_4_2")
+
+        cls.populate_chassis_with_hardware(cfg, lsi_slots, onboard_slots, disks)
+        return cfg, f"Matched layout for {total_drives} physical drives ({cfg.model_name})."
 
     @classmethod
     def populate_chassis_with_hardware(

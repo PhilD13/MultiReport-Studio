@@ -2,7 +2,7 @@
 src/ui/views/case_builder.py
 Interactive Chassis & Drive Bay Layout Builder.
 Supports automated backplane topology scanning, Supermicro SC847/CSE829 geometry,
-drift audit tracking, and manual compartment editing.
+Dell PowerEdge R740xd series catalog, drift audit tracking, and saving custom presets.
 """
 
 import uuid
@@ -15,7 +15,7 @@ from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry
 from src.core.chassis import (
     ChassisEngine,
-    ChassisPresets,
+    ChassisCatalog,
     ChassisConfig,
     Compartment,
     SlotType,
@@ -44,7 +44,7 @@ def render_case_builder_view(
     *args,
     **kwargs,
 ):
-    """Renders the comprehensive chassis builder, hardware detector, and bay mapper."""
+    """Renders the comprehensive chassis builder, hardware detector, and catalog mapper."""
 
     if not config_mgr or not hal or not chassis_engine:
         from src.config.manager import ConfigManager
@@ -77,16 +77,11 @@ def render_case_builder_view(
         "pools": [],
     }
 
-    preset_map = {
-        "Supermicro 36-Bay 4U (24 Front + 12 Rear)": (
-            ChassisPresets.supermicro_36bay_4u
-        ),
-        "Supermicro 12+4+2 (4U)": ChassisPresets.supermicro_12_4_2,
-        "Standard 24-Bay 4U (Front Only)": ChassisPresets.standard_24bay_4u,
-        "Standard 16-Bay 3U": ChassisPresets.standard_16bay_3u,
-        "Standard 8-Bay 2U": ChassisPresets.standard_8bay_2u,
-        "45Drives Storinator S45 (45 Bays)": ChassisPresets.storinator_s45,
-        "204-Bay High-Density Cluster": ChassisPresets.multi_enclosure_204bay,
+    # State for vendor and model preset selectors
+    vendor_options = ["All Vendors"] + ChassisCatalog.get_vendors()
+    preset_selection = {
+        "vendor": "All Vendors",
+        "model_id": "",
     }
 
     with ui.column().classes("w-full gap-4"):
@@ -109,7 +104,7 @@ def render_case_builder_view(
                             "Chassis & Drive Bay Layout Builder"
                         ).classes("text-xl font-bold text-slate-800")
                         ui.label(
-                            "Map physical server backplane slots to drive serial numbers."
+                            "Select enterprise vendor presets or auto-detect physical backplanes."
                         ).classes("text-xs text-slate-500")
 
                 with ui.row().classes("items-center gap-2"):
@@ -120,11 +115,9 @@ def render_case_builder_view(
                         pools = await hal.get_zpools()
 
                         scan_res = ChassisLocator.scan_lsi_controllers()
-                        if len(scan_res) == 3:
-                            lsi_slots, hba_serials, controllers = scan_res
-                        else:
-                            lsi_slots, hba_serials = scan_res[0], scan_res[1]
-                            controllers = []
+                        lsi_slots = scan_res[0]
+                        hba_serials = scan_res[1]
+                        controllers = scan_res[2] if len(scan_res) == 3 else []
 
                         if not lsi_slots:
                             lsi_slots = ChassisLocator.scan_sysfs_scsi_fallback()
@@ -214,7 +207,15 @@ def render_case_builder_view(
                     ).props("dense flat color=teal text-xs")
 
                     ui.button(
-                        "Add Custom Compartment",
+                        "Save as New Preset",
+                        icon="bookmark_add",
+                        on_click=lambda: save_preset_dialog.open(),
+                    ).props("dense flat color=purple-8 text-xs").tooltip(
+                        "Save current layout as a reusable template in /config/user/presets/"
+                    )
+
+                    ui.button(
+                        "Add Compartment",
                         icon="add_box",
                         on_click=lambda: add_comp_dialog.open(),
                     ).props("dense flat color=secondary text-xs")
@@ -222,7 +223,7 @@ def render_case_builder_view(
                     def save_layout():
                         chassis_engine.save_config()
                         ui.notify(
-                            "Chassis layout saved and synced to Disk_layout.html!",
+                            "Chassis layout saved successfully!",
                             type="positive",
                         )
                         render_editor.refresh()
@@ -297,59 +298,81 @@ def render_case_builder_view(
         render_drift_banner()
 
         # =========================================================
-        # 3. CHASSIS METADATA & PRESET CONTROLS
+        # 3. CHASSIS METADATA & TWO-TIER CATALOG PRESET PICKER
         # =========================================================
         with ui.card().classes(
             "w-full p-4 bg-white border border-slate-300 shadow-sm"
         ):
-            ui.label("Chassis Metadata & Rack Location").classes(
+            ui.label("Chassis Metadata & Vendor Preset Catalog").classes(
                 "font-bold text-base text-slate-800 mb-2"
             )
 
             with ui.row().classes("w-full gap-4 items-center flex-wrap"):
                 name_input = ui.input(
-                    label="Chassis / Server Display Name",
+                    label="Server Display Name",
                     value=chassis_engine.config.name,
-                ).classes("w-72").props("dense outlined")
+                ).classes("w-64").props("dense outlined")
                 name_input.bind_value(chassis_engine.config, "name")
 
                 rack_input = ui.input(
                     label="Rack Physical Location",
                     placeholder="e.g. Rack 01 (U14 - U17)",
                     value=chassis_engine.config.rack_location,
-                ).classes("w-72").props("dense outlined")
+                ).classes("w-64").props("dense outlined")
                 rack_input.bind_value(chassis_engine.config, "rack_location")
 
-                # Preset Selector
-                with ui.row().classes("items-center gap-2 ml-auto"):
-                    preset_select = ui.select(
-                        options=list(preset_map.keys()),
-                        value="Supermicro 36-Bay 4U (24 Front + 12 Rear)",
-                        label="Chassis Preset",
-                    ).classes("w-72").props("dense outlined")
+                # Two-Tier Vendor -> Model Catalog Picker
+                with ui.row().classes("items-center gap-2 ml-auto flex-wrap"):
+                    vendor_select = ui.select(
+                        options=vendor_options,
+                        value="All Vendors",
+                        label="Vendor Catalog",
+                    ).classes("w-44").props("dense outlined")
 
-                    def apply_preset():
-                        factory = preset_map.get(preset_select.value)
-                        if factory:
-                            new_cfg = factory()
-                            new_cfg.name = (
-                                chassis_engine.config.name or new_cfg.name
-                            )
-                            new_cfg.rack_location = (
-                                chassis_engine.config.rack_location
-                            )
-                            chassis_engine.config = new_cfg
+                    def get_available_models(v_filter: str) -> Dict[str, str]:
+                        presets = ChassisCatalog.get_presets_by_vendor(v_filter)
+                        return {p.id: f"{p.model_name} [{p.form_factor}]" for p in presets}
+
+                    model_options = get_available_models(vendor_select.value)
+                    initial_model = list(model_options.keys())[0] if model_options else ""
+
+                    model_select = ui.select(
+                        options=model_options,
+                        value=initial_model,
+                        label="Chassis Model Preset",
+                    ).classes("w-80").props("dense outlined")
+
+                    def on_vendor_changed(v_val):
+                        new_models = get_available_models(v_val)
+                        model_select.options = new_models
+                        if new_models:
+                            model_select.value = list(new_models.keys())[0]
+                        else:
+                            model_select.value = ""
+                        model_select.update()
+
+                    vendor_select.on_value_change(lambda e: on_vendor_changed(e.value))
+
+                    def apply_catalog_preset():
+                        if not model_select.value:
+                            ui.notify("Please select a chassis preset.", type="warning")
+                            return
+                        template = ChassisCatalog.get_preset_by_id(model_select.value)
+                        if template:
+                            template.name = chassis_engine.config.name or template.name
+                            template.rack_location = chassis_engine.config.rack_location
+                            chassis_engine.config = template
                             chassis_engine.save_config()
                             ui.notify(
-                                f"Applied preset: {preset_select.value}",
-                                type="info",
+                                f"Applied preset: {template.model_name}",
+                                type="positive",
                             )
                             render_editor.refresh()
 
                     ui.button(
                         "Apply Preset",
                         icon="view_quilt",
-                        on_click=apply_preset,
+                        on_click=apply_catalog_preset,
                     ).props("dense flat color=secondary")
 
         # =========================================================
@@ -367,7 +390,7 @@ def render_case_builder_view(
                         "text-lg font-bold text-slate-800"
                     )
                     ui.label(
-                        "Inspect discovered storage controllers and drive enclosures before updating."
+                        "Review discovered controllers, backplanes, and catalog recommendations."
                     ).classes("text-xs text-slate-500")
 
             discovery_modal_body = ui.column().classes("w-full gap-3 my-2")
@@ -384,7 +407,7 @@ def render_case_builder_view(
                     rec_msg: str = detected_state["rec_msg"]
 
                     ui.label(
-                        "Detected Storage Controllers (HBAs / Onboard)"
+                        "Detected Storage Controllers"
                     ).classes("font-bold text-xs text-slate-700")
                     with ui.row().classes("w-full gap-2 flex-wrap"):
                         if controllers:
@@ -398,7 +421,7 @@ def render_case_builder_view(
                                 stat_txt = (
                                     f"{ctrl.drive_count} Drives"
                                     if ctrl.is_active
-                                    else "Empty / Standby"
+                                    else "Standby / Empty"
                                 )
                                 with ui.card().classes(
                                     f"p-2 border {bg_c} rounded shadow-2xs flex-1 min-w-[200px]"
@@ -429,7 +452,7 @@ def render_case_builder_view(
                                     )
                         else:
                             ui.label(
-                                "Direct SAS/SATA sysfs discovery"
+                                "Direct SAS/SATA/NVMe discovery active"
                             ).classes("text-xs text-slate-500 italic")
 
                     ui.label("Discovered Enclosure Topologies").classes(
@@ -466,7 +489,7 @@ def render_case_builder_view(
                     with ui.card().classes(
                         "w-full p-3 bg-indigo-50 border border-indigo-200 rounded"
                     ):
-                        ui.label("Chassis Recommendation:").classes(
+                        ui.label("Catalog Recommendation:").classes(
                             "font-bold text-xs text-indigo-950"
                         )
                         ui.label(rec_msg).classes(
@@ -515,7 +538,7 @@ def render_case_builder_view(
                             chassis_engine.save_config()
                             auto_detect_dialog.close()
                             ui.notify(
-                                "Adopted recommended chassis preset and mapped all drives!",
+                                f"Adopted {rec_cfg.model_name} and mapped all drives!",
                                 type="positive",
                             )
                             render_editor.refresh()
@@ -534,7 +557,76 @@ def render_case_builder_view(
                     ).props("dense color=primary text-xs")
 
         # =========================================================
-        # 5. DIALOG: ADD CUSTOM COMPARTMENT
+        # 5. DIALOG: SAVE CURRENT LAYOUT AS USER PRESET TEMPLATE
+        # =========================================================
+        with ui.dialog() as save_preset_dialog, ui.card().classes(
+            "w-[500px] p-6 gap-3 border border-slate-300 shadow-2xl"
+        ):
+            ui.label("Save as Reusable Preset Template").classes(
+                "text-lg font-bold text-slate-800"
+            )
+            ui.label(
+                "Exports this layout into /config/user/presets/ so it appears in the vendor catalog."
+            ).classes("text-xs text-slate-500 mb-2")
+
+            tpl_id_in = ui.input(
+                label="Preset Identifier (Unique slug)",
+                value=f"custom_{uuid.uuid4().hex[:6]}",
+            ).classes("w-full").props("dense outlined")
+
+            tpl_vendor_in = ui.input(
+                label="Vendor / Category",
+                value="Custom User Presets",
+            ).classes("w-full").props("dense outlined")
+
+            tpl_model_in = ui.input(
+                label="Chassis Model Name",
+                value=chassis_engine.config.name or "Custom Storage Chassis",
+            ).classes("w-full").props("dense outlined")
+
+            with ui.row().classes("w-full gap-4"):
+                tpl_form_in = ui.select(
+                    ["1U", "2U", "3U", "4U", "Top-Loader", "JBOD"],
+                    value=chassis_engine.config.form_factor or "2U",
+                    label="Form Factor",
+                ).classes("flex-1").props("dense outlined")
+
+                tpl_desc_in = ui.input(
+                    label="Description (Optional)",
+                    placeholder="e.g. 14-Bay Backup Node with NVMe",
+                ).classes("flex-1").props("dense outlined")
+
+            with ui.row().classes("justify-end w-full gap-2 mt-4"):
+                ui.button("Cancel", on_click=save_preset_dialog.close).props(
+                    "flat dense"
+                )
+
+                def execute_save_preset():
+                    ok, msg = ChassisCatalog.save_user_preset(
+                        config=chassis_engine.config,
+                        preset_id=tpl_id_in.value,
+                        vendor=tpl_vendor_in.value,
+                        model_name=tpl_model_in.value,
+                        form_factor=tpl_form_in.value,
+                        description=tpl_desc_in.value,
+                    )
+                    save_preset_dialog.close()
+                    ui.notify(msg, type="positive" if ok else "negative")
+
+                    # Refresh vendor options in UI
+                    new_v = ["All Vendors"] + ChassisCatalog.get_vendors()
+                    vendor_select.options = new_v
+                    vendor_select.value = "Custom User Presets"
+                    on_vendor_changed("Custom User Presets")
+
+                ui.button(
+                    "Save Template",
+                    icon="save",
+                    on_click=execute_save_preset,
+                ).props("color=primary dense")
+
+        # =========================================================
+        # 6. DIALOG: ADD CUSTOM COMPARTMENT
         # =========================================================
         with ui.dialog() as add_comp_dialog, ui.card().classes(
             "w-[520px] p-6 gap-3 border border-slate-300 shadow-2xl"
@@ -626,7 +718,7 @@ def render_case_builder_view(
                 ).props("color=primary dense")
 
         # =========================================================
-        # 6. INTERACTIVE DRIVE ASSIGNMENT EDITOR
+        # 7. INTERACTIVE DRIVE ASSIGNMENT EDITOR
         # =========================================================
         editor_container = ui.column().classes("w-full gap-4")
 
@@ -639,7 +731,6 @@ def render_case_builder_view(
             chassis_engine.enrich_with_telemetry(disks, pools)
             cfg = chassis_engine.config
 
-            # Build drive selector options keyed directly by normalized Serial Number
             disk_options: Dict[str, str] = {"": "— Unassigned / Empty Bay —"}
             for d in disks:
                 pool_name = d.pool or "No Pool"
@@ -649,7 +740,6 @@ def render_case_builder_view(
                     f"({d.model} - {d.capacity_human}) [{pool_name}]"
                 )
 
-            # Retain any slots that already have hardware assigned
             for comp in cfg.compartments:
                 for slot in comp.slots:
                     if slot.serial:
@@ -679,7 +769,7 @@ def render_case_builder_view(
                             "font-bold text-base text-slate-700"
                         )
                         ui.label(
-                            "Click 'Auto-Detect Backplane & Bays' above or select a preset to begin."
+                            "Select an enterprise preset from the catalog above or auto-detect."
                         ).classes("text-xs text-slate-500 mb-4")
                         ui.button(
                             "Auto-Detect Hardware Now",
@@ -739,7 +829,6 @@ def render_case_builder_view(
                                     "Delete this compartment"
                                 )
 
-                        # Locked Physical Grid Geometry (overflow-x-auto prevents wrapping)
                         with ui.column().classes("w-full overflow-x-auto pb-2"):
                             with ui.element("div").style(
                                 f"display: grid; grid-template-columns: repeat({comp.cols}, 175px); gap: 8px; justify-content: start; min-width: fit-content;"
@@ -812,7 +901,6 @@ def render_case_builder_view(
                                                 target_slot.pool = ""
                                                 target_slot.temp = None
 
-                                        # Resolve current selected value matching disk_options
                                         slot_selected_val = ""
                                         if slot.serial:
                                             s_norm = normalize_serial(
