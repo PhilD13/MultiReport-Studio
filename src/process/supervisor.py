@@ -1,36 +1,18 @@
 """
 src/process/supervisor.py
-Manages background shell execution, PID tracking, live log streaming,
-and non-invasive automated report archiving from /app/legacy and /tmp.
+Manages background process execution, diagnostics jobs, and live log streaming.
 """
 
 import os
 import signal
-import shutil
 import asyncio
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Callable, Dict, Any, List, Set
+from typing import Optional, Callable, Dict, Any, List
 from collections import deque
 
 logger = logging.getLogger("multireport.process.supervisor")
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
-
-def _resolve_reports_dir() -> Path:
-    """Resolves /reports in Docker or falls back to project root in development."""
-    target = Path("/reports")
-    if target.exists() and os.access(target, os.W_OK):
-        return target
-    try:
-        target.mkdir(parents=True, exist_ok=True)
-        return target
-    except Exception:
-        fallback = PROJECT_ROOT / "reports"
-        fallback.mkdir(parents=True, exist_ok=True)
-        return fallback
 
 
 class TaskState:
@@ -42,7 +24,7 @@ class TaskState:
 
 
 class TaskSupervisor:
-    """Manages background shell execution, PID tracking, and log streaming."""
+    """Manages background task execution, PID tracking, and log streaming."""
 
     def __init__(self, max_buffer_lines: int = 2000):
         self.process: Optional[asyncio.subprocess.Process] = None
@@ -75,10 +57,10 @@ class TaskSupervisor:
         task_name: str,
         cmd: List[str],
         env: Optional[Dict[str, str]] = None,
-        cwd: Optional[str] = "/app/legacy",
+        cwd: Optional[str] = "/app",
         is_simulated: bool = False,
     ) -> bool:
-        """Executes a task asynchronously with cwd set to legacy directory."""
+        """Executes a diagnostic task asynchronously."""
         if self.state == TaskState.RUNNING:
             logger.warning("Attempted to start task while another task is active.")
             return False
@@ -102,65 +84,6 @@ class TaskSupervisor:
         asyncio.create_task(self._run_real_subprocess(cmd, env, cwd))
         return True
 
-    async def _watch_and_archive_reports(
-        self,
-        stop_event: asyncio.Event,
-        task_start_time: datetime,
-        watch_dirs: List[Path],
-    ):
-        """
-        Non-invasively monitors working directory (/app/legacy) and /tmp.
-        Captures newly created HTML reports and archives them to /reports
-        before multi_report.sh cleanup routines delete them.
-        """
-        reports_dir = _resolve_reports_dir()
-        seen_files: Dict[Path, int] = {}
-        captured_candidates: Dict[Path, int] = {}
-
-        def check_directory(directory: Path):
-            if not directory.exists():
-                return
-            for f in directory.glob("*.html"):
-                try:
-                    st = f.stat()
-                    # File must have been created or modified during the active task
-                    if st.st_mtime >= (task_start_time.timestamp() - 2) and st.st_size > 500:
-                        prev_size = seen_files.get(f, 0)
-                        if st.st_size == prev_size:
-                            # File size has stabilized
-                            captured_candidates[f] = st.st_size
-                        else:
-                            seen_files[f] = st.st_size
-                except Exception:
-                    pass
-
-        while not stop_event.is_set():
-            try:
-                for d in watch_dirs:
-                    check_directory(d)
-            except Exception as e:
-                logger.debug(f"Report watcher poll error: {e}")
-
-            await asyncio.sleep(0.5)
-
-        # Process exit: final directory scan
-        for d in watch_dirs:
-            check_directory(d)
-
-        # Archive the most complete report found
-        if captured_candidates:
-            # Sort candidates by size descending (the full report is always larger than snippets)
-            best_candidate = max(captured_candidates.items(), key=lambda x: x[1])[0]
-            try:
-                ts_str = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-                target_file = reports_dir / f"multi_report_{ts_str}.html"
-                shutil.copy2(best_candidate, target_file)
-                self._emit_line(
-                    f"[*] Non-invasive archiver: Captured report from {best_candidate.name} ({captured_candidates[best_candidate]:,} bytes) -> {target_file.name}"
-                )
-            except Exception as e:
-                logger.error(f"Failed to copy final report: {e}")
-
     async def _run_real_subprocess(
         self,
         cmd: List[str],
@@ -171,28 +94,13 @@ class TaskSupervisor:
         if env:
             full_env.update(env)
 
-        stop_watcher = asyncio.Event()
-        watcher_task = None
-
-        # Watch both the execution directory (/app/legacy) and /tmp
-        work_path = Path(cwd or "/app/legacy")
-        watch_paths = [work_path, Path("/tmp")]
-
-        cmd_str = " ".join(cmd).lower()
-        if "multi_report" in cmd_str or "report" in self.active_task_name.lower():
-            watcher_task = asyncio.create_task(
-                self._watch_and_archive_reports(
-                    stop_watcher, self.start_time or datetime.now(), watch_paths
-                )
-            )
-
         try:
             self.process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=full_env,
-                cwd=cwd or "/app/legacy",
+                cwd=cwd or "/app",
             )
 
             while True:
@@ -215,29 +123,14 @@ class TaskSupervisor:
             self.state = TaskState.FAILED
             self.exit_code = -1
         finally:
-            stop_watcher.set()
-            if watcher_task:
-                try:
-                    await asyncio.wait_for(watcher_task, timeout=2.0)
-                except Exception:
-                    pass
             self._finish_task()
 
     async def _run_simulated_task(self, task_name: str):
         steps = [
             f"[INFO] Initializing {task_name} in SIMULATOR MODE...",
-            "[INFO] Parsing virtual TrueNAS SCALE storage configuration...",
-            "[INFO] Found 2 pools: 'tank' (ONLINE), 'backup-pool' (DEGRADED)",
-            "[INFO] Querying SMART data for 4 storage devices...",
-            "[INFO] /dev/sda: ADATA SP550 - SMART PASSED (Wear Level: 100%)",
-            "[INFO] /dev/nvme3: Nextorage NEM-PA4TB - NVMe Health: OK",
-            "[WARN] /dev/sdb: WDC WD40EFRX - 14 Reallocated Sectors detected!",
-            "[INFO] /dev/sdc: Seagate Exos X16 - Helium Level: 100% OK",
-            "[INFO] Compiling HTML report structure...",
-            "[SUCCESS] Generated HTML report at: /reports/multi_report_simulated.html",
+            "[INFO] Querying simulated block devices and pool health...",
             "[SUCCESS] Task execution completed with code 0",
         ]
-
         try:
             for step in steps:
                 if self.state == TaskState.ABORTED:
@@ -248,7 +141,6 @@ class TaskSupervisor:
             if self.state != TaskState.ABORTED:
                 self.state = TaskState.COMPLETED
                 self.exit_code = 0
-                self._generate_mock_report_file()
         except Exception as e:
             self._emit_line(f"[SIMULATOR ERROR] {e}")
             self.state = TaskState.FAILED
@@ -281,32 +173,16 @@ class TaskSupervisor:
                     await asyncio.sleep(0.5)
 
                 if self.process.returncode is None:
-                    self._emit_line("[!] Sending SIGTERM...")
                     self.process.terminate()
                     await asyncio.sleep(1.0)
 
                 if self.process.returncode is None:
-                    self._emit_line("[!] Force killing process with SIGKILL...")
                     self.process.kill()
 
             except ProcessLookupError:
                 pass
             except Exception as e:
                 self._emit_line(f"[!] Error while aborting: {e}")
-
-    def _generate_mock_report_file(self):
-        reports_dir = _resolve_reports_dir()
-        report_path = reports_dir / "multi_report_simulated.html"
-        html_content = f"""<!DOCTYPE html>
-<html>
-<head><title>Simulated Report</title></head>
-<body style="background:#0f172a;color:#f8fafc;padding:20px;font-family:sans-serif;">
-    <h1>Multi-Report Storage Status (Simulated)</h1>
-    <p>Generated: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}</p>
-</body>
-</html>"""
-        with open(report_path, "w", encoding="utf-8") as f:
-            f.write(html_content)
 
 
 supervisor = TaskSupervisor()

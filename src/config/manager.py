@@ -1,17 +1,21 @@
+"""
+src/config/manager.py
+Manages two-tier configuration, schema reconciliation, and persistence.
+"""
+
 import os
 import json
 import shutil
 import logging
 from pathlib import Path
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
 logger = logging.getLogger("multireport.config.manager")
 
 
-def _resolve_config_paths() -> Tuple[Path, Path, Path]:
-    """Resolves base blueprint, user persistent config, and legacy script bridge paths."""
+def _resolve_config_paths() -> Tuple[Path, Path]:
+    """Resolves base blueprint and user persistent configuration paths."""
     if Path("/config").exists() and os.access("/config", os.W_OK):
         cfg_root = Path("/config")
         app_root = Path("/app")
@@ -25,7 +29,7 @@ def _resolve_config_paths() -> Tuple[Path, Path, Path]:
 
     user_file = cfg_root / "user" / "master_config.json"
 
-    # Backward compatibility: move legacy /config/master_config.json into /config/user/ if present
+    # Backward compatibility: migrate /config/master_config.json if present
     legacy_user_file = cfg_root / "master_config.json"
     if not user_file.exists() and legacy_user_file.exists():
         user_file.parent.mkdir(parents=True, exist_ok=True)
@@ -35,24 +39,20 @@ def _resolve_config_paths() -> Tuple[Path, Path, Path]:
         except Exception as e:
             logger.warning(f"Could not migrate legacy config path: {e}")
 
-    legacy_script_config = app_root / "legacy" / "multi_report_config.txt"
-    return base_file, user_file, legacy_script_config
+    return base_file, user_file
 
 
-BASE_FILE, USER_FILE, LEGACY_FILE = _resolve_config_paths()
+BASE_FILE, USER_FILE = _resolve_config_paths()
 
 from src.config.models import MasterConfig
-from src.config.bridge import ConfigBridge
 
 
 class ConfigManager:
-    """Manages two-tier configuration, safe additive reconciliation, and legacy bridge syncing."""
+    """Manages two-tier configuration and safe additive reconciliation."""
 
     def __init__(self):
         self.is_first_run: bool = False
         self.config: MasterConfig = self.load()
-        # Always synchronize legacy bash file on startup
-        ConfigBridge.sync_to_file(self.config, str(LEGACY_FILE))
 
     def _load_base_blueprint(self) -> Dict[str, Any]:
         """Loads the read-only base blueprint shipped with the application."""
@@ -65,11 +65,7 @@ class ConfigManager:
         return MasterConfig().model_dump()
 
     def _reconcile_dictionaries(self, user_dict: dict, base_dict: dict) -> bool:
-        """
-        Recursively compares user config against base blueprint.
-        Additively injects new options introduced in updates while preserving all user values.
-        Returns True if any new keys were added.
-        """
+        """Recursively reconciles user settings with base defaults additively."""
         modified = False
         for key, default_val in base_dict.items():
             if key not in user_dict:
@@ -96,13 +92,11 @@ class ConfigManager:
             with open(USER_FILE, "r", encoding="utf-8") as f:
                 user_data = json.load(f)
 
-            # Reconcile user settings with base defaults
             new_keys_added = self._reconcile_dictionaries(user_data, base_data)
             user_data["version"] = base_data.get("version", "5.0.0")
 
             self.config = MasterConfig.model_validate(user_data)
 
-            # Persist updated schema if new keys were injected
             if new_keys_added:
                 self.save()
 
@@ -119,24 +113,15 @@ class ConfigManager:
             return self.config
 
     def save(self) -> bool:
-        """Atomically saves user configuration to config/user/ and updates legacy bash bridge."""
+        """Atomically saves user configuration to config/user/master_config.json."""
         try:
             USER_FILE.parent.mkdir(parents=True, exist_ok=True)
             temp_json = USER_FILE.with_suffix(".tmp")
             with open(temp_json, "w", encoding="utf-8") as f:
                 f.write(self.config.model_dump_json(indent=2))
             temp_json.replace(USER_FILE)
-
-            ConfigBridge.sync_to_file(self.config, str(LEGACY_FILE))
+            logger.info(f"Saved master configuration to {USER_FILE}")
             return True
         except Exception as e:
             logger.error(f"Save failed: {e}")
             return False
-
-    def export_legacy_environment(self) -> Dict[str, str]:
-        return {
-            "MR_SIMULATOR_MODE": "1" if self.config.system.simulator_mode else "0",
-            "MR_REPORT_DIR": self.config.system.report_output_directory,
-            "MR_EMAIL_ENABLED": "1" if self.config.notifications.email_enabled else "0",
-            "MR_TO_ADDR": ",".join(self.config.notifications.to_addresses),
-        }

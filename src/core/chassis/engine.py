@@ -1,6 +1,6 @@
 """
 src/core/chassis/engine.py
-Manages chassis layout persistence, telemetry enrichment, and rendering to HTML.
+Manages chassis layout persistence and telemetry enrichment.
 """
 
 import os
@@ -11,32 +11,26 @@ import logging
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
 
-# Ensure project root is in sys.path
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.core.chassis.models import (
     ChassisConfig,
-    ChassisPresets,
     Compartment,
     BaySlot,
     SlotType,
 )
-from src.core.chassis.renderer import ChassisRenderer
 from src.core.chassis.locator import normalize_serial, serials_match
 from src.hal.base import DiskTelemetry, PoolTelemetry
 
 logger = logging.getLogger("multireport.chassis.engine")
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
-
-def _resolve_chassis_paths() -> Tuple[Path, Path, Path]:
+def _resolve_chassis_path() -> Path:
     if Path("/config").exists() and os.access("/config", os.W_OK):
         cfg_root = Path("/config")
-        app_root = Path("/app")
     else:
         cfg_root = PROJECT_ROOT / "config"
-        app_root = PROJECT_ROOT
 
     user_chassis_file = cfg_root / "user" / "chassis_layout.json"
     legacy_file = cfg_root / "chassis_layout.json"
@@ -47,16 +41,14 @@ def _resolve_chassis_paths() -> Tuple[Path, Path, Path]:
         except Exception:
             pass
 
-    disk_layout_html = app_root / "legacy" / "Disk_layout.html"
-    snippet_html = app_root / "legacy" / "case_email_snippet.html"
-    return user_chassis_file, disk_layout_html, snippet_html
+    return user_chassis_file
 
 
-CHASSIS_CONFIG_FILE, DISK_LAYOUT_HTML_OUT, SNIPPET_HTML_OUT = _resolve_chassis_paths()
+CHASSIS_CONFIG_FILE = _resolve_chassis_path()
 
 
 class ChassisEngine:
-    """Manages chassis configurations, drive count recommendations, and report output."""
+    """Manages chassis configurations, drive count recommendations, and telemetry enrichment."""
 
     def __init__(self, config_path: Path = CHASSIS_CONFIG_FILE):
         self.config_path = config_path
@@ -97,22 +89,9 @@ class ChassisEngine:
             temp_path.replace(self.config_path)
             self.config = to_save
             self.is_customized = True
-            self.sync_email_html(to_save)
             logger.info(f"Saved chassis configuration to {self.config_path}")
         except Exception as e:
             logger.error(f"Error saving chassis config: {e}")
-
-    def sync_email_html(self, cfg: Optional[ChassisConfig] = None):
-        active_cfg = cfg or self.config
-        if not active_cfg.compartments:
-            return
-        try:
-            html = ChassisRenderer.render_email_table(active_cfg)
-            for out_file in (DISK_LAYOUT_HTML_OUT, SNIPPET_HTML_OUT):
-                out_file.parent.mkdir(parents=True, exist_ok=True)
-                out_file.write_text(html, encoding="utf-8")
-        except Exception as e:
-            logger.error(f"Failed to write Disk_layout.html: {e}")
 
     def enrich_with_telemetry(
         self,

@@ -1,4 +1,3 @@
-# Pinned to Python 3.12 and Debian 13 (Trixie)
 FROM python:3.12-slim-trixie
 
 ENV PYTHONDONTWRITEBYTECODE=1
@@ -6,8 +5,8 @@ ENV PYTHONUNBUFFERED=1
 ENV DEBIAN_FRONTEND=noninteractive
 
 # 1. Enable Debian contrib (for zfsutils-linux OpenZFS 2.3.9)
-# 2. Add trixie-backports repository (for native smartmontools 7.5)
-# 3. Install utility suite & smartmontools 7.5
+# 2. Add trixie-backports (for smartmontools 7.5)
+# 3. Install core Linux storage diagnostics suite
 RUN set -x && \
     if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
         sed -i 's/Components: main/Components: main contrib/' /etc/apt/sources.list.d/debian.sources; \
@@ -48,9 +47,6 @@ RUN set -x && \
         bc \
         iproute2 \
         ca-certificates \
-        sendemail \
-        libnet-ssleay-perl \
-        libio-socket-ssl-perl \
     && apt-get install -y --no-install-recommends -t trixie-backports \
         smartmontools \
     && update-smart-drivedb || true \
@@ -61,12 +57,9 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY legacy/ /app/legacy/
-RUN chmod +x /app/legacy/*.sh /app/legacy/*.py 2>/dev/null || true
-
 COPY src/ /app/src/
 COPY entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
+RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 
 EXPOSE 8080
 

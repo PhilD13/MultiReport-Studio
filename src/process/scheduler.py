@@ -1,3 +1,8 @@
+"""
+src/process/scheduler.py
+Background asyncio scheduler orchestrating native report generation and email delivery.
+"""
+
 import asyncio
 import logging
 from datetime import datetime, timedelta
@@ -5,7 +10,6 @@ from typing import Optional
 
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
-from src.process.supervisor import supervisor, TaskState
 
 logger = logging.getLogger("multireport.scheduler")
 
@@ -46,16 +50,13 @@ class AutomatedScheduler:
         current_time_str = now.strftime("%H:%M")
         current_dow_str = str(now.isoweekday())  # 1 = Mon, 7 = Sun
 
-        # Prevent duplicate execution within the same minute
         if self.last_run_date == f"{today_str}_{current_time_str}":
             return
 
         should_trigger = False
-
         if sys_cfg.schedule_mode == "Daily":
             if current_time_str == sys_cfg.schedule_time:
                 should_trigger = True
-
         elif sys_cfg.schedule_mode == "Weekly":
             if current_dow_str in sys_cfg.schedule_days and current_time_str == sys_cfg.schedule_time:
                 should_trigger = True
@@ -65,53 +66,28 @@ class AutomatedScheduler:
             await self.trigger_scheduled_run()
 
     async def trigger_scheduled_run(self, force_email: bool = False) -> bool:
-        """Executes the scheduled report pipeline (Native Python or Legacy Bash)."""
+        """Executes the native reporting pipeline and optional email dispatch."""
         sys_cfg = self.config_mgr.config.system
         now = datetime.now()
         send_email = True if force_email else sys_cfg.schedule_auto_email
-        logger.info(f"Triggering scheduled report at {now.strftime('%H:%M:%S')} (Engine: {sys_cfg.reporting_engine}, Send Email: {send_email})")
+        logger.info(f"Triggering scheduled native report at {now.strftime('%H:%M:%S')} (Send Email: {send_email})")
 
-        # -------------------------------------------------------------
-        # 1. NATIVE PYTHON ENGINE (Default: ~9 seconds)
-        # -------------------------------------------------------------
-        if sys_cfg.reporting_engine == "native":
-            from src.core.reporting.generator import ReportGenerator
+        from src.core.reporting.generator import ReportGenerator
 
-            generator = ReportGenerator(self.config_mgr, self.hal)
-            self.last_run_status = "Running (Native)"
+        generator = ReportGenerator(self.config_mgr, self.hal)
+        self.last_run_status = "Running"
 
-            try:
-                report_path, snapshot, email_sent, status_msg = await generator.generate_report(
-                    send_email=send_email
-                )
-                self.last_run_status = status_msg
-                logger.info(f"Scheduled Native Report completed: {self.last_run_status} -> {report_path.name}")
-                return True
-            except Exception as e:
-                self.last_run_status = f"FAILED: {e}"
-                logger.error(f"Scheduled Native Report error: {e}")
-                return False
-
-        # -------------------------------------------------------------
-        # 2. LEGACY BASH ENGINE (Fallback: ~7 minutes)
-        # -------------------------------------------------------------
-        else:
-            if supervisor.state == TaskState.RUNNING:
-                self.last_run_status = "Skipped (Task Busy)"
-                return False
-
-            cmd = ["bash", "/app/legacy/multi_report.sh"]
-            env = self.config_mgr.export_legacy_environment()
-
-            started = await supervisor.run_task(
-                task_name="Scheduled multi_report.sh (Legacy)",
-                cmd=cmd,
-                env=env,
-                cwd="/app/legacy",
-                is_simulated=sys_cfg.simulator_mode
+        try:
+            report_path, snapshot, email_sent, status_msg = await generator.generate_report(
+                send_email=send_email
             )
-            self.last_run_status = "Running (Legacy)" if started else "Skipped (Busy)"
-            return started
+            self.last_run_status = status_msg
+            logger.info(f"Scheduled Native Report completed: {self.last_run_status} -> {report_path.name}")
+            return True
+        except Exception as e:
+            self.last_run_status = f"FAILED: {e}"
+            logger.error(f"Scheduled Native Report error: {e}")
+            return False
 
     def get_next_run_display(self) -> str:
         """Computes a human-readable countdown string to the next scheduled run."""

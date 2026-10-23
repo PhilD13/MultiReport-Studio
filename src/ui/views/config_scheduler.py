@@ -1,16 +1,14 @@
 """
 src/ui/views/config_scheduler.py
 Automated S.M.A.R.T. self-test planner, 14-day rotation forecast,
-and Multi-Report execution scheduler with dual engine support.
+and Multi-Report execution scheduler.
 """
 
-import asyncio
 from datetime import datetime
 from nicegui import ui
 
 from src.config.manager import ConfigManager
 from src.process.scheduler import AutomatedScheduler
-from src.process.supervisor import supervisor, TaskState
 from src.utils.notifications import EmailNotifier
 from src.hal.base import StorageHardwareBackend
 from src.core.selftest import SelfTestCoordinator, SelfTestConfig
@@ -247,73 +245,28 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                         "text-xs text-blue-800 font-semibold mt-1"
                     )
 
-                with ui.row().classes("items-center gap-2"):
+                async def trigger_manual_schedule():
+                    run_sched_btn.props("loading")
+                    ui.notify("Triggering scheduled report...", type="info")
+                    await scheduler.trigger_scheduled_run(force_email=True)
+                    run_sched_btn.props(remove="loading")
+                    last_run_label.set_text(f"Last Status: {scheduler.last_run_status}")
+                    ui.notify(f"Report completed: {scheduler.last_run_status}", type="positive")
 
-                    # 1. Native Fast Runner
-                    async def trigger_native_now():
-                        run_native_btn.props("loading")
-                        ui.notify("Triggering Native Report pipeline...", type="info")
-                        from src.core.reporting.generator import ReportGenerator
-
-                        gen = ReportGenerator(config_mgr, hal)
-                        try:
-                            report_path, snapshot, sent, status = await gen.generate_report(send_email=True)
-                            run_native_btn.props(remove="loading")
-                            last_run_label.set_text(f"Last Status: {status}")
-                            ui.notify(f"Native Report completed: {status}", type="positive")
-                        except Exception as e:
-                            run_native_btn.props(remove="loading")
-                            ui.notify(f"Execution error: {e}", type="negative")
-
-                    run_native_btn = ui.button(
-                        "Run Native Report (Fast ~9s)",
-                        icon="bolt",
-                        on_click=trigger_native_now,
-                    ).props("dense color=positive text-xs")
-
-                    # 2. Legacy multi_report.sh Runner
-                    async def trigger_legacy_now():
-                        if supervisor.state == TaskState.RUNNING:
-                            ui.notify("Another background task is already executing.", type="warning")
-                            return
-                        run_legacy_btn.props("loading")
-                        ui.notify("Dispatched legacy multi_report.sh...", type="info")
-                        cmd = ["bash", "/app/legacy/multi_report.sh"]
-                        env = config_mgr.export_legacy_environment()
-                        started = await supervisor.run_task(
-                            task_name="multi_report.sh (Manual)",
-                            cmd=cmd,
-                            env=env,
-                            cwd="/app/legacy",
-                            is_simulated=sys_cfg.simulator_mode,
-                        )
-                        run_legacy_btn.props(remove="loading")
-                        if started:
-                            ui.notify("legacy multi_report.sh started (stream logs in Console tab)", type="positive")
-
-                    run_legacy_btn = ui.button(
-                        "Run Legacy multi_report.sh (~7m)",
-                        icon="play_arrow",
-                        on_click=trigger_legacy_now,
-                    ).props("dense color=primary text-xs")
+                run_sched_btn = ui.button(
+                    "Run Scheduled Report Now",
+                    icon="play_arrow",
+                    on_click=trigger_manual_schedule,
+                ).props("dense color=primary text-xs")
 
             ui.timer(1.0, lambda: countdown_label.set_text(f"Next Run: {scheduler.get_next_run_display()}"))
 
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
-            ui.label("Automated Schedule Parameters & Engine Choice").classes(
+            ui.label("Automated Schedule Timing").classes(
                 "font-bold text-base text-slate-800 mb-2"
             )
 
             with ui.row().classes("items-center gap-6 w-full flex-wrap"):
-                ui.select(
-                    options={
-                        "native": "Native Python Engine (Fast ~9s)",
-                        "legacy": "Legacy Bash Script (multi_report.sh ~7m)",
-                    },
-                    label="Scheduled Execution Engine",
-                    value=sys_cfg.reporting_engine,
-                ).bind_value(sys_cfg, "reporting_engine").classes("w-80").props("dense outlined")
-
                 ui.select(
                     options=["Daily", "Weekly", "Disabled"],
                     label="Frequency Mode",

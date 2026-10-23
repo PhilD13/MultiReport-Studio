@@ -21,7 +21,6 @@ services:
       - /dev:/dev
       - /sys:/sys:ro
       - /run/udev:/run/udev:ro
-
       # TrueNAS Middleware Socket
       - /var/run/middleware/middlewared.sock:/var/run/middleware/middlewared.sock:ro
       # TrueNAS Host Tools pass-through
@@ -33,9 +32,7 @@ services:
       - /etc/version:/etc/version:ro
       - /etc/localtime:/etc/localtime:ro
       - /etc/timezone:/etc/timezone:ro
-      # Live development & script mounts:
+      # Native live code and storage mounts:
       - ./src:/app/src
-      - ./legacy:/app/legacy
       - ./config:/config
       - ./reports:/reports
-      - ./DS_Logs:/DS_Logs
