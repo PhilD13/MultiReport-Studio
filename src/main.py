@@ -132,37 +132,36 @@ def main_page():
     render_header(config_mgr, handle_mode_change)
 
     with ui.tabs().classes(
-            "w-full bg-slate-800 text-white shadow-sm flex-wrap border-b border-slate-700"
-        ) as tabs:
-            tab_dashboard = ui.tab("Dashboard", icon="dashboard")
-            tab_diagnostics = ui.tab("Diagnostics & Thermals", icon="monitor_heart")
-            tab_reports = ui.tab("Reports Viewer", icon="article")
-            tab_terminal = ui.tab("Console & Tasks", icon="terminal")
-            tab_config = ui.tab("Configuration", icon="settings")
-            tab_help = ui.tab("Help & Docs", icon="menu_book")
+        "w-full bg-slate-800 text-white shadow-sm flex-wrap border-b border-slate-700"
+    ) as tabs:
+        tab_dashboard = ui.tab("Dashboard", icon="dashboard")
+        tab_diagnostics = ui.tab("Diagnostics & Thermals", icon="monitor_heart")
+        tab_reports = ui.tab("Reports Viewer", icon="article")
+        tab_terminal = ui.tab("Console & Tasks", icon="terminal")
+        tab_config = ui.tab("Configuration", icon="settings")
+        tab_help = ui.tab("Help & Docs", icon="menu_book")
 
-        with ui.tab_panels(tabs, value=tab_dashboard).classes(
-            "w-full p-4 md:p-6 bg-slate-100 min-h-[calc(100vh-120px)]"
-        ):
-            with ui.tab_panel(tab_dashboard).classes("gap-4"):
-                banner_updater = render_dashboard_view(config_mgr, hal, chassis_engine)
+    with ui.tab_panels(tabs, value=tab_dashboard).classes(
+        "w-full p-4 md:p-6 bg-slate-100 min-h-[calc(100vh-120px)]"
+    ):
+        with ui.tab_panel(tab_dashboard).classes("gap-4"):
+            banner_updater = render_dashboard_view(config_mgr, hal, chassis_engine)
 
-            with ui.tab_panel(tab_diagnostics):
-                render_diagnostics_view(config_mgr, hal, telemetry)
+        with ui.tab_panel(tab_diagnostics):
+            render_diagnostics_view(config_mgr, hal, telemetry)
 
-            with ui.tab_panel(tab_reports):
-                render_reports_view(config_mgr)
+        with ui.tab_panel(tab_reports):
+            render_reports_view(config_mgr)
 
-            with ui.tab_panel(tab_terminal):
-                render_terminal_view(config_mgr, hal)
+        with ui.tab_panel(tab_terminal):
+            render_terminal_view(config_mgr, hal)
 
-            with ui.tab_panel(tab_config):
-                render_config_hub_view(config_mgr, hal, scheduler, chassis_engine)
+        with ui.tab_panel(tab_config):
+            render_config_hub_view(config_mgr, hal, scheduler, chassis_engine)
 
-            with ui.tab_panel(tab_help):
-                from src.ui.views.help_docs import render_help_view
-                render_help_view()
-
+        with ui.tab_panel(tab_help):
+            from src.ui.views.help_docs import render_help_view
+            render_help_view()
 
 if __name__ in {"__main__", "__mp_main__"}:
     ui.run(
