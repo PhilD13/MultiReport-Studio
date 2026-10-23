@@ -20,7 +20,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from src.core.chassis.models import (
     ChassisConfig,
-    ChassisPresets,
     Compartment,
     BaySlot,
     SlotType,
@@ -442,7 +441,7 @@ class ChassisLocator:
 
         return discovered
 
- @classmethod
+    @classmethod
     def auto_detect_chassis(
         cls,
         disks: List[DiskTelemetry],

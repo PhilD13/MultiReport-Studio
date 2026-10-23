@@ -4,7 +4,7 @@ Pydantic data models for physical chassis layout, compartments, slots, and prese
 """
 
 from enum import Enum
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Any
 from pydantic import BaseModel, Field
 
 
@@ -98,3 +98,37 @@ class ChassisConfig(BaseModel):
                 if slot.device_path and slot.device_path.replace("/dev/", "").strip() == clean:
                     return comp, slot
         return None
+
+
+class ChassisPresets:
+    """Backward-compatibility facade redirecting legacy preset calls to ChassisCatalog."""
+
+    @staticmethod
+    def supermicro_36bay_4u():
+        from src.core.chassis.catalog import ChassisCatalog
+        return ChassisCatalog.get_preset_by_id("supermicro_sc847_36bay")
+
+    @staticmethod
+    def supermicro_12_4_2():
+        from src.core.chassis.catalog import ChassisCatalog
+        return ChassisCatalog.get_preset_by_id("supermicro_cse829_12_4_2")
+
+    @staticmethod
+    def standard_24bay_4u():
+        from src.core.chassis.catalog import ChassisCatalog
+        return ChassisCatalog.get_preset_by_id("generic_24bay_4u")
+
+    @staticmethod
+    def standard_16bay_3u():
+        from src.core.chassis.catalog import ChassisCatalog
+        return ChassisCatalog.get_preset_by_id("generic_16bay_3u")
+
+    @staticmethod
+    def standard_8bay_2u():
+        from src.core.chassis.catalog import ChassisCatalog
+        return ChassisCatalog.get_preset_by_id("generic_8bay_2u")
+
+    @staticmethod
+    def storinator_s45():
+        from src.core.chassis.catalog import ChassisCatalog
+        return ChassisCatalog.get_preset_by_id("45drives_storinator_s45")
