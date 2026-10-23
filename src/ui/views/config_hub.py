@@ -19,7 +19,7 @@ from src.ui.views.config_global_drives import render_global_drives_view
 from src.ui.views.config_custom_drives import render_custom_drives_view
 from src.ui.views.config_scheduler import render_scheduler_view
 from src.ui.views.case_builder import render_case_builder_view
-
+from src.ui.views.system_info import render_system_info_view
 
 def render_config_hub_view(
     config_mgr: ConfigManager,
@@ -46,6 +46,7 @@ def render_config_hub_view(
         ("drives", "💽 Global Drive Thresholds", "HDD, SSD & NVMe alert limits"),
         ("custom", "🔧 Custom Drive Overrides", "Per-drive offsets & baselines"),
         ("schedule", "⏱️ S.M.A.R.T. & Multi-Report", "Testing cadence & report triggers"),
+        ("sysinfo", "ℹ️ System Information", "OS, Kernel, OpenZFS & config backup"),
     ]
 
     with ui.row().classes("w-full items-start gap-4 flex-nowrap"):
@@ -134,6 +135,8 @@ def render_config_hub_view(
                     render_custom_drives_view(config_mgr, hal)
                 elif section == "schedule":
                     render_scheduler_view(config_mgr, scheduler, hal)
+                elif section == "sysinfo":
+                    render_system_info_view(config_mgr, hal, chassis_engine)
 
         # Initial canvas render inside render_config_hub_view context
         render_canvas()
