@@ -192,8 +192,15 @@ def render_system_info_view(
                         with ui.column().classes("w-full gap-2"):
                             for c in ctrls:
                                 card_bg = "bg-green-50 border-green-200" if c.is_active else "bg-slate-50 border-slate-200"
-                                stat_badge = f"Active ({c.drive_count} Drives)" if c.is_active else "Standby / External Card"
-                                stat_col = "positive" if c.is_active else "slate"
+                                if c.is_active:
+                                    stat_badge = f"Active ({c.drive_count} Drives)"
+                                    stat_col = "positive"
+                                elif "nvme" in c.controller_type.lower() or "ahci" in c.controller_type.lower():
+                                    stat_badge = "Onboard Controller (Idle)"
+                                    stat_col = "slate"
+                                else:
+                                    stat_badge = "Standby / External Card"
+                                    stat_col = "slate"
 
                                 with ui.card().classes(f"w-full p-3 border {card_bg} rounded shadow-2xs gap-1"):
                                     with ui.row().classes("justify-between items-center w-full flex-wrap gap-2"):

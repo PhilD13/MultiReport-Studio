@@ -25,7 +25,6 @@ from src.core.chassis.locator import ChassisLocator
 
 logger = logging.getLogger("multireport.system_info")
 
-
 TRUENAS_CODENAME_MAP = {
     "26.": "Halfmoon",
     "25.10": "Goldeye",
@@ -86,14 +85,12 @@ class SystemInfoCollector:
         if not raw_version:
             raw_version = "25.04.2.6"
 
-        # Determine official TrueNAS codename from version number
         codename = "Fangtooth"
         for prefix, c_name in TRUENAS_CODENAME_MAP.items():
             if raw_version.startswith(prefix):
                 codename = c_name
                 break
 
-        # Check host-os-release if available
         host_os_file = Path("/etc/host-os-release")
         if host_os_file.exists():
             try:
@@ -108,12 +105,10 @@ class SystemInfoCollector:
 
     @staticmethod
     def get_kernel_info() -> str:
-        """Returns host Linux kernel version string."""
         return platform.release() or "6.12.15-production+truenas"
 
     @staticmethod
     def get_uptime_string() -> str:
-        """Returns formatted host uptime."""
         try:
             with open("/proc/uptime", "r") as f:
                 uptime_sec = float(f.readline().split()[0])
@@ -126,7 +121,6 @@ class SystemInfoCollector:
 
     @staticmethod
     def get_cpu_info() -> Tuple[str, int]:
-        """Reads CPU model name and logical core count from /proc/cpuinfo."""
         model = "Unknown Processor"
         cores = 0
         try:
@@ -142,7 +136,6 @@ class SystemInfoCollector:
 
     @staticmethod
     def get_memory_info() -> Dict[str, str]:
-        """Reads system RAM stats."""
         import psutil
 
         try:
@@ -158,7 +151,6 @@ class SystemInfoCollector:
 
     @staticmethod
     def get_zfs_arc_stats() -> Dict[str, Any]:
-        """Reads OpenZFS Adaptive Replacement Cache (ARC) statistics."""
         arc_file = Path("/proc/spl/kstat/zfs/arcstats")
         if not arc_file.exists():
             return {
@@ -204,10 +196,6 @@ class SystemInfoCollector:
 
     @classmethod
     async def get_zfs_parity_info(cls) -> Dict[str, Any]:
-        """
-        Queries OpenZFS userspace version and kernel module version,
-        evaluating ABI compatibility.
-        """
         userspace_ver = "Unknown"
         kernel_ver = "Unknown"
         is_parity_ok = False
@@ -216,7 +204,7 @@ class SystemInfoCollector:
             proc = await asyncio.create_subprocess_exec(
                 "zfs", "--version",
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
             )
             stdout, _ = await proc.communicate()
             lines = stdout.decode("utf-8", errors="replace").splitlines()
@@ -237,8 +225,8 @@ class SystemInfoCollector:
             except Exception:
                 pass
 
-        u_base = re.match(r'^([0-9]+\.[0-9]+(\.[0-9]+)?)', userspace_ver)
-        k_base = re.match(r'^([0-9]+\.[0-9]+(\.[0-9]+)?)', kernel_ver)
+        u_base = re.match(r"^([0-9]+\.[0-9]+(\.[0-9]+)?)", userspace_ver)
+        k_base = re.match(r"^([0-9]+\.[0-9]+(\.[0-9]+)?)", kernel_ver)
 
         if u_base and k_base:
             is_parity_ok = (u_base.group(1) == k_base.group(1))
@@ -254,36 +242,32 @@ class SystemInfoCollector:
 
     @classmethod
     async def get_tool_versions(cls) -> Dict[str, str]:
-        """Discovers installed storage toolchain versions."""
         tools: Dict[str, str] = {}
 
-        # 1. smartmontools
         try:
             proc = await asyncio.create_subprocess_exec(
                 "smartctl", "--version",
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
             )
             stdout, _ = await proc.communicate()
-            m = re.search(r'smartctl\s+([0-9\.]+)\s+([0-9\-]+)', stdout.decode("utf-8", errors="replace"))
+            m = re.search(r"smartctl\s+([0-9\.]+)\s+([0-9\-]+)", stdout.decode("utf-8", errors="replace"))
             tools["smartmontools"] = f"v{m.group(1)} (r{m.group(2)})" if m else "7.5 (Trixie)"
         except Exception:
             tools["smartmontools"] = "Not found"
 
-        # 2. nvme-cli
         try:
             proc = await asyncio.create_subprocess_exec(
                 "nvme", "version",
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
             )
             stdout, _ = await proc.communicate()
-            m = re.search(r'nvme\s+version\s+([0-9\.]+)', stdout.decode("utf-8", errors="replace"))
+            m = re.search(r"nvme\s+version\s+([0-9\.]+)", stdout.decode("utf-8", errors="replace"))
             tools["nvme_cli"] = f"v{m.group(1)}" if m else "Installed"
         except Exception:
             tools["nvme_cli"] = "Not found"
 
-        # 3. LSI tools using ChassisLocator search paths
         for hba in ("sas2ircu", "sas3ircu", "storcli"):
             path = ChassisLocator.find_tool(hba)
             tools[hba] = f"Installed ({Path(path).name})" if path else "Not present"
@@ -291,15 +275,42 @@ class SystemInfoCollector:
         return tools
 
     @classmethod
+    def _map_drives_to_pcie_slots(cls) -> Dict[str, int]:
+        """Maps PCIe slot addresses (e.g. '00:1f.2') to attached block device counts."""
+        pcie_drive_counts: Dict[str, int] = {}
+        block_dir = Path("/sys/block")
+        if not block_dir.exists():
+            return pcie_drive_counts
+
+        for dev_entry in block_dir.iterdir():
+            dev_name = dev_entry.name
+            if not (dev_name.startswith("sd") or dev_name.startswith("nvme")):
+                continue
+            if re.match(r"^(loop|dm-|md|sr|zram)", dev_name):
+                continue
+
+            try:
+                real_target = (dev_entry / "device").resolve()
+                pci_match = re.search(r"/([0-9a-fA-F]{4}:)?([0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])/", str(real_target))
+                if pci_match:
+                    addr = pci_match.group(2).lower()
+                    pcie_drive_counts[addr] = pcie_drive_counts.get(addr, 0) + 1
+            except Exception:
+                pass
+
+        return pcie_drive_counts
+
+    @classmethod
     async def get_all_storage_controllers(cls) -> List[StorageControllerInfo]:
         """
         Discovers all storage controllers on the system:
-        - LSI / Broadcom HBAs (active with drives vs. standby/expansion cards)
-        - Connected SAS expander backplanes (e.g. SAS2X36, SAS2X28)
+        - LSI / Broadcom HBAs (active with drives vs. standby expansion cards)
+        - Connected SAS expander backplanes (SAS2X36, SAS2X28)
         - Motherboard SATA/AHCI and NVMe controllers via lspci
         """
         controllers: List[StorageControllerInfo] = []
         discovered_pci_slots = set()
+        pcie_drive_counts = cls._map_drives_to_pcie_slots()
 
         # -------------------------------------------------------------
         # 1. LSI Controllers & Backplane Expanders via sas2ircu / sas3ircu
@@ -309,25 +320,47 @@ class SystemInfoCollector:
             if not tool_path:
                 continue
 
-            indexes = ChassisLocator.get_controller_indexes(tool_path)
+            # Query tool list directly without falling back to phantom [0,1,2,3]
+            indexes = []
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    tool_path, "list",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, _ = await proc.communicate()
+                out_txt = stdout.decode("utf-8", errors="replace")
+                if "no controllers found" not in out_txt.lower():
+                    matches = re.findall(r"^\s*(\d+)\s+", out_txt, re.MULTILINE)
+                    for m in matches:
+                        try:
+                            indexes.append(int(m))
+                        except ValueError:
+                            pass
+            except Exception:
+                pass
+
             for idx in indexes:
                 try:
                     proc = await asyncio.create_subprocess_exec(
                         tool_path, str(idx), "display",
                         stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE
+                        stderr=asyncio.subprocess.PIPE,
                     )
                     stdout, _ = await proc.communicate()
                     text = stdout.decode("utf-8", errors="replace")
 
-                    c_type_m = re.search(r'Controller type\s*:\s*(.*)', text)
-                    fw_m = re.search(r'Firmware version\s*:\s*(.*)', text)
-                    bios_m = re.search(r'BIOS version\s*:\s*(.*)', text)
-                    bus_m = re.search(r'Bus\s*:\s*(\d+)', text)
-                    dev_m = re.search(r'Device\s*:\s*(\d+)', text)
-                    fn_m = re.search(r'Function\s*:\s*(\d+)', text)
+                    c_type_m = re.search(r"Controller type\s*:\s*(.*)", text)
+                    if not c_type_m:
+                        continue
 
-                    ctrl_type = c_type_m.group(1).strip() if c_type_m else tool_name.upper()
+                    ctrl_type = c_type_m.group(1).strip()
+                    fw_m = re.search(r"Firmware version\s*:\s*(.*)", text)
+                    bios_m = re.search(r"BIOS version\s*:\s*(.*)", text)
+                    bus_m = re.search(r"Bus\s*:\s*(\d+)", text)
+                    dev_m = re.search(r"Device\s*:\s*(\d+)", text)
+                    fn_m = re.search(r"Function\s*:\s*(\d+)", text)
+
                     fw_ver = fw_m.group(1).strip() if fw_m else ""
                     bios_ver = bios_m.group(1).strip() if bios_m else ""
 
@@ -336,23 +369,22 @@ class SystemInfoCollector:
                         b = int(bus_m.group(1))
                         d = int(dev_m.group(1))
                         f = int(fn_m.group(1))
-                        pcie_addr = f"{b:02x}:{d:02x}.{f}"
-                        discovered_pci_slots.add(pcie_addr.lower())
+                        pcie_addr = f"{b:02x}:{d:02x}.{f}".lower()
+                        discovered_pci_slots.add(pcie_addr)
 
-                    # Count physical drives (excluding expander chips)
                     drive_count = 0
                     enclosures = set()
                     expanders = []
 
-                    blocks = re.split(r'(Device is a Hard disk|Enclosure information)', text)
+                    # Match both hard disks AND enclosure services devices (expanders)
+                    blocks = re.split(r"(Device is a [^\n]+|Enclosure information)", text)
                     for i in range(1, len(blocks), 2):
                         blk = blocks[i + 1] if (i + 1) < len(blocks) else ""
-                        enc_m = re.search(r'Enclosure\s*#\s*:\s*(\d+)', blk)
-                        model_m = re.search(r'Model Number\s*:\s*(.*)', blk)
+                        enc_m = re.search(r"Enclosure\s*#\s*:\s*(\d+)", blk)
+                        model_m = re.search(r"Model Number\s*:\s*(.*)", blk)
 
                         if enc_m:
-                            enc_num = enc_m.group(1).strip()
-                            enclosures.add(f"Enc {enc_num}")
+                            enclosures.add(f"Enc {enc_m.group(1).strip()}")
 
                         if model_m:
                             m_str = model_m.group(1).strip()
@@ -390,7 +422,7 @@ class SystemInfoCollector:
             proc = await asyncio.create_subprocess_exec(
                 "lspci", "-vmm",
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
             )
             stdout, _ = await proc.communicate()
             blocks = stdout.decode("utf-8", errors="replace").split("\n\n")
@@ -408,29 +440,33 @@ class SystemInfoCollector:
                 dev_name = pci_entry.get("device", "")
                 vendor_name = pci_entry.get("vendor", "")
 
-                # Only include storage devices (SATA, NVMe, RAID)
                 is_storage = any(x in cls_str for x in ("sata", "ahci", "non-volatile", "nvme", "storage", "scsi", "raid"))
                 if not is_storage:
                     continue
 
-                # Skip if already captured via LSI tool
                 if any(s in slot for s in discovered_pci_slots):
                     continue
 
                 if "nvme" in cls_str or "non-volatile" in cls_str:
-                    c_type = "PCIe NVMe Controller"
+                    c_type = "PCIe NVMe Host Controller"
                 elif "sata" in cls_str or "ahci" in cls_str:
                     c_type = "SATA / AHCI Host Controller"
+                elif "raid" in cls_str:
+                    c_type = "Hardware RAID Controller"
                 else:
                     c_type = "Storage Controller"
+
+                d_count = pcie_drive_counts.get(slot, 0)
+                is_active = (d_count > 0)
 
                 controllers.append(
                     StorageControllerInfo(
                         name=f"{vendor_name} {dev_name}".strip(),
                         controller_type=c_type,
                         pcie_slot=slot,
-                        driver_tool="kernel_ahci_nvme",
-                        is_active=True,
+                        driver_tool="kernel_pci",
+                        is_active=is_active,
+                        drive_count=d_count,
                     )
                 )
 
@@ -441,7 +477,6 @@ class SystemInfoCollector:
 
     @classmethod
     def get_container_environment(cls) -> Dict[str, Any]:
-        """Inspects container execution parameters and host socket mounts."""
         return {
             "python_version": platform.python_version(),
             "debian_version": "Debian 13 (Trixie)",
@@ -453,12 +488,8 @@ class SystemInfoCollector:
     @classmethod
     async def generate_truenas_backup(
         cls,
-        include_secret: bool = True
+        include_secret: bool = True,
     ) -> Tuple[bool, str, Optional[Path]]:
-        """
-        Safely extracts TrueNAS configuration database and secret seed from host /data/
-        via nsenter, streaming it into a timestamped .tar.gz archive.
-        """
         nsenter_bin = shutil.which("nsenter")
         if not nsenter_bin:
             return False, "nsenter utility not found in container.", None
@@ -493,7 +524,7 @@ class SystemInfoCollector:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
             )
             stdout, stderr = await proc.communicate()
 
@@ -514,7 +545,6 @@ class SystemInfoCollector:
 
     @classmethod
     async def build_forum_markdown_summary(cls, config_mgr, hal, chassis_engine) -> str:
-        """Assembles a sanitized, forum-ready Markdown specification block."""
         hostname = config_mgr.config.system.host_display_name or socket.gethostname()
         release, codename = cls.get_truenas_release()
         kernel = cls.get_kernel_info()
@@ -533,11 +563,10 @@ class SystemInfoCollector:
 
         ctrl_summaries = []
         for c in ctrls:
-            stat = f"Active ({c.drive_count} Disks)" if c.is_active else "Standby / Empty"
+            stat = f"Active ({c.drive_count} Disks)" if c.is_active else "Standby / Idle"
             ctrl_summaries.append(f"{c.name} [{stat}]")
         ctrl_line = "; ".join(ctrl_summaries) if ctrl_summaries else "AHCI / Onboard SATA"
 
-        # Backplanes
         exp_list = []
         for c in ctrls:
             exp_list.extend(c.expanders)
@@ -545,7 +574,7 @@ class SystemInfoCollector:
 
         chassis_name = chassis_engine.config.name or "Storage System"
         rack = f" [{chassis_engine.config.rack_location}]" if chassis_engine.config.rack_location else ""
-        arc_summary = f"{arc['size']} (Hit Ratio: {arc['hit_ratio']})" if arc['available'] else "N/A"
+        arc_summary = f"{arc['size']} (Hit Ratio: {arc['hit_ratio']})" if arc["available"] else "N/A"
 
         lines = [
             "### TrueNAS SCALE System Specifications",
