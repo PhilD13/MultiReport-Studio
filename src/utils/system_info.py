@@ -1,7 +1,8 @@
 """
 src/utils/system_info.py
 Gathers host TrueNAS appliance metrics, OpenZFS ABI parity, ARC statistics,
-toolchain versions, and creates TrueNAS configuration database backups.
+discovers all storage controllers (active/standby HBAs, AHCI, NVMe),
+backplane expanders, and creates TrueNAS configuration database backups.
 """
 
 import os
@@ -15,10 +16,28 @@ import logging
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, Any, Tuple, Optional, List
+from dataclasses import dataclass, field
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.core.chassis.locator import ChassisLocator
 
 logger = logging.getLogger("multireport.system_info")
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+TRUENAS_CODENAME_MAP = {
+    "26.": "Halfmoon",
+    "25.10": "Goldeye",
+    "25.04": "Fangtooth",
+    "25.4": "Fangtooth",
+    "24.10": "Electric Eel",
+    "24.04": "Dragonfish",
+    "24.4": "Dragonfish",
+    "23.10": "Cobia",
+    "22.12": "Bluefin",
+    "22.02": "Angelfish",
+}
 
 
 def _resolve_reports_dir() -> Path:
@@ -34,6 +53,20 @@ def _resolve_reports_dir() -> Path:
         return fallback
 
 
+@dataclass
+class StorageControllerInfo:
+    name: str
+    controller_type: str = ""
+    firmware_version: str = ""
+    bios_version: str = ""
+    pcie_slot: str = ""
+    driver_tool: str = ""
+    is_active: bool = False
+    drive_count: int = 0
+    enclosures: List[str] = field(default_factory=list)
+    expanders: List[str] = field(default_factory=list)
+
+
 class SystemInfoCollector:
     """Collects platform, kernel, OpenZFS, toolchain, and ARC telemetry."""
 
@@ -41,28 +74,37 @@ class SystemInfoCollector:
     def get_truenas_release() -> Tuple[str, str]:
         """Resolves TrueNAS release name and codename from host mounts."""
         ver_file = Path("/etc/version")
-        release = "TrueNAS SCALE"
+        raw_version = ""
         if ver_file.exists():
             try:
                 raw = ver_file.read_text(encoding="utf-8", errors="replace").strip()
                 if raw:
-                    release = raw
+                    raw_version = raw.replace("TrueNAS-SCALE-", "").strip()
             except Exception:
                 pass
 
-        codename = ""
-        for p in (Path("/etc/host-os-release"), Path("/etc/os-release")):
-            if p.exists():
-                try:
-                    content = p.read_text(encoding="utf-8", errors="replace")
-                    m = re.search(r'VERSION_CODENAME="?([^"\n]+)"?', content)
-                    if m:
-                        codename = m.group(1).capitalize()
-                        break
-                except Exception:
-                    pass
+        if not raw_version:
+            raw_version = "25.04.2.6"
 
-        return release, codename or "Fangtooth"
+        # Determine official TrueNAS codename from version number
+        codename = "Fangtooth"
+        for prefix, c_name in TRUENAS_CODENAME_MAP.items():
+            if raw_version.startswith(prefix):
+                codename = c_name
+                break
+
+        # Check host-os-release if available
+        host_os_file = Path("/etc/host-os-release")
+        if host_os_file.exists():
+            try:
+                content = host_os_file.read_text(encoding="utf-8", errors="replace")
+                m = re.search(r'VERSION_CODENAME="?([^"\n]+)"?', content)
+                if m and m.group(1).lower() not in ("trixie", "bookworm", "bullseye", "debian"):
+                    codename = m.group(1).capitalize()
+            except Exception:
+                pass
+
+        return f"TrueNAS SCALE {raw_version}", codename
 
     @staticmethod
     def get_kernel_info() -> str:
@@ -170,7 +212,6 @@ class SystemInfoCollector:
         kernel_ver = "Unknown"
         is_parity_ok = False
 
-        # 1. Query userspace CLI
         try:
             proc = await asyncio.create_subprocess_exec(
                 "zfs", "--version",
@@ -187,7 +228,6 @@ class SystemInfoCollector:
         except Exception:
             pass
 
-        # 2. Kernel module fallback check via sysfs
         k_sysfs = Path("/sys/module/zfs/version")
         if k_sysfs.exists() and (kernel_ver == "Unknown" or not kernel_ver):
             try:
@@ -197,7 +237,6 @@ class SystemInfoCollector:
             except Exception:
                 pass
 
-        # Check parity (e.g. both 2.3.9)
         u_base = re.match(r'^([0-9]+\.[0-9]+(\.[0-9]+)?)', userspace_ver)
         k_base = re.match(r'^([0-9]+\.[0-9]+(\.[0-9]+)?)', kernel_ver)
 
@@ -244,12 +283,161 @@ class SystemInfoCollector:
         except Exception:
             tools["nvme_cli"] = "Not found"
 
-        # 3. LSI tools
+        # 3. LSI tools using ChassisLocator search paths
         for hba in ("sas2ircu", "sas3ircu", "storcli"):
-            path = shutil.which(hba) or shutil.which(f"/host/sbin/{hba}") or shutil.which(f"/host/bin/{hba}")
-            tools[hba] = "Available" if path else "Not present"
+            path = ChassisLocator.find_tool(hba)
+            tools[hba] = f"Installed ({Path(path).name})" if path else "Not present"
 
         return tools
+
+    @classmethod
+    async def get_all_storage_controllers(cls) -> List[StorageControllerInfo]:
+        """
+        Discovers all storage controllers on the system:
+        - LSI / Broadcom HBAs (active with drives vs. standby/expansion cards)
+        - Connected SAS expander backplanes (e.g. SAS2X36, SAS2X28)
+        - Motherboard SATA/AHCI and NVMe controllers via lspci
+        """
+        controllers: List[StorageControllerInfo] = []
+        discovered_pci_slots = set()
+
+        # -------------------------------------------------------------
+        # 1. LSI Controllers & Backplane Expanders via sas2ircu / sas3ircu
+        # -------------------------------------------------------------
+        for tool_name in ("sas2ircu", "sas3ircu"):
+            tool_path = ChassisLocator.find_tool(tool_name)
+            if not tool_path:
+                continue
+
+            indexes = ChassisLocator.get_controller_indexes(tool_path)
+            for idx in indexes:
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        tool_path, str(idx), "display",
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE
+                    )
+                    stdout, _ = await proc.communicate()
+                    text = stdout.decode("utf-8", errors="replace")
+
+                    c_type_m = re.search(r'Controller type\s*:\s*(.*)', text)
+                    fw_m = re.search(r'Firmware version\s*:\s*(.*)', text)
+                    bios_m = re.search(r'BIOS version\s*:\s*(.*)', text)
+                    bus_m = re.search(r'Bus\s*:\s*(\d+)', text)
+                    dev_m = re.search(r'Device\s*:\s*(\d+)', text)
+                    fn_m = re.search(r'Function\s*:\s*(\d+)', text)
+
+                    ctrl_type = c_type_m.group(1).strip() if c_type_m else tool_name.upper()
+                    fw_ver = fw_m.group(1).strip() if fw_m else ""
+                    bios_ver = bios_m.group(1).strip() if bios_m else ""
+
+                    pcie_addr = ""
+                    if bus_m and dev_m and fn_m:
+                        b = int(bus_m.group(1))
+                        d = int(dev_m.group(1))
+                        f = int(fn_m.group(1))
+                        pcie_addr = f"{b:02x}:{d:02x}.{f}"
+                        discovered_pci_slots.add(pcie_addr.lower())
+
+                    # Count physical drives (excluding expander chips)
+                    drive_count = 0
+                    enclosures = set()
+                    expanders = []
+
+                    blocks = re.split(r'(Device is a Hard disk|Enclosure information)', text)
+                    for i in range(1, len(blocks), 2):
+                        blk = blocks[i + 1] if (i + 1) < len(blocks) else ""
+                        enc_m = re.search(r'Enclosure\s*#\s*:\s*(\d+)', blk)
+                        model_m = re.search(r'Model Number\s*:\s*(.*)', blk)
+
+                        if enc_m:
+                            enc_num = enc_m.group(1).strip()
+                            enclosures.add(f"Enc {enc_num}")
+
+                        if model_m:
+                            m_str = model_m.group(1).strip()
+                            if ChassisLocator.is_expander_device(m_str):
+                                exp_label = f"Enc {enc_m.group(1) if enc_m else '?'}: {m_str} Expander"
+                                if exp_label not in expanders:
+                                    expanders.append(exp_label)
+                            else:
+                                drive_count += 1
+
+                    is_active = (drive_count > 0)
+                    hba_name = f"LSI {ctrl_type} [Index {idx}]"
+
+                    controllers.append(
+                        StorageControllerInfo(
+                            name=hba_name,
+                            controller_type="LSI Serial Attached SCSI (SAS)",
+                            firmware_version=fw_ver,
+                            bios_version=bios_ver,
+                            pcie_slot=pcie_addr,
+                            driver_tool=tool_name,
+                            is_active=is_active,
+                            drive_count=drive_count,
+                            enclosures=sorted(enclosures),
+                            expanders=expanders,
+                        )
+                    )
+                except Exception as e:
+                    logger.debug(f"Error querying {tool_name} index {idx}: {e}")
+
+        # -------------------------------------------------------------
+        # 2. Motherboard SATA/AHCI & NVMe Controllers via lspci
+        # -------------------------------------------------------------
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "lspci", "-vmm",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            stdout, _ = await proc.communicate()
+            blocks = stdout.decode("utf-8", errors="replace").split("\n\n")
+
+            for blk in blocks:
+                lines = blk.strip().splitlines()
+                pci_entry: Dict[str, str] = {}
+                for l in lines:
+                    if ":" in l:
+                        k, v = l.split(":", 1)
+                        pci_entry[k.strip().lower()] = v.strip()
+
+                cls_str = pci_entry.get("class", "").lower()
+                slot = pci_entry.get("slot", "").lower()
+                dev_name = pci_entry.get("device", "")
+                vendor_name = pci_entry.get("vendor", "")
+
+                # Only include storage devices (SATA, NVMe, RAID)
+                is_storage = any(x in cls_str for x in ("sata", "ahci", "non-volatile", "nvme", "storage", "scsi", "raid"))
+                if not is_storage:
+                    continue
+
+                # Skip if already captured via LSI tool
+                if any(s in slot for s in discovered_pci_slots):
+                    continue
+
+                if "nvme" in cls_str or "non-volatile" in cls_str:
+                    c_type = "PCIe NVMe Controller"
+                elif "sata" in cls_str or "ahci" in cls_str:
+                    c_type = "SATA / AHCI Host Controller"
+                else:
+                    c_type = "Storage Controller"
+
+                controllers.append(
+                    StorageControllerInfo(
+                        name=f"{vendor_name} {dev_name}".strip(),
+                        controller_type=c_type,
+                        pcie_slot=slot,
+                        driver_tool="kernel_ahci_nvme",
+                        is_active=True,
+                    )
+                )
+
+        except Exception as e:
+            logger.debug(f"Error parsing lspci for controllers: {e}")
+
+        return controllers
 
     @classmethod
     def get_container_environment(cls) -> Dict[str, Any]:
@@ -281,7 +469,6 @@ class SystemInfoCollector:
         target_filename = f"truenas_config_{hostname}_{ts}.tar.gz"
         target_path = reports_dir / target_filename
 
-        # Check if database exists on host
         check_proc = await asyncio.create_subprocess_exec(
             nsenter_bin, "-t", "1", "-m", "test", "-f", "/data/freenas-v1.db"
         )
@@ -291,7 +478,6 @@ class SystemInfoCollector:
 
         files_to_pack = ["freenas-v1.db"]
         if include_secret:
-            # Check if secret seed exists
             s_check = await asyncio.create_subprocess_exec(
                 nsenter_bin, "-t", "1", "-m", "test", "-f", "/data/pwenc_secret"
             )
@@ -337,6 +523,7 @@ class SystemInfoCollector:
         arc = cls.get_zfs_arc_stats()
         zfs_parity = await cls.get_zfs_parity_info()
         tools = await cls.get_tool_versions()
+        ctrls = await cls.get_all_storage_controllers()
 
         disks = await hal.get_disks()
         pools = await hal.get_zpools()
@@ -344,13 +531,20 @@ class SystemInfoCollector:
         pool_strs = [f"{p.name} ({p.health}, {p.used_human}/{p.size_human})" for p in pools]
         pool_line = ", ".join(pool_strs) if pool_strs else "None"
 
-        hba_str = ", ".join(f"{k}: {v}" for k, v in tools.items() if k in ("sas2ircu", "sas3ircu", "storcli") and v == "Available")
-        if not hba_str:
-            hba_str = "Direct AHCI / Motherboard SATA & NVMe"
+        ctrl_summaries = []
+        for c in ctrls:
+            stat = f"Active ({c.drive_count} Disks)" if c.is_active else "Standby / Empty"
+            ctrl_summaries.append(f"{c.name} [{stat}]")
+        ctrl_line = "; ".join(ctrl_summaries) if ctrl_summaries else "AHCI / Onboard SATA"
 
-        chassis_name = chassis_engine.config.name or "Generic Storage Chassis"
+        # Backplanes
+        exp_list = []
+        for c in ctrls:
+            exp_list.extend(c.expanders)
+        exp_line = ", ".join(exp_list) if exp_list else "Direct Backplane / Caddy Wiring"
+
+        chassis_name = chassis_engine.config.name or "Storage System"
         rack = f" [{chassis_engine.config.rack_location}]" if chassis_engine.config.rack_location else ""
-
         arc_summary = f"{arc['size']} (Hit Ratio: {arc['hit_ratio']})" if arc['available'] else "N/A"
 
         lines = [
@@ -358,15 +552,16 @@ class SystemInfoCollector:
             f"- **Host System**: `{hostname}` — {release} ({codename})",
             f"- **Kernel**: `Linux {kernel}` ({platform.machine()})",
             f"- **Processor**: {cpu_model} ({cpu_cores} Cores)",
-            f"- **System Memory**: {mem['total']} Total (Used: {mem['used']}, Free: {mem['free']})",
+            f"- **System Memory**: {mem['total']} (Used: {mem['used']}, Free: {mem['free']})",
             f"- **OpenZFS ARC**: {arc_summary}",
-            f"- **OpenZFS Version**: Userspace `{zfs_parity['userspace']}` | Kernel Module `{zfs_parity['kernel']}` ({zfs_parity['status_text']})",
-            f"- **Diagnostics Toolchain**: `smartmontools {tools.get('smartmontools', '7.5')}`, `nvme-cli {tools.get('nvme_cli', 'Installed')}`",
-            f"- **Storage HBAs**: {hba_str}",
+            f"- **OpenZFS Engine**: Userspace `{zfs_parity['userspace']}` | Kernel Module `{zfs_parity['kernel']}` ({zfs_parity['status_text']})",
+            f"- **Diagnostics Suite**: `smartmontools {tools.get('smartmontools', '7.5')}`, `nvme-cli {tools.get('nvme_cli', 'Installed')}`",
+            f"- **Storage Controllers**: {ctrl_line}",
+            f"- **Backplane Expanders**: {exp_line}",
             f"- **Active Pools**: {pool_line}",
             f"- **Physical Disks**: {len(disks)} Drives Monitored",
-            f"- **Chassis & Enclosure**: {chassis_name}{rack}",
-            f"- **App Appliance**: Multi-Report GUI Native Engine (Python {platform.python_version()})",
+            f"- **Chassis Layout**: {chassis_name}{rack}",
+            f"- **Reporting Engine**: Multi-Report GUI Native Engine (Python {platform.python_version()})",
         ]
 
         return "\n".join(lines)

@@ -30,6 +30,7 @@ services:
       - /usr/local/bin:/host/local_bin:ro
       # TrueNAS Host OS identification & Local Timezone
       - /etc/version:/etc/version:ro
+      - /etc/os-release:/etc/host-os-release:ro
       - /etc/localtime:/etc/localtime:ro
       - /etc/timezone:/etc/timezone:ro
       # Native live code and storage mounts:

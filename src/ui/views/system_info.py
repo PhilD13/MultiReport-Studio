@@ -1,17 +1,17 @@
 """
 src/ui/views/system_info.py
 Renders the System Information & TrueNAS Configuration Backup view.
-Displays OpenZFS ABI parity, ARC statistics, storage toolchains,
-and enables on-demand TrueNAS database and secret seed downloads.
+Displays OpenZFS ABI parity, ARC statistics, all storage controllers (active/standby),
+backplane expanders, and enables on-demand TrueNAS database downloads.
 """
 
-from pathlib import Path
+from typing import List
 from nicegui import ui
 
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
 from src.core.chassis import ChassisEngine
-from src.utils.system_info import SystemInfoCollector
+from src.utils.system_info import SystemInfoCollector, StorageControllerInfo
 
 
 def render_system_info_view(
@@ -23,7 +23,6 @@ def render_system_info_view(
 
     state = {
         "include_secret": True,
-        "is_refreshing": False,
         "last_backup_status": "No backup created this session.",
     }
 
@@ -52,7 +51,6 @@ def render_system_info_view(
                             config_mgr, hal, chassis_engine
                         )
                         btn_copy.props(remove="loading")
-                        # Write to client clipboard via browser JavaScript
                         js_code = f"navigator.clipboard.writeText({repr(md_text)});"
                         await ui.run_javascript(js_code)
                         ui.notify("System specs copied to clipboard for forum sharing!", type="positive")
@@ -63,7 +61,7 @@ def render_system_info_view(
                         on_click=copy_forum_specs,
                     ).props("dense flat color=secondary text-xs")
 
-                    btn_refresh = ui.button(
+                    ui.button(
                         "Refresh Metrics",
                         icon="refresh",
                         on_click=lambda: render_metrics_cards.refresh(),
@@ -76,7 +74,6 @@ def render_system_info_view(
         async def render_metrics_cards():
             cards_container.clear()
 
-            # Gather telemetry
             release, codename = SystemInfoCollector.get_truenas_release()
             kernel = SystemInfoCollector.get_kernel_info()
             uptime = SystemInfoCollector.get_uptime_string()
@@ -85,6 +82,7 @@ def render_system_info_view(
             arc = SystemInfoCollector.get_zfs_arc_stats()
             zfs_parity = await SystemInfoCollector.get_zfs_parity_info()
             tools = await SystemInfoCollector.get_tool_versions()
+            ctrls: List[StorageControllerInfo] = await SystemInfoCollector.get_all_storage_controllers()
             container_env = SystemInfoCollector.get_container_environment()
 
             with cards_container:
@@ -97,13 +95,13 @@ def render_system_info_view(
                         with ui.row().classes("items-center gap-2 mb-3 pb-2 border-b w-full"):
                             ui.icon("dns", size="1.4rem").classes("text-blue-700")
                             ui.label("TrueNAS Host & Platform").classes("font-bold text-base text-slate-800")
-                            ui.badge("Host Node", color="blue-8").props("text-color=white text-[10px] ml-auto")
+                            ui.badge(codename, color="blue-8").props("text-color=white text-[10px] ml-auto")
 
                         def info_row(label: str, val: str, is_mono: bool = False):
                             with ui.row().classes("justify-between items-center w-full py-1 text-xs border-b border-slate-100"):
                                 ui.label(label).classes("text-slate-600 font-semibold")
                                 val_cls = "font-mono font-bold text-blue-900" if is_mono else "font-semibold text-slate-800"
-                                ui.label(val).classes(f"{val_cls} truncate max-w-[260px]")
+                                ui.label(val).classes(f"{val_cls} truncate max-w-[280px]")
 
                         info_row("TrueNAS Release", f"{release} ({codename})")
                         info_row("Host Linux Kernel", kernel, is_mono=True)
@@ -136,7 +134,7 @@ def render_system_info_view(
                             info_row("ZFS ARC Cache", "Not available (/proc/spl unmounted)")
 
                     # -------------------------------------------------------------
-                    # CARD 3: STORAGE DIAGNOSTICS & HBA TOOLS
+                    # CARD 3: STORAGE DIAGNOSTICS TOOLCHAINS
                     # -------------------------------------------------------------
                     with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
                         with ui.row().classes("items-center gap-2 mb-3 pb-2 border-b w-full"):
@@ -172,7 +170,59 @@ def render_system_info_view(
                         info_row("RAM Scratch Directory (tmpfs)", "512 MB Mounted (/tmp)")
 
                 # =========================================================
-                # CARD 5: TRUENAS CONFIGURATION & SECRET SEED BACKUP
+                # CARD 5: DETECTED STORAGE CONTROLLERS & EXPANDER BACKPLANES
+                # =========================================================
+                with ui.card().classes("w-full p-5 bg-white border border-slate-300 shadow-sm gap-3"):
+                    with ui.row().classes("items-center justify-between w-full border-b pb-3"):
+                        with ui.row().classes("items-center gap-2"):
+                            ui.icon("developer_board", size="1.6rem").classes("text-blue-800")
+                            with ui.column().classes("gap-0"):
+                                ui.label("Storage Controllers, Interfaces & Backplane Expanders").classes(
+                                    "font-bold text-base text-slate-800"
+                                )
+                                ui.label("All active and standby PCIe HBAs, motherboard SATA, NVMe, and SAS expanders.").classes(
+                                    "text-xs text-slate-500"
+                                )
+
+                        ui.badge(f"{len(ctrls)} Controllers Discovered", color="blue-9").props("text-color=white text-xs")
+
+                    if not ctrls:
+                        ui.label("No discrete storage controllers discovered.").classes("text-xs text-slate-500 italic")
+                    else:
+                        with ui.column().classes("w-full gap-2"):
+                            for c in ctrls:
+                                card_bg = "bg-green-50 border-green-200" if c.is_active else "bg-slate-50 border-slate-200"
+                                stat_badge = f"Active ({c.drive_count} Drives)" if c.is_active else "Standby / External Card"
+                                stat_col = "positive" if c.is_active else "slate"
+
+                                with ui.card().classes(f"w-full p-3 border {card_bg} rounded shadow-2xs gap-1"):
+                                    with ui.row().classes("justify-between items-center w-full flex-wrap gap-2"):
+                                        with ui.row().classes("items-center gap-2"):
+                                            ui.icon("memory" if "nvme" in c.controller_type.lower() else "storage", size="1.2rem").classes("text-blue-700")
+                                            ui.label(c.name).classes("font-bold text-xs text-slate-800")
+                                            if c.pcie_slot:
+                                                ui.badge(f"PCIe {c.pcie_slot}", color="slate").props("text-color=white text-[9px]")
+
+                                        ui.badge(stat_badge, color=stat_col).props("text-color=white text-[10px]")
+
+                                    with ui.row().classes("w-full gap-4 text-[11px] text-slate-600 flex-wrap mt-1"):
+                                        ui.label(f"Type: {c.controller_type}")
+                                        if c.firmware_version:
+                                            ui.label(f"Firmware: {c.firmware_version}").classes("font-mono font-semibold")
+                                        if c.bios_version:
+                                            ui.label(f"BIOS: {c.bios_version}").classes("font-mono")
+                                        if c.enclosures:
+                                            ui.label(f"Enclosures: {', '.join(c.enclosures)}").classes("font-semibold text-blue-900")
+
+                                    if c.expanders:
+                                        with ui.row().classes("w-full items-center gap-2 mt-1"):
+                                            ui.icon("alt_route", size="1rem").classes("text-indigo-600")
+                                            ui.label(f"Backplane Expanders: {', '.join(c.expanders)}").classes(
+                                                "text-[10px] font-mono font-bold text-indigo-900 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200"
+                                            )
+
+                # =========================================================
+                # CARD 6: TRUENAS CONFIGURATION & SECRET SEED BACKUP
                 # =========================================================
                 with ui.card().classes("w-full p-5 bg-white border border-slate-300 shadow-sm gap-3 mt-2"):
                     with ui.row().classes("items-center justify-between w-full border-b pb-3"):
@@ -217,7 +267,6 @@ def render_system_info_view(
                                 state["last_backup_status"] = msg
                                 status_label.set_text(msg)
                                 ui.notify(msg, type="positive")
-                                # Download directly via web browser
                                 ui.download(backup_path, filename=backup_path.name)
                             else:
                                 state["last_backup_status"] = f"Failed: {msg}"
