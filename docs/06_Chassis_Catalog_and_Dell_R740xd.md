@@ -46,7 +46,7 @@ The catalog includes 7 pre-configured templates for the Dell PowerEdge R740xd fa
 ## Saving Custom User Presets
 
 If your server has a custom enclosure or JBOD shelf layout:
-1. Open **Configuration $\rightarrow$ Chassis & Bay Layout**.
+1. Open **Configuration -> Chassis & Bay Layout**.
 2. Add or modify compartments, rows, columns, and bay labels.
 3. Click **Save as New Preset** in the top action bar.
 4. Enter your custom **Vendor**, **Model Name**, and **Form Factor**.

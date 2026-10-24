@@ -5,7 +5,7 @@
 ### Q1: The web UI doesn't reactively update when I change a setting.
 - **Cause**: NiceGUI streams UI events over a persistent WebSocket connection. If you access the server through a reverse proxy (e.g. Nginx, Cloudflare, Traefik) that lacks WebSocket headers or has aggressive timeouts, the socket may disconnect.
 - **Resolution**:
-  1. Open Developer Tools (**F12**) $\rightarrow$ **Console** tab. Filter by **Errors** only.
+  1. Open Developer Tools (**F12**) -> **Console** tab. Filter by **Errors** only.
   2. If you see `WebSocket connection failed` or `Mixed Content`:
      - In Nginx, ensure `proxy_set_header Upgrade $http_upgrade;` and `proxy_set_header Connection "upgrade";` are enabled.
      - If using HTTPS via a domain, ensure you are not connecting to an unencrypted `ws://` WebSocket endpoint.
@@ -30,14 +30,14 @@
 ---
 
 ### Q4: How do I verify my OpenZFS userspace matches the TrueNAS host kernel?
-- Open **Configuration $\rightarrow$ System Information**.
+- Open **Configuration -> System Information**.
 - Review **Card 2: OpenZFS Storage Engine Parity**.
 - A green badge reading **`MATCHED 1:1`** confirms that your container's `zfsutils-linux` matches the host kernel module (e.g. `v2.3.9`), preventing ioctl version conflicts.
 
 ---
 
 ### Q5: How do I restore from a TrueNAS configuration backup?
-1. In the web GUI under **Configuration $\rightarrow$ System Information**, click **Download TrueNAS Backup (.tar.gz)**.
+1. In the web GUI under **Configuration -> System Information**, click **Download TrueNAS Backup (.tar.gz)**.
 2. If your TrueNAS host OS ever fails or you migrate to new hardware, perform a fresh installation of TrueNAS SCALE on the boot device.
-3. In the official TrueNAS Web GUI, navigate to **System Settings $\rightarrow$ General $\rightarrow$ Manage Configuration $\rightarrow$ Upload Config**.
+3. In the official TrueNAS Web GUI, navigate to **System Settings -> General -> Manage Configuration -> Upload Config**.
 4. Upload the downloaded `.tar.gz` bundle. TrueNAS will restore all datasets, users, network settings, and encryption keys, and reboot into your configured state.
