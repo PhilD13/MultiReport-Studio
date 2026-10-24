@@ -47,7 +47,6 @@ def render_system_info_view(
                 "Formatted in Markdown for sharing on TrueNAS or Community forums:"
             ).classes("text-xs text-slate-500 mb-1")
 
-            # Native client-side container holding the textarea and synchronous action buttons
             forum_html_container = ui.html("").classes("w-full")
 
             with ui.row().classes("justify-end w-full mt-2"):
@@ -79,47 +78,79 @@ def render_system_info_view(
 
                         escaped_text = html.escape(md_text)
 
-                        # Synchronous client-side JavaScript executing inside the user's click gesture
                         client_html = f"""
                         <textarea id="forum-specs-textarea" readonly rows="14" style="width: 100%; font-family: 'Courier New', Courier, monospace; font-size: 11px; padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; background-color: #f8fafc; color: #0f172a; resize: vertical; outline: none; line-height: 1.5;">{escaped_text}</textarea>
 
                         <div style="display: flex; justify-content: space-between; align-items: center; width: 100%; margin-top: 10px;">
-                            <button type="button" onclick="
-                                var el = document.getElementById('forum-specs-textarea');
-                                if (el) {{ el.focus(); el.select(); el.setSelectionRange(0, 99999); }}
-                            " style="background: none; border: 1px solid #cbd5e1; padding: 5px 12px; border-radius: 4px; font-size: 11px; font-weight: bold; color: #1e293b; cursor: pointer;">
-                                Select All
-                            </button>
-
-                            <button type="button" onclick="
-                                var el = document.getElementById('forum-specs-textarea');
-                                if (el) {{
-                                    el.focus();
-                                    el.select();
-                                    el.setSelectionRange(0, 99999);
-                                    var ok = false;
-                                    try {{
-                                        if (navigator.clipboard && window.isSecureContext) {{
-                                            navigator.clipboard.writeText(el.value);
-                                            ok = true;
-                                        }} else {{
-                                            ok = document.execCommand('copy');
-                                        }}
-                                    }} catch (e) {{
-                                        ok = false;
-                                    }}
-                                    if (window.Quasar && window.Quasar.Notify) {{
-                                        if (ok) {{
-                                            window.Quasar.Notify.create({{ message: 'System specs copied to clipboard!', color: 'positive', timeout: 2000 }});
-                                        }} else {{
-                                            window.Quasar.Notify.create({{ message: 'Text selected! Press Ctrl+C to copy', color: 'info', timeout: 3000 }});
-                                        }}
-                                    }}
-                                }}
-                            " style="background-color: #1976D2; border: none; padding: 6px 16px; border-radius: 4px; font-size: 11px; font-weight: bold; color: #ffffff; cursor: pointer;">
-                                Copy to Clipboard
-                            </button>
+                            <div style="display: flex; align-items: center; gap: 8px;">
+                                <button type="button" onclick="forumSelectAll()" style="background-color: #ffffff; border: 1px solid #cbd5e1; padding: 6px 14px; border-radius: 4px; font-size: 11px; font-weight: bold; color: #1e293b; cursor: pointer;">
+                                    Select All
+                                </button>
+                                <button type="button" onclick="forumCopyToClipboard()" style="background-color: #1976D2; border: none; padding: 6px 16px; border-radius: 4px; font-size: 11px; font-weight: bold; color: #ffffff; cursor: pointer;">
+                                    Copy to Clipboard
+                                </button>
+                                <span id="forum-copy-status" style="display: none; font-size: 12px; font-weight: bold; margin-left: 8px;"></span>
+                            </div>
                         </div>
+
+                        <script>
+                        function forumSelectAll() {{
+                            var el = document.getElementById('forum-specs-textarea');
+                            if (el) {{
+                                el.focus();
+                                el.select();
+                                el.setSelectionRange(0, 99999);
+                            }}
+                        }}
+
+                        function forumCopyToClipboard() {{
+                            var el = document.getElementById('forum-specs-textarea');
+                            var status = document.getElementById('forum-copy-status');
+                            if (!el) return;
+
+                            el.focus();
+                            el.select();
+                            el.setSelectionRange(0, 99999);
+
+                            var successful = false;
+                            try {{
+                                successful = document.execCommand('copy');
+                            }} catch (err) {{
+                                successful = false;
+                            }}
+
+                            if (!successful && navigator.clipboard && window.isSecureContext) {{
+                                navigator.clipboard.writeText(el.value).then(function() {{
+                                    if (status) {{
+                                        status.innerHTML = '✓ Copied to clipboard!';
+                                        status.style.color = '#16a34a';
+                                        status.style.display = 'inline';
+                                        setTimeout(function() {{ status.style.display = 'none'; }}, 3000);
+                                    }}
+                                }}).catch(function() {{
+                                    if (status) {{
+                                        status.innerHTML = 'Text selected! Press Ctrl+C to copy';
+                                        status.style.color = '#2563eb';
+                                        status.style.display = 'inline';
+                                    }}
+                                }});
+                                return;
+                            }}
+
+                            if (status) {{
+                                if (successful) {{
+                                    status.innerHTML = '✓ Copied to clipboard!';
+                                    status.style.color = '#16a34a';
+                                    status.style.display = 'inline';
+                                    setTimeout(function() {{ status.style.display = 'none'; }}, 3000);
+                                }} else {{
+                                    status.innerHTML = 'Text selected! Press Ctrl+C to copy';
+                                    status.style.color = '#2563eb';
+                                    status.style.display = 'inline';
+                                }}
+                            }}
+                        }}
+                        </script>
                         """
                         forum_html_container.set_content(client_html)
                         forum_dialog.open()
