@@ -22,6 +22,68 @@ def render_system_info_view(
 ):
     """Renders the comprehensive system information and configuration backup view."""
 
+    # Register client-side clipboard and selection helper script safely in page <head>
+    ui.add_head_html("""
+    <script>
+    function forumSelectAll() {
+        var el = document.getElementById("forum-specs-textarea");
+        if (el) {
+            el.focus();
+            el.select();
+            el.setSelectionRange(0, 99999);
+        }
+    }
+
+    function forumCopyToClipboard() {
+        var el = document.getElementById("forum-specs-textarea");
+        var status = document.getElementById("forum-copy-status");
+        if (!el) return;
+
+        el.focus();
+        el.select();
+        el.setSelectionRange(0, 99999);
+
+        var successful = false;
+        try {
+            successful = document.execCommand("copy");
+        } catch (err) {
+            successful = false;
+        }
+
+        if (!successful && navigator.clipboard && window.isSecureContext) {
+            navigator.clipboard.writeText(el.value).then(function() {
+                if (status) {
+                    status.textContent = "✓ Copied to clipboard!";
+                    status.style.color = "#16a34a";
+                    status.style.display = "inline";
+                    setTimeout(function() { status.style.display = "none"; }, 3000);
+                }
+            }).catch(function() {
+                if (status) {
+                    status.textContent = "Text selected! Press Ctrl+C to copy";
+                    status.style.color = "#2563eb";
+                    status.style.display = "inline";
+                }
+            });
+            return;
+        }
+
+        if (status) {
+            if (successful) {
+                status.textContent = "✓ Copied to clipboard!";
+                status.style.color = "#16a34a";
+                status.style.display = "inline";
+                setTimeout(function() { status.style.display = "none"; }, 3000);
+            } else {
+                status.textContent = "Text selected! Press Ctrl+C to copy";
+                status.style.color = "#2563eb";
+                status.style.display = "inline";
+            }
+        }
+    }
+    </script>
+    """)
+
     state = {
         "include_secret": True,
         "last_backup_status": "No backup created this session.",
@@ -47,6 +109,7 @@ def render_system_info_view(
                 "Formatted in Markdown for sharing on TrueNAS or Community forums:"
             ).classes("text-xs text-slate-500 mb-1")
 
+            # Native client-side container holding only HTML elements (no script tags)
             forum_html_container = ui.html("").classes("w-full")
 
             with ui.row().classes("justify-end w-full mt-2"):
@@ -78,6 +141,7 @@ def render_system_info_view(
 
                         escaped_text = html.escape(md_text)
 
+                        # Clean HTML without <script> tags to avoid NiceGUI validation errors
                         client_html = f"""
                         <textarea id="forum-specs-textarea" readonly rows="14" style="width: 100%; font-family: 'Courier New', Courier, monospace; font-size: 11px; padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; background-color: #f8fafc; color: #0f172a; resize: vertical; outline: none; line-height: 1.5;">{escaped_text}</textarea>
 
@@ -92,65 +156,6 @@ def render_system_info_view(
                                 <span id="forum-copy-status" style="display: none; font-size: 12px; font-weight: bold; margin-left: 8px;"></span>
                             </div>
                         </div>
-
-                        <script>
-                        function forumSelectAll() {{
-                            var el = document.getElementById('forum-specs-textarea');
-                            if (el) {{
-                                el.focus();
-                                el.select();
-                                el.setSelectionRange(0, 99999);
-                            }}
-                        }}
-
-                        function forumCopyToClipboard() {{
-                            var el = document.getElementById('forum-specs-textarea');
-                            var status = document.getElementById('forum-copy-status');
-                            if (!el) return;
-
-                            el.focus();
-                            el.select();
-                            el.setSelectionRange(0, 99999);
-
-                            var successful = false;
-                            try {{
-                                successful = document.execCommand('copy');
-                            }} catch (err) {{
-                                successful = false;
-                            }}
-
-                            if (!successful && navigator.clipboard && window.isSecureContext) {{
-                                navigator.clipboard.writeText(el.value).then(function() {{
-                                    if (status) {{
-                                        status.innerHTML = '✓ Copied to clipboard!';
-                                        status.style.color = '#16a34a';
-                                        status.style.display = 'inline';
-                                        setTimeout(function() {{ status.style.display = 'none'; }}, 3000);
-                                    }}
-                                }}).catch(function() {{
-                                    if (status) {{
-                                        status.innerHTML = 'Text selected! Press Ctrl+C to copy';
-                                        status.style.color = '#2563eb';
-                                        status.style.display = 'inline';
-                                    }}
-                                }});
-                                return;
-                            }}
-
-                            if (status) {{
-                                if (successful) {{
-                                    status.innerHTML = '✓ Copied to clipboard!';
-                                    status.style.color = '#16a34a';
-                                    status.style.display = 'inline';
-                                    setTimeout(function() {{ status.style.display = 'none'; }}, 3000);
-                                }} else {{
-                                    status.innerHTML = 'Text selected! Press Ctrl+C to copy';
-                                    status.style.color = '#2563eb';
-                                    status.style.display = 'inline';
-                                }}
-                            }}
-                        }}
-                        </script>
                         """
                         forum_html_container.set_content(client_html)
                         forum_dialog.open()
