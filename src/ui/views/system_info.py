@@ -5,6 +5,7 @@ Displays OpenZFS ABI parity, ARC statistics, all storage controllers (active/sta
 backplane expanders, and enables on-demand TrueNAS database downloads.
 """
 
+import json
 from typing import List
 from nicegui import ui
 
@@ -29,6 +30,69 @@ def render_system_info_view(
     with ui.column().classes("w-full gap-4"):
 
         # =========================================================
+        # MODAL: FORUM SPECIFICATIONS REVIEW & CLIPBOARD DIALOG
+        # =========================================================
+        with ui.dialog() as forum_dialog, ui.card().classes(
+            "w-[720px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"
+        ):
+            with ui.row().classes("items-center justify-between w-full border-b pb-2"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.icon("forum", size="1.6rem").classes("text-blue-700")
+                    ui.label("Forum-Ready System Specifications").classes(
+                        "text-lg font-bold text-slate-800"
+                    )
+                ui.button(icon="close", on_click=forum_dialog.close).props("flat dense round")
+
+            ui.label(
+                "Formatted in Markdown for sharing on TrueNAS or Community forums. "
+                "You can copy directly from the box below:"
+            ).classes("text-xs text-slate-500")
+
+            forum_text_area = ui.textarea().classes(
+                "w-full h-80 font-mono text-xs bg-slate-50"
+            ).props("outlined readonly")
+
+            def copy_from_dialog():
+                js_text = json.dumps(forum_text_area.value or "")
+                js_copy = f"""
+                (function() {{
+                    const text = {js_text};
+                    if (navigator.clipboard && window.isSecureContext) {{
+                        navigator.clipboard.writeText(text).catch(() => {{}});
+                    }} else {{
+                        const el = document.createElement('textarea');
+                        el.value = text;
+                        el.setAttribute('readonly', '');
+                        el.style.position = 'absolute';
+                        el.style.left = '-9999px';
+                        document.body.appendChild(el);
+                        el.select();
+                        document.execCommand('copy');
+                        document.body.removeChild(el);
+                    }}
+                }})();
+                """
+                ui.run_javascript(js_copy)
+                ui.notify("System specs copied to clipboard!", type="positive")
+
+            with ui.row().classes("justify-between items-center w-full mt-2"):
+                ui.button(
+                    "Select All",
+                    icon="select_all",
+                    on_click=lambda: ui.run_javascript(
+                        f"document.getElementById('{forum_text_area.id}').querySelector('textarea').select();"
+                    ),
+                ).props("flat dense text-xs")
+
+                with ui.row().classes("gap-2"):
+                    ui.button("Close", on_click=forum_dialog.close).props("flat dense")
+                    ui.button(
+                        "Copy to Clipboard",
+                        icon="content_copy",
+                        on_click=copy_from_dialog,
+                    ).props("dense color=primary text-xs")
+
+        # =========================================================
         # TOP ACTION & STATUS BAR
         # =========================================================
         with ui.card().classes("w-full p-4 bg-slate-50 border border-slate-200 shadow-sm"):
@@ -51,9 +115,38 @@ def render_system_info_view(
                             config_mgr, hal, chassis_engine
                         )
                         btn_copy.props(remove="loading")
-                        js_code = f"navigator.clipboard.writeText({repr(md_text)});"
-                        await ui.run_javascript(js_code)
-                        ui.notify("System specs copied to clipboard for forum sharing!", type="positive")
+
+                        # Populate modal textarea
+                        forum_text_area.value = md_text
+
+                        # Execute HTTP-safe clipboard copy
+                        js_text = json.dumps(md_text)
+                        js_copy = f"""
+                        (function() {{
+                            const text = {js_text};
+                            if (navigator.clipboard && window.isSecureContext) {{
+                                navigator.clipboard.writeText(text).catch(() => {{}});
+                            }} else {{
+                                const el = document.createElement('textarea');
+                                el.value = text;
+                                el.setAttribute('readonly', '');
+                                el.style.position = 'absolute';
+                                el.style.left = '-9999px';
+                                document.body.appendChild(el);
+                                el.select();
+                                document.execCommand('copy');
+                                document.body.removeChild(el);
+                            }}
+                        }})();
+                        """
+                        try:
+                            await ui.run_javascript(js_copy)
+                            ui.notify("System specs copied to clipboard!", type="positive")
+                        except Exception:
+                            pass
+
+                        # Open dialog for instant visual review
+                        forum_dialog.open()
 
                     btn_copy = ui.button(
                         "Copy Specs for Forum",
@@ -98,9 +191,15 @@ def render_system_info_view(
                             ui.badge(codename, color="blue-8").props("text-color=white text-[10px] ml-auto")
 
                         def info_row(label: str, val: str, is_mono: bool = False):
-                            with ui.row().classes("justify-between items-center w-full py-1 text-xs border-b border-slate-100"):
+                            with ui.row().classes(
+                                "justify-between items-center w-full py-1 text-xs border-b border-slate-100"
+                            ):
                                 ui.label(label).classes("text-slate-600 font-semibold")
-                                val_cls = "font-mono font-bold text-blue-900" if is_mono else "font-semibold text-slate-800"
+                                val_cls = (
+                                    "font-mono font-bold text-blue-900"
+                                    if is_mono
+                                    else "font-semibold text-slate-800"
+                                )
                                 ui.label(val).classes(f"{val_cls} truncate max-w-[280px]")
 
                         info_row("TrueNAS Release", f"{release} ({codename})")
@@ -118,13 +217,17 @@ def render_system_info_view(
                             ui.label("OpenZFS Storage Engine Parity").classes("font-bold text-base text-slate-800")
 
                             parity_col = "positive" if zfs_parity["is_matched"] else "warning"
-                            ui.badge(zfs_parity["status_text"], color=parity_col).props("text-color=white text-[10px] ml-auto")
+                            ui.badge(zfs_parity["status_text"], color=parity_col).props(
+                                "text-color=white text-[10px] ml-auto"
+                            )
 
                         info_row("ZFS Userspace Toolchain", zfs_parity["userspace"], is_mono=True)
                         info_row("ZFS Host Kernel Module", zfs_parity["kernel"], is_mono=True)
                         info_row(
                             "ABI Status",
-                            "Zero Divergence (1:1 Matched)" if zfs_parity["is_matched"] else "Version Mismatch Detected",
+                            "Zero Divergence (1:1 Matched)"
+                            if zfs_parity["is_matched"]
+                            else "Version Mismatch Detected",
                         )
 
                         if arc["available"]:
@@ -180,9 +283,9 @@ def render_system_info_view(
                                 ui.label("Storage Controllers, Interfaces & Backplane Expanders").classes(
                                     "font-bold text-base text-slate-800"
                                 )
-                                ui.label("All active and standby PCIe HBAs, motherboard SATA, NVMe, and SAS expanders.").classes(
-                                    "text-xs text-slate-500"
-                                )
+                                ui.label(
+                                    "All active and standby PCIe HBAs, motherboard SATA, NVMe, and SAS expanders."
+                                ).classes("text-xs text-slate-500")
 
                         ui.badge(f"{len(ctrls)} Controllers Discovered", color="blue-9").props("text-color=white text-xs")
 
@@ -252,7 +355,9 @@ def render_system_info_view(
                         "to full operation with all pool encryption keys and credentials intact."
                     ).classes("text-xs text-slate-600 leading-relaxed")
 
-                    with ui.row().classes("w-full items-center justify-between p-3 bg-slate-50 rounded border border-slate-200 mt-2 flex-wrap gap-4"):
+                    with ui.row().classes(
+                        "w-full items-center justify-between p-3 bg-slate-50 rounded border border-slate-200 mt-2 flex-wrap gap-4"
+                    ):
                         with ui.column().classes("gap-0"):
                             ui.checkbox(
                                 "Include Password Encryption Seed (pwenc_secret)",
