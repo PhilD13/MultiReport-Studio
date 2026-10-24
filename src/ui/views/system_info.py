@@ -5,7 +5,7 @@ Displays OpenZFS ABI parity, ARC statistics, all storage controllers (active/sta
 backplane expanders, and enables on-demand TrueNAS database downloads.
 """
 
-import json
+import html
 from typing import List
 from nicegui import ui
 
@@ -33,7 +33,7 @@ def render_system_info_view(
         # MODAL: FORUM SPECIFICATIONS REVIEW & CLIPBOARD DIALOG
         # =========================================================
         with ui.dialog() as forum_dialog, ui.card().classes(
-            "w-[720px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"
+            "w-[760px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"
         ):
             with ui.row().classes("items-center justify-between w-full border-b pb-2"):
                 with ui.row().classes("items-center gap-2"):
@@ -44,53 +44,14 @@ def render_system_info_view(
                 ui.button(icon="close", on_click=forum_dialog.close).props("flat dense round")
 
             ui.label(
-                "Formatted in Markdown for sharing on TrueNAS or Community forums. "
-                "You can copy directly from the box below:"
-            ).classes("text-xs text-slate-500")
+                "Formatted in Markdown for sharing on TrueNAS or Community forums:"
+            ).classes("text-xs text-slate-500 mb-1")
 
-            forum_text_area = ui.textarea().classes(
-                "w-full h-80 font-mono text-xs bg-slate-50"
-            ).props("outlined readonly")
+            # Native client-side container holding the textarea and synchronous action buttons
+            forum_html_container = ui.html("").classes("w-full")
 
-            def copy_from_dialog():
-                js_text = json.dumps(forum_text_area.value or "")
-                js_copy = f"""
-                (function() {{
-                    const text = {js_text};
-                    if (navigator.clipboard && window.isSecureContext) {{
-                        navigator.clipboard.writeText(text).catch(() => {{}});
-                    }} else {{
-                        const el = document.createElement('textarea');
-                        el.value = text;
-                        el.setAttribute('readonly', '');
-                        el.style.position = 'absolute';
-                        el.style.left = '-9999px';
-                        document.body.appendChild(el);
-                        el.select();
-                        document.execCommand('copy');
-                        document.body.removeChild(el);
-                    }}
-                }})();
-                """
-                ui.run_javascript(js_copy)
-                ui.notify("System specs copied to clipboard!", type="positive")
-
-            with ui.row().classes("justify-between items-center w-full mt-2"):
-                ui.button(
-                    "Select All",
-                    icon="select_all",
-                    on_click=lambda: ui.run_javascript(
-                        f"document.getElementById('{forum_text_area.id}').querySelector('textarea').select();"
-                    ),
-                ).props("flat dense text-xs")
-
-                with ui.row().classes("gap-2"):
-                    ui.button("Close", on_click=forum_dialog.close).props("flat dense")
-                    ui.button(
-                        "Copy to Clipboard",
-                        icon="content_copy",
-                        on_click=copy_from_dialog,
-                    ).props("dense color=primary text-xs")
+            with ui.row().classes("justify-end w-full mt-2"):
+                ui.button("Close", on_click=forum_dialog.close).props("flat dense")
 
         # =========================================================
         # TOP ACTION & STATUS BAR
@@ -116,36 +77,51 @@ def render_system_info_view(
                         )
                         btn_copy.props(remove="loading")
 
-                        # Populate modal textarea
-                        forum_text_area.value = md_text
+                        escaped_text = html.escape(md_text)
 
-                        # Execute HTTP-safe clipboard copy
-                        js_text = json.dumps(md_text)
-                        js_copy = f"""
-                        (function() {{
-                            const text = {js_text};
-                            if (navigator.clipboard && window.isSecureContext) {{
-                                navigator.clipboard.writeText(text).catch(() => {{}});
-                            }} else {{
-                                const el = document.createElement('textarea');
-                                el.value = text;
-                                el.setAttribute('readonly', '');
-                                el.style.position = 'absolute';
-                                el.style.left = '-9999px';
-                                document.body.appendChild(el);
-                                el.select();
-                                document.execCommand('copy');
-                                document.body.removeChild(el);
-                            }}
-                        }})();
+                        # Synchronous client-side JavaScript executing inside the user's click gesture
+                        client_html = f"""
+                        <textarea id="forum-specs-textarea" readonly rows="14" style="width: 100%; font-family: 'Courier New', Courier, monospace; font-size: 11px; padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; background-color: #f8fafc; color: #0f172a; resize: vertical; outline: none; line-height: 1.5;">{escaped_text}</textarea>
+
+                        <div style="display: flex; justify-content: space-between; align-items: center; width: 100%; margin-top: 10px;">
+                            <button type="button" onclick="
+                                var el = document.getElementById('forum-specs-textarea');
+                                if (el) {{ el.focus(); el.select(); el.setSelectionRange(0, 99999); }}
+                            " style="background: none; border: 1px solid #cbd5e1; padding: 5px 12px; border-radius: 4px; font-size: 11px; font-weight: bold; color: #1e293b; cursor: pointer;">
+                                Select All
+                            </button>
+
+                            <button type="button" onclick="
+                                var el = document.getElementById('forum-specs-textarea');
+                                if (el) {{
+                                    el.focus();
+                                    el.select();
+                                    el.setSelectionRange(0, 99999);
+                                    var ok = false;
+                                    try {{
+                                        if (navigator.clipboard && window.isSecureContext) {{
+                                            navigator.clipboard.writeText(el.value);
+                                            ok = true;
+                                        }} else {{
+                                            ok = document.execCommand('copy');
+                                        }}
+                                    }} catch (e) {{
+                                        ok = false;
+                                    }}
+                                    if (window.Quasar && window.Quasar.Notify) {{
+                                        if (ok) {{
+                                            window.Quasar.Notify.create({{ message: 'System specs copied to clipboard!', color: 'positive', timeout: 2000 }});
+                                        }} else {{
+                                            window.Quasar.Notify.create({{ message: 'Text selected! Press Ctrl+C to copy', color: 'info', timeout: 3000 }});
+                                        }}
+                                    }}
+                                }}
+                            " style="background-color: #1976D2; border: none; padding: 6px 16px; border-radius: 4px; font-size: 11px; font-weight: bold; color: #ffffff; cursor: pointer;">
+                                Copy to Clipboard
+                            </button>
+                        </div>
                         """
-                        try:
-                            await ui.run_javascript(js_copy)
-                            ui.notify("System specs copied to clipboard!", type="positive")
-                        except Exception:
-                            pass
-
-                        # Open dialog for instant visual review
+                        forum_html_container.set_content(client_html)
                         forum_dialog.open()
 
                     btn_copy = ui.button(
