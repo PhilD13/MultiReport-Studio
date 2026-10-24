@@ -5,7 +5,7 @@ Displays OpenZFS ABI parity, ARC statistics, all storage controllers (active/sta
 backplane expanders, and enables on-demand TrueNAS database downloads.
 """
 
-import html
+from pathlib import Path
 from typing import List
 from nicegui import ui
 
@@ -22,68 +22,6 @@ def render_system_info_view(
 ):
     """Renders the comprehensive system information and configuration backup view."""
 
-    # Register client-side clipboard and selection helper script safely in page <head>
-    ui.add_head_html("""
-    <script>
-    function forumSelectAll() {
-        var el = document.getElementById("forum-specs-textarea");
-        if (el) {
-            el.focus();
-            el.select();
-            el.setSelectionRange(0, 99999);
-        }
-    }
-
-    function forumCopyToClipboard() {
-        var el = document.getElementById("forum-specs-textarea");
-        var status = document.getElementById("forum-copy-status");
-        if (!el) return;
-
-        el.focus();
-        el.select();
-        el.setSelectionRange(0, 99999);
-
-        var successful = false;
-        try {
-            successful = document.execCommand("copy");
-        } catch (err) {
-            successful = false;
-        }
-
-        if (!successful && navigator.clipboard && window.isSecureContext) {
-            navigator.clipboard.writeText(el.value).then(function() {
-                if (status) {
-                    status.textContent = "✓ Copied to clipboard!";
-                    status.style.color = "#16a34a";
-                    status.style.display = "inline";
-                    setTimeout(function() { status.style.display = "none"; }, 3000);
-                }
-            }).catch(function() {
-                if (status) {
-                    status.textContent = "Text selected! Press Ctrl+C to copy";
-                    status.style.color = "#2563eb";
-                    status.style.display = "inline";
-                }
-            });
-            return;
-        }
-
-        if (status) {
-            if (successful) {
-                status.textContent = "✓ Copied to clipboard!";
-                status.style.color = "#16a34a";
-                status.style.display = "inline";
-                setTimeout(function() { status.style.display = "none"; }, 3000);
-            } else {
-                status.textContent = "Text selected! Press Ctrl+C to copy";
-                status.style.color = "#2563eb";
-                status.style.display = "inline";
-            }
-        }
-    }
-    </script>
-    """)
-
     state = {
         "include_secret": True,
         "last_backup_status": "No backup created this session.",
@@ -92,7 +30,7 @@ def render_system_info_view(
     with ui.column().classes("w-full gap-4"):
 
         # =========================================================
-        # MODAL: FORUM SPECIFICATIONS REVIEW & CLIPBOARD DIALOG
+        # MODAL: FORUM SPECIFICATIONS & DOWNLOAD DIALOG (A + B)
         # =========================================================
         with ui.dialog() as forum_dialog, ui.card().classes(
             "w-[760px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"
@@ -103,67 +41,86 @@ def render_system_info_view(
                     ui.label("Forum-Ready System Specifications").classes(
                         "text-lg font-bold text-slate-800"
                     )
-                ui.button(icon="close", on_click=forum_dialog.close).props("flat dense round")
+                ui.button(icon="close", on_click=forum_dialog.close).props(
+                    "flat dense round"
+                )
 
-            ui.label(
-                "Formatted in Markdown for sharing on TrueNAS or Community forums:"
-            ).classes("text-xs text-slate-500 mb-1")
+            with ui.row().classes("items-center justify-between w-full"):
+                ui.label(
+                    "Formatted in Markdown for sharing on TrueNAS or Community forums:"
+                ).classes("text-xs text-slate-500")
 
-            # Native client-side container holding only HTML elements (no script tags)
-            forum_html_container = ui.html("").classes("w-full")
+                ui.badge("Press Ctrl+A, then Ctrl+C to copy", color="blue-8").props(
+                    "text-color=white text-xs"
+                )
 
-            with ui.row().classes("justify-end w-full mt-2"):
+            forum_textarea = ui.textarea().classes(
+                "w-full h-80 font-mono text-xs bg-slate-50"
+            ).props("outlined readonly autogrow=false")
+
+            with ui.row().classes("justify-between items-center w-full mt-2"):
+
+                def download_specs_action():
+                    if forum_textarea.value:
+                        hostname = (
+                            config_mgr.config.system.host_display_name or "truenas"
+                        )
+                        reports_dir = Path(
+                            config_mgr.config.system.report_output_directory
+                        )
+                        reports_dir.mkdir(parents=True, exist_ok=True)
+                        specs_file = reports_dir / f"system_specs_{hostname}.md"
+                        specs_file.write_text(forum_textarea.value, encoding="utf-8")
+                        ui.download(specs_file, filename=specs_file.name)
+                        ui.notify(
+                            f"Downloaded {specs_file.name} to your computer!",
+                            type="positive",
+                        )
+
+                ui.button(
+                    "Download Specs (.md)",
+                    icon="download",
+                    on_click=download_specs_action,
+                ).props("dense color=primary text-xs")
+
                 ui.button("Close", on_click=forum_dialog.close).props("flat dense")
 
         # =========================================================
         # TOP ACTION & STATUS BAR
         # =========================================================
-        with ui.card().classes("w-full p-4 bg-slate-50 border border-slate-200 shadow-sm"):
-            with ui.row().classes("justify-between items-center w-full flex-wrap gap-3"):
+        with ui.card().classes(
+            "w-full p-4 bg-slate-50 border border-slate-200 shadow-sm"
+        ):
+            with ui.row().classes(
+                "justify-between items-center w-full flex-wrap gap-3"
+            ):
                 with ui.row().classes("items-center gap-2"):
                     ui.icon("info", size="1.8rem").classes("text-slate-800")
                     with ui.column().classes("gap-0"):
-                        ui.label("System Information & Environment Audit").classes(
-                            "text-xl font-bold text-slate-800"
-                        )
-                        ui.label("TrueNAS platform telemetry, OpenZFS parity, and disaster recovery.").classes(
-                            "text-xs text-slate-500"
-                        )
+                        ui.label(
+                            "System Information & Environment Audit"
+                        ).classes("text-xl font-bold text-slate-800")
+                        ui.label(
+                            "TrueNAS platform telemetry, OpenZFS parity, and disaster recovery."
+                        ).classes("text-xs text-slate-500")
 
                 with ui.row().classes("items-center gap-2"):
 
-                    async def copy_forum_specs():
-                        btn_copy.props("loading")
-                        md_text = await SystemInfoCollector.build_forum_markdown_summary(
-                            config_mgr, hal, chassis_engine
+                    async def open_forum_specs():
+                        btn_specs.props("loading")
+                        md_text = (
+                            await SystemInfoCollector.build_forum_markdown_summary(
+                                config_mgr, hal, chassis_engine
+                            )
                         )
-                        btn_copy.props(remove="loading")
-
-                        escaped_text = html.escape(md_text)
-
-                        # Clean HTML without <script> tags to avoid NiceGUI validation errors
-                        client_html = f"""
-                        <textarea id="forum-specs-textarea" readonly rows="14" style="width: 100%; font-family: 'Courier New', Courier, monospace; font-size: 11px; padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; background-color: #f8fafc; color: #0f172a; resize: vertical; outline: none; line-height: 1.5;">{escaped_text}</textarea>
-
-                        <div style="display: flex; justify-content: space-between; align-items: center; width: 100%; margin-top: 10px;">
-                            <div style="display: flex; align-items: center; gap: 8px;">
-                                <button type="button" onclick="forumSelectAll()" style="background-color: #ffffff; border: 1px solid #cbd5e1; padding: 6px 14px; border-radius: 4px; font-size: 11px; font-weight: bold; color: #1e293b; cursor: pointer;">
-                                    Select All
-                                </button>
-                                <button type="button" onclick="forumCopyToClipboard()" style="background-color: #1976D2; border: none; padding: 6px 16px; border-radius: 4px; font-size: 11px; font-weight: bold; color: #ffffff; cursor: pointer;">
-                                    Copy to Clipboard
-                                </button>
-                                <span id="forum-copy-status" style="display: none; font-size: 12px; font-weight: bold; margin-left: 8px;"></span>
-                            </div>
-                        </div>
-                        """
-                        forum_html_container.set_content(client_html)
+                        btn_specs.props(remove="loading")
+                        forum_textarea.value = md_text
                         forum_dialog.open()
 
-                    btn_copy = ui.button(
-                        "Copy Specs for Forum",
-                        icon="content_copy",
-                        on_click=copy_forum_specs,
+                    btn_specs = ui.button(
+                        "Forum Specs (.md)",
+                        icon="forum",
+                        on_click=open_forum_specs,
                     ).props("dense flat color=secondary text-xs")
 
                     ui.button(
@@ -187,54 +144,97 @@ def render_system_info_view(
             arc = SystemInfoCollector.get_zfs_arc_stats()
             zfs_parity = await SystemInfoCollector.get_zfs_parity_info()
             tools = await SystemInfoCollector.get_tool_versions()
-            ctrls: List[StorageControllerInfo] = await SystemInfoCollector.get_all_storage_controllers()
+            ctrls: List[
+                StorageControllerInfo
+            ] = await SystemInfoCollector.get_all_storage_controllers()
             container_env = SystemInfoCollector.get_container_environment()
 
             with cards_container:
-                with ui.grid().classes("w-full grid-cols-1 md:grid-cols-2 gap-4 items-start"):
+                with ui.grid().classes(
+                    "w-full grid-cols-1 md:grid-cols-2 gap-4 items-start"
+                ):
 
                     # -------------------------------------------------------------
                     # CARD 1: TRUENAS HOST & ARCHITECTURE
                     # -------------------------------------------------------------
-                    with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
-                        with ui.row().classes("items-center gap-2 mb-3 pb-2 border-b w-full"):
+                    with ui.card().classes(
+                        "w-full p-4 bg-white border border-slate-300 shadow-sm"
+                    ):
+                        with ui.row().classes(
+                            "items-center gap-2 mb-3 pb-2 border-b w-full"
+                        ):
                             ui.icon("dns", size="1.4rem").classes("text-blue-700")
-                            ui.label("TrueNAS Host & Platform").classes("font-bold text-base text-slate-800")
-                            ui.badge(codename, color="blue-8").props("text-color=white text-[10px] ml-auto")
+                            ui.label("TrueNAS Host & Platform").classes(
+                                "font-bold text-base text-slate-800"
+                            )
+                            ui.badge(codename, color="blue-8").props(
+                                "text-color=white text-[10px] ml-auto"
+                            )
 
-                        def info_row(label: str, val: str, is_mono: bool = False):
+                        def info_row(
+                            label: str, val: str, is_mono: bool = False
+                        ):
                             with ui.row().classes(
                                 "justify-between items-center w-full py-1 text-xs border-b border-slate-100"
                             ):
-                                ui.label(label).classes("text-slate-600 font-semibold")
+                                ui.label(label).classes(
+                                    "text-slate-600 font-semibold"
+                                )
                                 val_cls = (
                                     "font-mono font-bold text-blue-900"
                                     if is_mono
                                     else "font-semibold text-slate-800"
                                 )
-                                ui.label(val).classes(f"{val_cls} truncate max-w-[280px]")
+                                ui.label(val).classes(
+                                    f"{val_cls} truncate max-w-[280px]"
+                                )
 
                         info_row("TrueNAS Release", f"{release} ({codename})")
                         info_row("Host Linux Kernel", kernel, is_mono=True)
-                        info_row("Processor (CPU)", f"{cpu_model} ({cpu_cores} Cores)")
-                        info_row("Host System RAM", f"{mem['total']} (Used: {mem['used']})")
+                        info_row(
+                            "Processor (CPU)", f"{cpu_model} ({cpu_cores} Cores)"
+                        )
+                        info_row(
+                            "Host System RAM",
+                            f"{mem['total']} (Used: {mem['used']})",
+                        )
                         info_row("System Uptime", uptime)
 
                     # -------------------------------------------------------------
                     # CARD 2: OPENZFS ABI & STORAGE PARITY
                     # -------------------------------------------------------------
-                    with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
-                        with ui.row().classes("items-center gap-2 mb-3 pb-2 border-b w-full"):
-                            ui.icon("storage", size="1.4rem").classes("text-emerald-700")
-                            ui.label("OpenZFS Storage Engine Parity").classes("font-bold text-base text-slate-800")
-
-                            parity_col = "positive" if zfs_parity["is_matched"] else "warning"
-                            ui.badge(zfs_parity["status_text"], color=parity_col).props(
-                                "text-color=white text-[10px] ml-auto"
+                    with ui.card().classes(
+                        "w-full p-4 bg-white border border-slate-300 shadow-sm"
+                    ):
+                        with ui.row().classes(
+                            "items-center gap-2 mb-3 pb-2 border-b w-full"
+                        ):
+                            ui.icon("storage", size="1.4rem").classes(
+                                "text-emerald-700"
+                            )
+                            ui.label("OpenZFS Storage Engine Parity").classes(
+                                "font-bold text-base text-slate-800"
                             )
 
-                        info_row("ZFS Userspace Toolchain", zfs_parity["userspace"], is_mono=True)
-                        info_row("ZFS Host Kernel Module", zfs_parity["kernel"], is_mono=True)
+                            parity_col = (
+                                "positive"
+                                if zfs_parity["is_matched"]
+                                else "warning"
+                            )
+                            ui.badge(
+                                zfs_parity["status_text"], color=parity_col
+                            ).props("text-color=white text-[10px] ml-auto")
+
+                        info_row(
+                            "ZFS Userspace Toolchain",
+                            zfs_parity["userspace"],
+                            is_mono=True,
+                        )
+                        info_row(
+                            "ZFS Host Kernel Module",
+                            zfs_parity["kernel"],
+                            is_mono=True,
+                        )
                         info_row(
                             "ABI Status",
                             "Zero Divergence (1:1 Matched)"
@@ -243,122 +243,248 @@ def render_system_info_view(
                         )
 
                         if arc["available"]:
-                            info_row("ZFS ARC Cache Size", f"{arc['size']} (Target: {arc['max']})", is_mono=True)
-                            info_row("ARC Cache Hit Ratio", arc["hit_ratio"], is_mono=True)
+                            info_row(
+                                "ZFS ARC Cache Size",
+                                f"{arc['size']} (Target: {arc['max']})",
+                                is_mono=True,
+                            )
+                            info_row(
+                                "ARC Cache Hit Ratio",
+                                arc["hit_ratio"],
+                                is_mono=True,
+                            )
                         else:
-                            info_row("ZFS ARC Cache", "Not available (/proc/spl unmounted)")
+                            info_row(
+                                "ZFS ARC Cache",
+                                "Not available (/proc/spl unmounted)",
+                            )
 
                     # -------------------------------------------------------------
                     # CARD 3: STORAGE DIAGNOSTICS TOOLCHAINS
                     # -------------------------------------------------------------
-                    with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
-                        with ui.row().classes("items-center gap-2 mb-3 pb-2 border-b w-full"):
-                            ui.icon("build", size="1.4rem").classes("text-indigo-700")
-                            ui.label("Storage Diagnostics Toolchains").classes("font-bold text-base text-slate-800")
-                            ui.badge("Diagnostic Suite", color="indigo-8").props("text-color=white text-[10px] ml-auto")
+                    with ui.card().classes(
+                        "w-full p-4 bg-white border border-slate-300 shadow-sm"
+                    ):
+                        with ui.row().classes(
+                            "items-center gap-2 mb-3 pb-2 border-b w-full"
+                        ):
+                            ui.icon("build", size="1.4rem").classes(
+                                "text-indigo-700"
+                            )
+                            ui.label("Storage Diagnostics Toolchains").classes(
+                                "font-bold text-base text-slate-800"
+                            )
+                            ui.badge("Diagnostic Suite", color="indigo-8").props(
+                                "text-color=white text-[10px] ml-auto"
+                            )
 
-                        info_row("smartmontools Version", tools.get("smartmontools", "Unknown"), is_mono=True)
-                        info_row("nvme-cli Toolchain", tools.get("nvme_cli", "Unknown"), is_mono=True)
-                        info_row("LSI SAS2 Controller Tool", tools.get("sas2ircu", "Not present"))
-                        info_row("LSI SAS3 Controller Tool", tools.get("sas3ircu", "Not present"))
-                        info_row("MegaRAID StorCLI Tool", tools.get("storcli", "Not present"))
+                        info_row(
+                            "smartmontools Version",
+                            tools.get("smartmontools", "Unknown"),
+                            is_mono=True,
+                        )
+                        info_row(
+                            "nvme-cli Toolchain",
+                            tools.get("nvme_cli", "Unknown"),
+                            is_mono=True,
+                        )
+                        info_row(
+                            "LSI SAS2 Controller Tool",
+                            tools.get("sas2ircu", "Not present"),
+                        )
+                        info_row(
+                            "LSI SAS3 Controller Tool",
+                            tools.get("sas3ircu", "Not present"),
+                        )
+                        info_row(
+                            "MegaRAID StorCLI Tool",
+                            tools.get("storcli", "Not present"),
+                        )
 
                     # -------------------------------------------------------------
                     # CARD 4: CONTAINER RUNTIME & INTEGRATIONS
                     # -------------------------------------------------------------
-                    with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
-                        with ui.row().classes("items-center gap-2 mb-3 pb-2 border-b w-full"):
-                            ui.icon("memory", size="1.4rem").classes("text-purple-700")
-                            ui.label("Container Runtime & Sockets").classes("font-bold text-base text-slate-800")
-                            ui.badge("Active Container", color="purple-8").props("text-color=white text-[10px] ml-auto")
+                    with ui.card().classes(
+                        "w-full p-4 bg-white border border-slate-300 shadow-sm"
+                    ):
+                        with ui.row().classes(
+                            "items-center gap-2 mb-3 pb-2 border-b w-full"
+                        ):
+                            ui.icon("memory", size="1.4rem").classes(
+                                "text-purple-700"
+                            )
+                            ui.label("Container Runtime & Sockets").classes(
+                                "font-bold text-base text-slate-800"
+                            )
+                            ui.badge("Active Container", color="purple-8").props(
+                                "text-color=white text-[10px] ml-auto"
+                            )
 
-                        info_row("Python Interpreter", f"v{container_env['python_version']} (64-bit)", is_mono=True)
-                        info_row("Container Base Distribution", container_env["debian_version"])
+                        info_row(
+                            "Python Interpreter",
+                            f"v{container_env['python_version']} (64-bit)",
+                            is_mono=True,
+                        )
+                        info_row(
+                            "Container Base Distribution",
+                            container_env["debian_version"],
+                        )
                         info_row(
                             "TrueNAS Middleware Socket",
-                            "Connected (/var/run/middleware)" if container_env["middleware_socket"] else "Disconnected",
+                            "Connected (/var/run/middleware)"
+                            if container_env["middleware_socket"]
+                            else "Disconnected",
                         )
                         info_row(
                             "Host Udev Database",
-                            "Accessible (/run/udev)" if container_env["udev_database"] else "Unavailable",
+                            "Accessible (/run/udev)"
+                            if container_env["udev_database"]
+                            else "Unavailable",
                         )
-                        info_row("RAM Scratch Directory (tmpfs)", "512 MB Mounted (/tmp)")
+                        info_row(
+                            "RAM Scratch Directory (tmpfs)",
+                            "512 MB Mounted (/tmp)",
+                        )
 
                 # =========================================================
                 # CARD 5: DETECTED STORAGE CONTROLLERS & EXPANDER BACKPLANES
                 # =========================================================
-                with ui.card().classes("w-full p-5 bg-white border border-slate-300 shadow-sm gap-3"):
-                    with ui.row().classes("items-center justify-between w-full border-b pb-3"):
+                with ui.card().classes(
+                    "w-full p-5 bg-white border border-slate-300 shadow-sm gap-3"
+                ):
+                    with ui.row().classes(
+                        "items-center justify-between w-full border-b pb-3"
+                    ):
                         with ui.row().classes("items-center gap-2"):
-                            ui.icon("developer_board", size="1.6rem").classes("text-blue-800")
+                            ui.icon("developer_board", size="1.6rem").classes(
+                                "text-blue-800"
+                            )
                             with ui.column().classes("gap-0"):
-                                ui.label("Storage Controllers, Interfaces & Backplane Expanders").classes(
-                                    "font-bold text-base text-slate-800"
-                                )
+                                ui.label(
+                                    "Storage Controllers, Interfaces & Backplane Expanders"
+                                ).classes("font-bold text-base text-slate-800")
                                 ui.label(
                                     "All active and standby PCIe HBAs, motherboard SATA, NVMe, and SAS expanders."
                                 ).classes("text-xs text-slate-500")
 
-                        ui.badge(f"{len(ctrls)} Controllers Discovered", color="blue-9").props("text-color=white text-xs")
+                        ui.badge(
+                            f"{len(ctrls)} Controllers Discovered", color="blue-9"
+                        ).props("text-color=white text-xs")
 
                     if not ctrls:
-                        ui.label("No discrete storage controllers discovered.").classes("text-xs text-slate-500 italic")
+                        ui.label(
+                            "No discrete storage controllers discovered."
+                        ).classes("text-xs text-slate-500 italic")
                     else:
                         with ui.column().classes("w-full gap-2"):
                             for c in ctrls:
-                                card_bg = "bg-green-50 border-green-200" if c.is_active else "bg-slate-50 border-slate-200"
+                                card_bg = (
+                                    "bg-green-50 border-green-200"
+                                    if c.is_active
+                                    else "bg-slate-50 border-slate-200"
+                                )
                                 if c.is_active:
                                     stat_badge = f"Active ({c.drive_count} Drives)"
                                     stat_col = "positive"
-                                elif "nvme" in c.controller_type.lower() or "ahci" in c.controller_type.lower():
+                                elif (
+                                    "nvme" in c.controller_type.lower()
+                                    or "ahci" in c.controller_type.lower()
+                                ):
                                     stat_badge = "Onboard Controller (Idle)"
                                     stat_col = "slate"
                                 else:
                                     stat_badge = "Standby / External Card"
                                     stat_col = "slate"
 
-                                with ui.card().classes(f"w-full p-3 border {card_bg} rounded shadow-2xs gap-1"):
-                                    with ui.row().classes("justify-between items-center w-full flex-wrap gap-2"):
-                                        with ui.row().classes("items-center gap-2"):
-                                            ui.icon("memory" if "nvme" in c.controller_type.lower() else "storage", size="1.2rem").classes("text-blue-700")
-                                            ui.label(c.name).classes("font-bold text-xs text-slate-800")
+                                with ui.card().classes(
+                                    f"w-full p-3 border {card_bg} rounded shadow-2xs gap-1"
+                                ):
+                                    with ui.row().classes(
+                                        "justify-between items-center w-full flex-wrap gap-2"
+                                    ):
+                                        with ui.row().classes(
+                                            "items-center gap-2"
+                                        ):
+                                            icon_name = (
+                                                "memory"
+                                                if "nvme"
+                                                in c.controller_type.lower()
+                                                else "storage"
+                                            )
+                                            ui.icon(
+                                                icon_name, size="1.2rem"
+                                            ).classes("text-blue-700")
+                                            ui.label(c.name).classes(
+                                                "font-bold text-xs text-slate-800"
+                                            )
                                             if c.pcie_slot:
-                                                ui.badge(f"PCIe {c.pcie_slot}", color="slate").props("text-color=white text-[9px]")
+                                                ui.badge(
+                                                    f"PCIe {c.pcie_slot}",
+                                                    color="slate",
+                                                ).props(
+                                                    "text-color=white text-[9px]"
+                                                )
 
-                                        ui.badge(stat_badge, color=stat_col).props("text-color=white text-[10px]")
+                                        ui.badge(
+                                            stat_badge, color=stat_col
+                                        ).props("text-color=white text-[10px]")
 
-                                    with ui.row().classes("w-full gap-4 text-[11px] text-slate-600 flex-wrap mt-1"):
+                                    with ui.row().classes(
+                                        "w-full gap-4 text-[11px] text-slate-600 flex-wrap mt-1"
+                                    ):
                                         ui.label(f"Type: {c.controller_type}")
                                         if c.firmware_version:
-                                            ui.label(f"Firmware: {c.firmware_version}").classes("font-mono font-semibold")
+                                            ui.label(
+                                                f"Firmware: {c.firmware_version}"
+                                            ).classes("font-mono font-semibold")
                                         if c.bios_version:
-                                            ui.label(f"BIOS: {c.bios_version}").classes("font-mono")
+                                            ui.label(
+                                                f"BIOS: {c.bios_version}"
+                                            ).classes("font-mono")
                                         if c.enclosures:
-                                            ui.label(f"Enclosures: {', '.join(c.enclosures)}").classes("font-semibold text-blue-900")
+                                            ui.label(
+                                                f"Enclosures: {', '.join(c.enclosures)}"
+                                            ).classes(
+                                                "font-semibold text-blue-900"
+                                            )
 
                                     if c.expanders:
-                                        with ui.row().classes("w-full items-center gap-2 mt-1"):
-                                            ui.icon("alt_route", size="1rem").classes("text-indigo-600")
-                                            ui.label(f"Backplane Expanders: {', '.join(c.expanders)}").classes(
+                                        with ui.row().classes(
+                                            "w-full items-center gap-2 mt-1"
+                                        ):
+                                            ui.icon(
+                                                "alt_route", size="1rem"
+                                            ).classes("text-indigo-600")
+                                            ui.label(
+                                                f"Backplane Expanders: {', '.join(c.expanders)}"
+                                            ).classes(
                                                 "text-[10px] font-mono font-bold text-indigo-900 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200"
                                             )
 
                 # =========================================================
                 # CARD 6: TRUENAS CONFIGURATION & SECRET SEED BACKUP
                 # =========================================================
-                with ui.card().classes("w-full p-5 bg-white border border-slate-300 shadow-sm gap-3 mt-2"):
-                    with ui.row().classes("items-center justify-between w-full border-b pb-3"):
+                with ui.card().classes(
+                    "w-full p-5 bg-white border border-slate-300 shadow-sm gap-3 mt-2"
+                ):
+                    with ui.row().classes(
+                        "items-center justify-between w-full border-b pb-3"
+                    ):
                         with ui.row().classes("items-center gap-2"):
-                            ui.icon("vpn_key", size="1.6rem").classes("text-amber-600")
+                            ui.icon("vpn_key", size="1.6rem").classes(
+                                "text-amber-600"
+                            )
                             with ui.column().classes("gap-0"):
-                                ui.label("TrueNAS Configuration & Security Keys Backup").classes(
-                                    "font-bold text-base text-slate-800"
-                                )
-                                ui.label("Disaster recovery archive containing database and encryption seed.").classes(
-                                    "text-xs text-slate-500"
-                                )
+                                ui.label(
+                                    "TrueNAS Configuration & Security Keys Backup"
+                                ).classes("font-bold text-base text-slate-800")
+                                ui.label(
+                                    "Disaster recovery archive containing database and encryption seed."
+                                ).classes("text-xs text-slate-500")
 
-                        ui.badge("Disaster Recovery", color="amber-9").props("text-color=white text-xs")
+                        ui.badge("Disaster Recovery", color="amber-9").props(
+                            "text-color=white text-xs"
+                        )
 
                     ui.label(
                         "This tool packages your TrueNAS configuration database (/data/freenas-v1.db) and "
@@ -374,7 +500,9 @@ def render_system_info_view(
                             ui.checkbox(
                                 "Include Password Encryption Seed (pwenc_secret)",
                                 value=state["include_secret"],
-                            ).bind_value(state, "include_secret").props("dense text-xs")
+                            ).bind_value(state, "include_secret").props(
+                                "dense text-xs"
+                            )
 
                             ui.label(
                                 "Warning: Including pwenc_secret contains keys that can decrypt passwords and datasets. Store safely."
@@ -382,8 +510,10 @@ def render_system_info_view(
 
                         async def trigger_backup_download():
                             btn_backup.props("loading")
-                            success, msg, backup_path = await SystemInfoCollector.generate_truenas_backup(
-                                include_secret=state["include_secret"]
+                            success, msg, backup_path = (
+                                await SystemInfoCollector.generate_truenas_backup(
+                                    include_secret=state["include_secret"]
+                                )
                             )
                             btn_backup.props(remove="loading")
 
@@ -391,11 +521,15 @@ def render_system_info_view(
                                 state["last_backup_status"] = msg
                                 status_label.set_text(msg)
                                 ui.notify(msg, type="positive")
-                                ui.download(backup_path, filename=backup_path.name)
+                                ui.download(
+                                    backup_path, filename=backup_path.name
+                                )
                             else:
                                 state["last_backup_status"] = f"Failed: {msg}"
                                 status_label.set_text(f"Failed: {msg}")
-                                ui.notify(f"Backup Error: {msg}", type="negative")
+                                ui.notify(
+                                    f"Backup Error: {msg}", type="negative"
+                                )
 
                         btn_backup = ui.button(
                             "Download TrueNAS Backup (.tar.gz)",
@@ -403,8 +537,8 @@ def render_system_info_view(
                             on_click=trigger_backup_download,
                         ).props("dense color=primary text-xs")
 
-                    status_label = ui.label(state["last_backup_status"]).classes(
-                        "text-xs text-slate-500 font-mono italic mt-1"
-                    )
+                    status_label = ui.label(
+                        state["last_backup_status"]
+                    ).classes("text-xs text-slate-500 font-mono italic mt-1")
 
         ui.timer(0.2, render_metrics_cards, once=True)
