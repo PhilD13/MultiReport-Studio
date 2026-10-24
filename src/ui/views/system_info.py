@@ -50,13 +50,14 @@ def render_system_info_view(
                     "Formatted in Markdown for sharing on TrueNAS or Community forums:"
                 ).classes("text-xs text-slate-500")
 
-                ui.badge("Press Ctrl+A, then Ctrl+C to copy", color="blue-8").props(
-                    "text-color=white text-xs"
-                )
+                ui.badge(
+                    "Click in Box, Press Ctrl+A, then Ctrl+C to copy",
+                    color="blue-8",
+                ).props("text-color=white text-xs")
 
             forum_textarea = ui.textarea().classes(
                 "w-full h-80 font-mono text-xs bg-slate-50"
-            ).props("outlined readonly autogrow=false")
+            ).props("outlined readonly autofocus autogrow=false")
 
             with ui.row().classes("justify-between items-center w-full mt-2"):
 
