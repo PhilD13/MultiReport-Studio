@@ -1,167 +1,318 @@
 # Multi-Report GUI for TrueNAS SCALE
 
-A self-contained, lightweight, modern web interface and hardware diagnostic suite encapsulating the mature `multi_report.sh` and `drive_selftest.sh` toolchain.
+A self-contained, high-performance, pure-Python web application and hardware diagnostic suite engineered for TrueNAS SCALE storage systems.
 
-Built with **Python**, **NiceGUI**, and **Docker**, it replaces legacy SSH CLI text menus with high-density administrative forms, real-time Apache ECharts thermal monitoring, focused LBA slamming, and automated scheduling.
+Built with **Python 3.12**, **NiceGUI** (FastAPI + Starlette + Quasar + Vue 3), and **Docker**, it replaces the legacy 15,000-line Bash toolchain with an asynchronous, event-driven engine that compiles comprehensive storage reports in **~9 seconds** (compared to ~7 minutes for legacy shell scripts), while providing real-time Apache ECharts thermal telemetry, physical chassis mapping, and disaster recovery backups.
 
 ---
 
 ## Key Features
 
-* **Zero-Redraw Architecture**: Built on NiceGUI (FastAPI + Quasar + Vue 3) in pure Python. Eliminates full-page reruns and manages state reactively over WebSockets.
-* **Unified State Management**: Consolidates legacy fragmented config files into a single typed `master_config.json` with automatic backwards-compatible synchronization to `multi_report_config.txt`.
-* **Hardware Abstraction Layer (HAL) & Simulator Mode**: Toggle between production hardware pass-through and a synthetic storage array to test and preview without physical disks.
-* **Real-Time Thermal Telemetry**: Continuous background polling (every 3 seconds) rendering multi-line temperature curves via Apache ECharts with warning (45°C/50°C) reference lines.
-* **SMART Health Urgent Failure Matrix**: High-impact failure triage table monitoring Reallocated Sectors (05), Pending Sectors (197), Offline Uncorrectable (198), and UDMA CRC Errors (199).
-* **Focused LBA Slamming & Surface Sweeps**: Direct unbuffered IO (`dd iflag=direct`) targeting weak sectors to force controller reallocations, non-destructive `badblocks` sweeps, and destructive multi-pass burn-in.
-* **Safety Interlocks**: Automatic detection of OS/boot disks and active ZFS pool members, plus a modal confirmation dialog requiring manual typing of the drive's exact serial number to unlock destructive write tests.
-* **Interactive ZFS Troubleshooting Wizard**: Parses `zpool status -v` to separate cable/RAM checksum faults from physical disk IO errors, tracks active scrubs/resilvers, and provides single-click `zpool scrub` and `zpool clear` remediation.
-* **Automated Background Scheduler**: Containerized cron-free scheduler (Daily, Weekly, or Custom) with live countdowns and automatic report email dispatch.
-* **Isolated Reports Viewer**: Standalone iframe report viewer powered by a dedicated FastAPI streaming route, complete with print stylesheets and HTML downloads.
-* **Single-Click Diagnostic Support Dump**: One-click generation of a sanitized `.tar.gz` bundle containing `zpool status`, `smartctl -x` for all drives, `lsscsi`, and kernel storage logs (`dmesg`), with passwords redacted for TrueNAS community forum troubleshooting.
+- **Pure-Python Native Storage Engine**: Generates responsive, inline-styled HTML storage reports and dispatches them via SMTP or OAuth 2.0 in ~9 seconds with zero shell dependencies.
+- **Physical Chassis Catalog & Backplane Mapper**: Data-driven chassis catalog with built-in templates for:
+  - **Supermicro**: SC847 4U (36-Bay), CSE829 2U (12+4+2), SC846 4U (24-Bay), and SC826 2U (12-Bay).
+  - **Dell PowerEdge**: R740xd series (24SFF All-SAS/SATA, 24SFF with 4/8/12 NVMe splits, 12LFF Front, 12LFF + 2 Rear FlexBay, and 12LFF + 4 Mid-plane + 2 Rear).
+  - **45Drives**: Storinator S45 (45 Top-Loading Bays).
+  - **Custom User Presets**: One-click **"Save as New Preset"** exports any custom layout to `/config/user/presets/` permanently.
+- **Hardware Drift Auditor**: Continuously audits physical controller slots to detect moved, replaced, missing, or unassigned drives using physical serial numbers.
+- **Real-Time Thermal Monitoring**: 3-second background polling ring buffers rendering multi-series curves via Apache ECharts with warning (45°C) and critical (50°C) threshold bands.
+- **Protocol-Aware Failure Triage (SMART Urgent Matrix)**: High-impact diagnostic matrix separating SATA ATA registers (05, 194, 197, 198, 199), SAS SCSI Grown Defect Lists and Error Counter Logs, and NVMe health logs.
+- **Non-Destructive LBA Read Slamming**: Direct unbuffered I/O reads (`dd iflag=direct`) bypassing the Linux page cache to force drive controllers to remap weak sectors.
+- **OpenZFS ABI Parity & ZFS Wizard**: Real-time comparison between container userspace (`zfsutils-linux`) and host kernel module (`/dev/zfs`), ZFS ARC cache sizing/hit ratios, and one-click pool scrub/clear fault isolation.
+- **Disaster Recovery (TrueNAS Config & Key Backup)**: One-click on-demand download of your TrueNAS SQLite database (`/data/freenas-v1.db`) and master encryption seed (`/data/pwenc_secret`) as a `.tar.gz` bundle.
+- **Integrated Help & Documentation Browser**: Built-in Markdown reader with live search filtering and hot-reloading from `./docs`.
+
+---
+
+## Architecture & Technology Stack
+
+
+```
+multireport-gui/
+├── Dockerfile # Python 3.12-slim-trixie + smartmontools 7.5 + OpenZFS 2.3.9
+├── docker-compose.yml # Privileged host pass-through & tmpfs scratch isolation
+├── entrypoint.sh # Container runtime bootstrapper
+├── requirements.txt # NiceGUI, Pydantic v2, Requests, Google APIs
+├── docs/ # Markdown guides rendered in the Help & Docs view
+│ ├── 01_Getting_Started.md
+│ ├── 02_Server_and_Email_Setup.md
+│ ├── 03_Chassis_Mapping_and_Geometry.md
+│ ├── 04_SAS_vs_SATA_Diagnostics.md
+│ ├── 05_Disaster_Recovery_and_Backups.md
+│ ├── 06_Chassis_Catalog_and_Dell_R740xd.md
+│ └── 07_Troubleshooting_and_FAQ.md
+└── src/
+├── main.py # NiceGUI application, 6-tab navigation, FastAPI endpoints
+├── config/ # Pydantic schema models, defaults, two-tier manager
+├── hal/ # Hardware Abstraction Layer (live.py, simulator.py, base.py)
+├── process/ # Task supervisor, scheduler, telemetry, safety checker
+├── core/
+│ ├── chassis/ # Chassis engine, models, catalog, locator, drift auditor
+│ ├── reporting/ # Report collector, evaluator, compiler, Jinja2 template
+│ ├── selftest/ # Pure-Python S.M.A.R.T. coordinator & 14-day rotation planner
+│ └── smr/ # 82-rule pure-Python SMR/CMR detection engine
+├── ui/ # NiceGUI views (Dashboard, Diagnostics, Reports, Config Hub, Help)
+└── utils/ # Notifications (SMTP/XOAUTH2), System Info, System Dump
+```
+---
+
+## Deployment on TrueNAS SCALE
+
+### Prerequisites
+- TrueNAS SCALE (24.x, 25.x Fangtooth / Goldeye, or newer)
+- SSH access to your TrueNAS CLI
+- Docker & Docker Compose installed on host
+
+---
+
+### Installation (Quick Start)
+
+#### 1. Choose or Create an Application Dataset
+In the TrueNAS SCALE Web GUI under **Datasets**, select your pool (e.g., `Pool1` or `Pool2`) and ensure you have an `apps` or `docker_apps` dataset.
+
+#### 2. Clone the Repository
+Open an SSH terminal to your TrueNAS server and clone the project:
+```bash
+cd /mnt/Pool1/docker_apps   # Adjust to your pool path
+git clone https://github.com/<your-username>/multireport-gui.git
+cd multireport-gui
+```
+3. Build and Start the Container
+
+Launch the container:
+```bash
+
+sudo docker compose up --build -d
+```
+4. Access the Web GUI
+
+Open your browser to:
+```text
+
+http://<YOUR-TRUENAS-IP>:8080
+```
+
+The application will open directly to the Quick-Start Setup Wizard.
+
+    Enter your server name, email recipient, and report schedule.
+    Click Save & Proceed to Chassis Layout to review and auto-detect your physical backplanes.
+
+Hardware Permissions & Volume Topology
+
+Because low-level ATA/SCSI ioctl commands, raw block inspection, and TrueNAS middleware communication are required, the container executes with elevated privileges:
+
+```
+services:
+  multireport-gui:
+    privileged: true
+    network_mode: "host"
+    pid: "host"
+    security_opt:
+      - apparmor:unconfined
+    tmpfs:
+      - /tmp:size=512M,mode=1777
+    volumes:
+      - /dev:/dev                                                # Raw block devices & controllers
+      - /sys:/sys:ro                                            # Kernel block queue metrics & DMI
+      - /run/udev:/run/udev:ro                                  # Udev database for drive serials
+      - /var/run/middleware/middlewared.sock:/var/run/middleware/middlewared.sock:ro  # TrueNAS API
+      - /usr/sbin:/host/sbin:ro                                 # Host LSI HBA tools (sas2ircu/sas3ircu)
+      - /usr/local/sbin:/host/local_sbin:ro
+      - /usr/bin:/host/bin:ro
+      - /usr/local/bin:/host/local_bin:ro
+      - /etc/version:/etc/version:ro                            # TrueNAS version string
+      - /etc/os-release:/etc/host-os-release:ro                 # TrueNAS release codename
+      - /etc/localtime:/etc/localtime:ro                        # Timezone synchronization
+      - /etc/timezone:/etc/timezone:ro
+      - ./src:/app/src                                          # Live code mount
+      - ./config:/config                                        # Persistent user configuration
+      - ./reports:/reports                                      # Archived HTML reports & backups
+      - ./docs:/app/docs:ro                                     # Live documentation mount
+      
+```
+Here is the complete documentation update, including a modernized README.md reflecting the pure-Python native appliance and new guides for the docs/ directory.
+Step 1: Replace README.md
+
+Replace your project root README.md with this updated file:
+code Markdown
+
+# Multi-Report GUI for TrueNAS SCALE
+
+A self-contained, high-performance, pure-Python web application and hardware diagnostic suite engineered for TrueNAS SCALE storage systems.
+
+Built with **Python 3.12**, **NiceGUI** (FastAPI + Starlette + Quasar + Vue 3), and **Docker**, it replaces the legacy 15,000-line Bash toolchain with an asynchronous, event-driven engine that compiles comprehensive storage reports in **~9 seconds** (compared to ~7 minutes for legacy shell scripts), while providing real-time Apache ECharts thermal telemetry, physical chassis mapping, and disaster recovery backups.
+
+---
+
+## Key Features
+
+- **Pure-Python Native Storage Engine**: Generates responsive, inline-styled HTML storage reports and dispatches them via SMTP or OAuth 2.0 in ~9 seconds with zero shell dependencies.
+- **Physical Chassis Catalog & Backplane Mapper**: Data-driven chassis catalog with built-in templates for:
+  - **Supermicro**: SC847 4U (36-Bay), CSE829 2U (12+4+2), SC846 4U (24-Bay), and SC826 2U (12-Bay).
+  - **Dell PowerEdge**: R740xd series (24SFF All-SAS/SATA, 24SFF with 4/8/12 NVMe splits, 12LFF Front, 12LFF + 2 Rear FlexBay, and 12LFF + 4 Mid-plane + 2 Rear).
+  - **45Drives**: Storinator S45 (45 Top-Loading Bays).
+  - **Custom User Presets**: One-click **"Save as New Preset"** exports any custom layout to `/config/user/presets/` permanently.
+- **Hardware Drift Auditor**: Continuously audits physical controller slots to detect moved, replaced, missing, or unassigned drives using physical serial numbers.
+- **Real-Time Thermal Monitoring**: 3-second background polling ring buffers rendering multi-series curves via Apache ECharts with warning (45°C) and critical (50°C) threshold bands.
+- **Protocol-Aware Failure Triage (SMART Urgent Matrix)**: High-impact diagnostic matrix separating SATA ATA registers (05, 194, 197, 198, 199), SAS SCSI Grown Defect Lists and Error Counter Logs, and NVMe health logs.
+- **Non-Destructive LBA Read Slamming**: Direct unbuffered I/O reads (`dd iflag=direct`) bypassing the Linux page cache to force drive controllers to remap weak sectors.
+- **OpenZFS ABI Parity & ZFS Wizard**: Real-time comparison between container userspace (`zfsutils-linux`) and host kernel module (`/dev/zfs`), ZFS ARC cache sizing/hit ratios, and one-click pool scrub/clear fault isolation.
+- **Disaster Recovery (TrueNAS Config & Key Backup)**: One-click on-demand download of your TrueNAS SQLite database (`/data/freenas-v1.db`) and master encryption seed (`/data/pwenc_secret`) as a `.tar.gz` bundle.
+- **Integrated Help & Documentation Browser**: Built-in Markdown reader with live search filtering and hot-reloading from `./docs`.
+
+---
+
+## Architecture & Technology Stack
+
+multireport-gui/
+├── Dockerfile # Python 3.12-slim-trixie + smartmontools 7.5 + OpenZFS 2.3.9
+├── docker-compose.yml # Privileged host pass-through & tmpfs scratch isolation
+├── entrypoint.sh # Container runtime bootstrapper
+├── requirements.txt # NiceGUI, Pydantic v2, Requests, Google APIs
+├── docs/ # Markdown guides rendered in the Help & Docs view
+│ ├── 01_Getting_Started.md
+│ ├── 02_Server_and_Email_Setup.md
+│ ├── 03_Chassis_Mapping_and_Geometry.md
+│ ├── 04_SAS_vs_SATA_Diagnostics.md
+│ ├── 05_Disaster_Recovery_and_Backups.md
+│ ├── 06_Chassis_Catalog_and_Dell_R740xd.md
+│ └── 07_Troubleshooting_and_FAQ.md
+└── src/
+├── main.py # NiceGUI application, 6-tab navigation, FastAPI endpoints
+├── config/ # Pydantic schema models, defaults, two-tier manager
+├── hal/ # Hardware Abstraction Layer (live.py, simulator.py, base.py)
+├── process/ # Task supervisor, scheduler, telemetry, safety checker
+├── core/
+│ ├── chassis/ # Chassis engine, models, catalog, locator, drift auditor
+│ ├── reporting/ # Report collector, evaluator, compiler, Jinja2 template
+│ ├── selftest/ # Pure-Python S.M.A.R.T. coordinator & 14-day rotation planner
+│ └── smr/ # 82-rule pure-Python SMR/CMR detection engine
+├── ui/ # NiceGUI views (Dashboard, Diagnostics, Reports, Config Hub, Help)
+└── utils/ # Notifications (SMTP/XOAUTH2), System Info, System Dump
+code Code
 
 ---
 
 ## Deployment on TrueNAS SCALE
 
 ### Prerequisites
-* TrueNAS SCALE (22.x, 23.x, 24.x, or 25.x Fangtooth)
-* SSH access to your TrueNAS CLI
-* Docker & Docker Compose installed on host
+- TrueNAS SCALE (24.x, 25.x Fangtooth / Goldeye, or newer)
+- SSH access to your TrueNAS CLI
+- Docker & Docker Compose installed on host
 
 ---
 
-### Quick Start (5-Step Setup Guide)
+### Installation (Quick Start)
 
-#### 1. Create the Application Dataset
-In the TrueNAS SCALE Web GUI:
-* Navigate to **Datasets** -> Select your storage pool (e.g. `Pool1`).
-* Click **Add Dataset** and name it `multireport-gui` (or place it inside an existing `apps` dataset).
-* Set **Dataset Preset** to **Generic** (standard POSIX permissions).
+#### 1. Choose or Create an Application Dataset
+In the TrueNAS SCALE Web GUI under **Datasets**, select your pool (e.g., `Pool1` or `Pool2`) and ensure you have an `apps` or `docker_apps` dataset.
 
-#### 2. Download the Project Files
-Open an SSH terminal to your TrueNAS server, navigate to your dataset path, and get the files:
-
-* **Option A: Via Git Clone** (Recommended):
-  ```bash
-  cd /mnt/Pool1/docker_apps   # Adjust to your dataset path
-  git clone https://github.com/<your-username>/multireport-gui.git
-  cd multireport-gui
-
-
-* **Option B: Via ZIP Download:**
-
-    Download the repository ZIP from GitHub, copy it over, extract the contents into your dataset folder, and enter the directory:
-    ```bash
-
-    cd /mnt/Pool1/docker_apps/multireport-gui
-
-
-#### 3. Export TrueNAS Host Mail Settings
-
-Inside the multireport-gui directory on your TrueNAS terminal, run this one-line command to export your TrueNAS system email credentials to the persistent config folder:
-
+#### 2. Clone the Repository
+Open an SSH terminal to your TrueNAS server and clone the project:
 ```bash
-mkdir -p config/user && midclt call mail.config > config/user/mail_config.json && chmod 600 config/user/mail_config.json
+cd /mnt/Pool1/docker_apps   # Adjust to your pool path
+git clone https://github.com/<your-username>/multireport-gui.git
+cd multireport-gui
+
+3. Build and Start the Container
+
+Launch the container:
+code Bash
+
+sudo docker compose up --build -d
+
+4. Access the Web GUI
+
+Open your browser to:
+code Text
+
+http://<YOUR-TRUENAS-IP>:8080
+
+    The application will open directly to the Quick-Start Setup Wizard.
+
+    Enter your server name, email recipient, and report schedule.
+
+    Click Save & Proceed to Chassis Layout to review and auto-detect your physical backplanes.
+
+Hardware Permissions & Volume Topology
+
+Because low-level ATA/SCSI ioctl commands, raw block inspection, and TrueNAS middleware communication are required, the container executes with elevated privileges:
+code Yaml
+
+services:
+  multireport-gui:
+    privileged: true
+    network_mode: "host"
+    pid: "host"
+    security_opt:
+      - apparmor:unconfined
+    tmpfs:
+      - /tmp:size=512M,mode=1777
+    volumes:
+      - /dev:/dev                                                # Raw block devices & controllers
+      - /sys:/sys:ro                                            # Kernel block queue metrics & DMI
+      - /run/udev:/run/udev:ro                                  # Udev database for drive serials
+      - /var/run/middleware/middlewared.sock:/var/run/middleware/middlewared.sock:ro  # TrueNAS API
+      - /usr/sbin:/host/sbin:ro                                 # Host LSI HBA tools (sas2ircu/sas3ircu)
+      - /usr/local/sbin:/host/local_sbin:ro
+      - /usr/bin:/host/bin:ro
+      - /usr/local/bin:/host/local_bin:ro
+      - /etc/version:/etc/version:ro                            # TrueNAS version string
+      - /etc/os-release:/etc/host-os-release:ro                 # TrueNAS release codename
+      - /etc/localtime:/etc/localtime:ro                        # Timezone synchronization
+      - /etc/timezone:/etc/timezone:ro
+      - ./src:/app/src                                          # Live code mount
+      - ./config:/config                                        # Persistent user configuration
+      - ./reports:/reports                                      # Archived HTML reports & backups
+      - ./docs:/app/docs:ro                                     # Live documentation mount
 ```
-This allows the container's mailer to securely route reports through your established TrueNAS SMTP server without having to re-enter passwords.
+Email & Outgoing Mail Authentication
 
-#### 4. Build and Launch the Container
+Under Configuration -> Server & Email Setup, you can configure mail delivery in two ways:
 
-Start the application container in the background:
+- Auto-Import from TrueNAS (Recommended):
+
+  - If you already configured mail in TrueNAS (System Settings-> General Email), click Auto-Import from TrueNAS.
+
+  - The engine automatically pulls your outgoing server, port, credentials, or Google/Microsoft OAuth 2.0 tokens over the host socket.
+
+Gmail with an App Password:
+
+- Outgoing Server: smtp.gmail.com | Port: 587 | Security: TLS
+
+    - User: your_email@gmail.com
+
+    - Password: Your 16-character Google App Password generated at myaccount.google.com/apppasswords.
+
+- OAuth 2.0 (XOAUTH2):
+
+    - Built-in support for Google and Microsoft 365 OAuth tokens, automatically exchanging refresh tokens for short-lived access tokens via SASL XOAUTH2.
+
+Maintenance & Common Operations
+Pulling Updates
 ```bash
-docker compose up --build -d
+
+cd /mnt/Pool1/docker_apps/multireport-gui
+git pull
+sudo docker compose restart
 ```
-5. Complete First-Run Web Setup
+Checking Container Logs
+```bash
 
-    Open your web browser to:
-    ```text
+sudo docker compose logs -f --tail 50
+```
+Verifying Toolchain Versions
+```bash
 
-    http://<YOUR-TRUENAS-IP>:8080
+# Verify Python version (3.12)
+sudo docker compose exec multireport-gui python3 --version
 
-    The Welcome Setup Dialog will appear automatically.
+# Verify smartmontools (v7.5)
+sudo docker compose exec multireport-gui smartctl --version
 
-    Enter your destination email address and click Save & Complete Setup.
-
-    Multi-Report is ready! Open the Console & Tasks tab and click Run Multi-Report to test your first run.
+# Verify OpenZFS userspace version (v2.3.9)
+sudo docker compose exec multireport-gui zfs --version
+```
 
 ---
-#### Hardware Permissions & Volume Topology
-
-Because low-level ATA/SCSI ioctl commands and raw block inspection are required, the container executes with elevated privileges:
-```yaml
-
-privileged: true
-network_mode: "host"
-security_opt:
-  - apparmor:unconfined
-volumes:
-  - /dev:/dev                         # Raw block devices and controllers
-  - /sys:/sys:ro                     # Kernel block queue metrics & SES topology
-  - /run/udev:/run/udev:ro           # Udev cache for physical serial extraction
-  - /etc/version:/etc/version:ro     # Host TrueNAS OS version identification
-  - /etc/localtime:/etc/localtime:ro # Synchronize container time with host clock
-  - /etc/timezone:/etc/timezone:ro
-  - ./src:/app/src                   # Live code mount
-  - ./legacy:/app/legacy             # Script files and historical CSV databases
-  - ./config:/config                 # Persistent master_config.json
-  - ./reports:/reports               # Archived HTML reports and support dumps
-  - ./DS_Logs:/DS_Logs               # S.M.A.R.T. self-test execution logs
-```
-#### Email & TrueNAS SMTP Configuration
-
-sendemail.py integrates directly with your TrueNAS system email settings. To export your host mail settings into the container:
-```bash
-
-midclt call mail.config > config/mail_config.json
-chmod 600 config/mail_config.json
-```
-The application will serve these credentials through its internal midclt compatibility shim, authenticate over SSL/TLS, and dispatch reports automatically.
-
-#### Architecture Overview
-```text
-
-multireport-gui/
-├── Dockerfile                   # Debian base with smartmontools, lsscsi, and ZFS utils
-├── docker-compose.yml           # Privileged host pass-through configuration
-├── entrypoint.sh                # Container runtime bootstrapper & symlink generator
-├── requirements.txt             # NiceGUI, Pydantic v2, and Google API dependencies
-├── legacy/                      # Core Bash & Python storage scripts
-│   ├── multi_report.sh          # Mature reporting core script
-│   ├── drive_selftest.sh        # S.M.A.R.T. test scheduler
-│   ├── render_case.py           # Chassis & disk layout visualizer
-│   ├── sendemail.py             # TrueNAS SMTP/OAuth mailer
-│   └── smr-check.sh             # SMR drive database detection engine
-├── src/
-│   ├── main.py                  # NiceGUI app, tabbed navigation, and FastAPI endpoints
-│   ├── config/
-│   │   ├── models.py            # Pydantic schema models
-│   │   ├── manager.py           # Two-tier configuration engine & auto-migration
-│   │   ├── defaults.json        # Shipped default blueprint
-│   │   └── bridge.py            # Dynamic Bash configuration serializer
-│   ├── hal/
-│   │   ├── base.py              # Hardware Abstraction Layer interface
-│   │   ├── live.py              # Live smartctl, lsblk, and zpool parser
-│   │   └── simulator.py         # Synthetic offline mock dataset
-│   ├── process/
-│   │   ├── supervisor.py        # Asynchronous child subprocess manager & PID tracker
-│   │   ├── scheduler.py         # Background automated scheduler
-│   │   ├── telemetry.py         # 3-second thermal ring-buffer scraper
-│   │   └── test_runner.py       # LBA slamming and surface testing engine
-│   ├── ui/
-│   │   └── views/
-│   │       ├── reports_viewer.py        # Dynamic iframe report renderer
-│   │       ├── terminal_console.py      # Real-time WebSocket terminal log
-│   │       ├── config_zpool.py          # Zpool/ZFS Settings (Screenshot 1)
-│   │       ├── config_global_drives.py  # Global Drive Settings (Screenshot 3)
-│   │       ├── config_custom_drives.py  # Custom Drive Overrides (Screenshot 2)
-│   │       ├── config_scheduler.py      # Automated schedule triggers & email
-│   │       └── diagnostics_wizard.py    # ECharts, Urgent Matrix, LBA Slammer & ZFS Wizard
-│   └── utils/
-│       └── system_dump.py       # Sanitized support bundle generator (.tar.gz)
-```
-
-> For a detailed log of upstream script patches and container solutions, see [docs/LEGACY_MODIFICATIONS.md](docs/LEGACY_MODIFICATIONS.md).
-
-
 
