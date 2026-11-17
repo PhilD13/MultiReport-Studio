@@ -1,0 +1,70 @@
+{
+  "timestamp": "2026-11-17T14:04:57.524016",
+  "hostname": "fedora-laptop",
+  "device_map": {
+    "nvme0n1": {
+      "dev_path": "/dev/nvme0n1",
+      "hbtl": "",
+      "host": -1,
+      "target": -1,
+      "serial": "23252E805728",
+      "sysfs_vendor": "",
+      "sysfs_model": "WD_BLACK SN850X 2000GB",
+      "sysfs_path": "/sys/devices/pci0000:00/0000:00:1b.0/0000:02:00.0/nvme/nvme0/nvme0n1"
+    },
+    "nvme1n1": {
+      "dev_path": "/dev/nvme1n1",
+      "hbtl": "",
+      "host": -1,
+      "target": -1,
+      "serial": "2022FK443607",
+      "sysfs_vendor": "",
+      "sysfs_model": "WDC PC SN730 SDBQNTY-1T00-1001",
+      "sysfs_path": "/sys/devices/pci0000:00/0000:00:1d.0/0000:55:00.0/nvme/nvme1/nvme1n1"
+    }
+  },
+  "ses": {
+    "sysfs_enclosures": [],
+    "slot_assignments": {}
+  },
+  "expanders": {
+    "expanders": []
+  },
+  "controllers": {
+    "controllers": [
+      {
+        "bdf": "0000:02:00.0",
+        "driver": "None",
+        "drives": 1,
+        "is_standby": false
+      },
+      {
+        "bdf": "0000:55:00.0",
+        "driver": "None",
+        "drives": 1,
+        "is_standby": false
+      }
+    ]
+  },
+  "drives": [
+    {
+      "name": "nvme0n1",
+      "device": "/dev/nvme0n1",
+      "hbtl": "",
+      "serial": "23252E805728",
+      "is_standby": false,
+      "protocol": "NVME",
+      "model": "WD_BLACK SN850X 2000GB"
+    },
+    {
+      "name": "nvme1n1",
+      "device": "/dev/nvme1n1",
+      "hbtl": "",
+      "serial": "2022FK443607",
+      "is_standby": false,
+      "protocol": "NVME",
+      "model": "WDC PC SN730 SDBQNTY-1T00-1001"
+    }
+  ],
+  "zfs": {}
+}
