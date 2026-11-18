@@ -43,6 +43,8 @@ class DiskTelemetry(BaseModel):
     is_link_degraded: bool = False
     scsi_grown_defects: int = 0
     scsi_phy_errors: int = 0
+    helium_level: Optional[int] = None
+    command_timeouts: int = 0
 
 
 class VdevNode(BaseModel):

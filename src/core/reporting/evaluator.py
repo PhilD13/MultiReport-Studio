@@ -128,10 +128,10 @@ class ThresholdEvaluator:
         if "ACTIVE" in tler_upper or "SAS" in tler_upper:
             return MetricValue.create(val=7.0, display=tler_status, status=AlertLevel.OK)
         elif "DISABLED" in tler_upper:
-            stat = AlertLevel.WARN if self.config.tler.alert_on_disabled else AlertLevel.OK
+            stat = AlertLevel.WARN if getattr(self.config.tler, "alert_on_disabled", True) else AlertLevel.OK
             return MetricValue.create(val=0.0, display="DISABLED", status=stat)
         elif "UNSUPPORTED" in tler_upper:
-            return MetricValue.create(val=-1.0, display="UNSUPPORTED", status=AlertLevel.OK)
+            return MetricValue.create(val=-1.0, display=tler_status, status=AlertLevel.OK)
 
         return MetricValue.create(val=-1.0, display=tler_status, status=AlertLevel.OK)
 
@@ -144,28 +144,32 @@ class ThresholdEvaluator:
             badges.append(MicroBadge(text="SMR RISK", severity="crit", tooltip="Shingled Magnetic Recording drive in ZFS pool (Resilver hazard)"))
 
         # 2. Spindown Standby Flag
-        if disk.is_standby:
+        if getattr(disk, "is_standby", False):
             badges.append(MicroBadge(text="STANDBY", severity="info", tooltip="Drive is in low-power idle standby"))
 
         # 3. TLER Disabled Alert
-        if "DISABLED" in disk.tler_status.upper() and self.config.tler.alert_on_disabled:
+        tler_str = getattr(disk, "tler_status", "")
+        if "DISABLED" in tler_str.upper() and getattr(self.config.tler, "alert_on_disabled", True):
             badges.append(MicroBadge(text="TLER: OFF", severity="warn", tooltip="Error Recovery Control is disabled (infinite retry loop hazard)"))
 
-        # 4. Helium Level Alert
-        if disk.helium_level is not None and disk.helium_level < 90:
-            sev = "crit" if disk.helium_level < 80 else "warn"
-            badges.append(MicroBadge(text=f"Helium: {disk.helium_level}%", severity=sev, tooltip="Hermetic seal integrity is dropping"))
+        # 4. Helium Level Alert (Attributes 16/22)
+        he_lvl = getattr(disk, "helium_level", None)
+        if he_lvl is not None and he_lvl < 90:
+            sev = "crit" if he_lvl < 80 else "warn"
+            badges.append(MicroBadge(text=f"Helium: {he_lvl}%", severity=sev, tooltip="Hermetic seal integrity is dropping"))
 
         # 5. Command Timeout Alert (Attribute 188)
-        if disk.command_timeouts > 0:
-            badges.append(MicroBadge(text=f"Timeouts: {disk.command_timeouts}", severity="warn", tooltip="Drive command timeout events detected"))
+        cmd_timeouts = getattr(disk, "command_timeouts", 0)
+        if cmd_timeouts > 0:
+            badges.append(MicroBadge(text=f"Timeouts: {cmd_timeouts}", severity="warn", tooltip="Drive command timeout events detected"))
 
         # 6. SAS PHY Errors (Log Page 0x18)
-        if disk.scsi_phy_errors > 0:
-            badges.append(MicroBadge(text=f"PHY Errors: {disk.scsi_phy_errors}", severity="warn", tooltip="SAS physical link synchronization or disparity errors"))
+        phy_errs = getattr(disk, "scsi_phy_errors", 0)
+        if phy_errs > 0:
+            badges.append(MicroBadge(text=f"PHY Errors: {phy_errs}", severity="warn", tooltip="SAS physical link synchronization or disparity errors"))
 
         # 7. Degraded Link Speed
-        if disk.is_link_degraded and disk.link_speed_current:
+        if getattr(disk, "is_link_degraded", False) and getattr(disk, "link_speed_current", None):
             badges.append(MicroBadge(text=f"Link: {disk.link_speed_current}", severity="warn", tooltip=f"Link speed degraded below maximum capable ({disk.link_speed_max})"))
 
         # 8. ashift Mismatch Warning

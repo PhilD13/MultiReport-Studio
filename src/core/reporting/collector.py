@@ -211,7 +211,7 @@ class ReportDataCollector:
             ashift_mismatch = False
             if p_ashift == 9:
                 for d in disks:
-                    if d.pool == p.name and d.physical_sector_size == 4096:
+                    if d.pool == p.name and getattr(d, "physical_sector_size", 512) == 4096:
                         ashift_mismatch = True
                         break
 
@@ -280,7 +280,7 @@ class ReportDataCollector:
             uncorr_m = self.evaluator.evaluate_uncorrectable(d.offline_uncorrectable)
             udma_m = self.evaluator.evaluate_udma_crc(d.udma_crc_errors)
             wear_m = self.evaluator.evaluate_wear_level(d.wear_level_remaining)
-            tler_m = self.evaluator.evaluate_tler(d.tler_status, d.is_standby)
+            tler_m = self.evaluator.evaluate_tler(getattr(d, "tler_status", "N/A"), getattr(d, "is_standby", False))
             test_age_m = self.evaluator.eval_threshold(d.last_test_age_days, 3, 7)
             test_age_metric = MetricValue.create(d.last_test_age_days, f"{d.last_test_age_days}d", test_age_m)
 
@@ -291,10 +291,18 @@ class ReportDataCollector:
                 track_alert(media_err_metric)
 
             p_match = next((p for p in pool_items if p.name == d.pool), None)
-            d_ashift_mismatch = bool(p_match and p_match.ashift_mismatch and d.physical_sector_size == 4096)
+            d_ashift_mismatch = bool(p_match and p_match.ashift_mismatch and getattr(d, "physical_sector_size", 512) == 4096)
 
             # Build Exception-Driven Micro-Badges
             badges = self.evaluator.build_micro_badges(d, is_smr, d_ashift_mismatch)
+
+            # Helium MetricValue
+            helium_val = getattr(d, "helium_level", None)
+            helium_m = None
+            if helium_val is not None:
+                he_stat = AlertLevel.CRIT if helium_val < 80 else (AlertLevel.WARN if helium_val < 90 else AlertLevel.OK)
+                helium_m = MetricValue.create(helium_val, f"{helium_val}%", he_stat)
+                track_alert(helium_m)
 
             drive_item = DriveReportItem(
                 device=d.name,
@@ -317,13 +325,15 @@ class ReportDataCollector:
                 last_test_age_days=test_age_metric,
                 assigned_pool=d.pool or "No Pool",
                 tler=tler_m,
-                link_speed=d.link_speed_current or "—",
-                is_link_degraded=d.is_link_degraded,
-                sector_format="4Kn" if d.logical_sector_size == 4096 else ("512e" if d.physical_sector_size == 4096 else "512n"),
-                is_standby=d.is_standby,
+                link_speed=getattr(d, "link_speed_current", "—") or "—",
+                is_link_degraded=getattr(d, "is_link_degraded", False),
+                sector_format="4Kn" if getattr(d, "logical_sector_size", 512) == 4096 else ("512e" if getattr(d, "physical_sector_size", 512) == 4096 else "512n"),
+                is_standby=getattr(d, "is_standby", False),
                 micro_badges=badges,
-                scsi_grown_defects=d.scsi_grown_defects,
-                scsi_phy_errors=d.scsi_phy_errors,
+                helium_level=helium_m,
+                command_timeouts=getattr(d, "command_timeouts", 0),
+                scsi_grown_defects=getattr(d, "scsi_grown_defects", 0),
+                scsi_phy_errors=getattr(d, "scsi_phy_errors", 0),
             )
 
             track_alert(drive_item.smart_status)
@@ -351,7 +361,7 @@ class ReportDataCollector:
                     f"=== S.M.A.R.T. Diagnostics for /dev/{d.name} ({d.model} - {d.serial}) ===\n"
                     f"Overall Health: {d.smart_status}\n"
                     f"Protocol: {d.interface_type} | Tech: {tech_str}\n"
-                    f"TLER / Recovery Limit: {d.tler_status}\n"
+                    f"TLER / Recovery Limit: {getattr(d, 'tler_status', 'N/A')}\n"
                     f"Current Temperature: {d.temperature_c}°C\n"
                     f"Reallocated Sectors: {d.reallocated_sectors}\n"
                     f"Current Pending Sectors: {d.current_pending_sectors}\n"
@@ -373,21 +383,18 @@ class ReportDataCollector:
         # -------------------------------------------------------------
         checklist: List[str] = []
 
-        # SMR Audit
         smr_count = sum(1 for d in hdds if d.tech == "SMR (RISK)")
         if smr_count > 0:
             checklist.append(f"[!] SMR Warning: {smr_count} SMR drive(s) detected in storage array (High risk during ZFS resilver).")
         else:
             checklist.append("[✓] SMR Audit: Complete — Zero SMR drives detected (All conventional CMR/Flash).")
 
-        # TLER Audit
         tler_disabled_cnt = sum(1 for d in hdds if d.tler.display == "DISABLED")
         if tler_disabled_cnt > 0:
             checklist.append(f"[!] TLER/ERC Warning: {tler_disabled_cnt} SATA drive(s) have Error Recovery Control DISABLED (Infinite recovery loop hazard).")
         else:
             checklist.append("[✓] TLER/ERC Audit: Complete — All supported drives have active error recovery limits.")
 
-        # ZFS Resilver / Scrub status
         active_scans = [p for p in pool_items if p.is_scan_active]
         if active_scans:
             for sc in active_scans:
@@ -395,7 +402,6 @@ class ReportDataCollector:
         else:
             checklist.append("[✓] ZFS Activity: No active scrubs or resilvering operations in progress.")
 
-        # ARC Telemetry
         arc_file = Path("/proc/spl/kstat/zfs/arcstats")
         if arc_file.exists():
             try:

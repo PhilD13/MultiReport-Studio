@@ -20,7 +20,6 @@ logger = logging.getLogger("multireport.hal.live")
 def normalize_serial(serial: str) -> str:
     """Normalizes drive serials, stripping Seagate 20-byte SAS VPD padding."""
     s = (serial or "").strip().upper()
-    # Seagate SAS drives pad with 4 or 5 zeros: e.g. 'ZAD30K7N0000C8193NS4'
     if len(s) == 20:
         if s[8:12] == "0000":
             return s[:8]
@@ -295,6 +294,8 @@ class HostSystemBackend(StorageHardwareBackend):
                 crit_warn = False
                 wear_rem = None
                 scsi_phy_errors = 0
+                helium_lvl: Optional[int] = None
+                cmd_timeouts = 0
 
                 if interface_type == "SATA":
                     ata_table = smart_data.get("ata_smart_attributes", {}).get("table", [])
@@ -305,6 +306,15 @@ class HostSystemBackend(StorageHardwareBackend):
                             reallocated = raw_val
                         elif attr_id == 9:
                             poh = raw_val
+                        elif attr_id in (16, 22):
+                            # Helium Level (Percentage 0-100)
+                            h_val = attr.get("value")
+                            if h_val is not None:
+                                helium_lvl = int(h_val)
+                            elif raw_val > 0:
+                                helium_lvl = int(raw_val)
+                        elif attr_id == 188:
+                            cmd_timeouts = raw_val
                         elif attr_id == 197:
                             pending = raw_val
                         elif attr_id == 198:
@@ -392,6 +402,8 @@ class HostSystemBackend(StorageHardwareBackend):
                         physical_sector_size=phys_bs,
                         scsi_grown_defects=reallocated if is_true_sas else 0,
                         scsi_phy_errors=scsi_phy_errors,
+                        helium_level=helium_lvl,
+                        command_timeouts=cmd_timeouts,
                     )
                 )
         except Exception as e:
@@ -459,7 +471,6 @@ class HostSystemBackend(StorageHardwareBackend):
         except Exception:
             pass
 
-        # Try with explicit SAT pass-through for SATA behind SAS controllers
         try:
             proc = await asyncio.create_subprocess_exec(
                 "smartctl", "-j", "-a", "-d", "sat", device_path,
@@ -473,7 +484,6 @@ class HostSystemBackend(StorageHardwareBackend):
         except Exception:
             pass
 
-        # Explicit SCSI device type fallback
         try:
             proc = await asyncio.create_subprocess_exec(
                 "smartctl", "-j", "-a", "-d", "scsi", device_path,
