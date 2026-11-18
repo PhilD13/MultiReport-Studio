@@ -43,6 +43,42 @@ def log_item(badge: str, label: str, val: str = "", color: str = C_GREEN):
     val_str = f" {C_BOLD}{val}{C_RESET}" if val else ""
     print(f"  {color}[{badge}]{C_RESET} {label}:{val_str}")
 
+def ensure_root_privileges() -> bool:
+    """
+    Verifies elevated privileges. If running as a non-root user, checks for
+    passwordless sudo or interactively prompts for sudo credentials once via 'sudo -v'.
+    """
+    if os.geteuid() == 0:
+        return True  # Running as root (inside Docker or via sudo)
+
+    if not shutil.which("sudo"):
+        print(f"  {C_RED}[!] 'sudo' utility not found and script is not running as root.{C_RESET}")
+        return False
+
+    # 1. Check if passwordless sudo or cached credentials are ready
+    try:
+        check = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=3)
+        if check.returncode == 0:
+            print(f"  {C_GREEN}[✓] Sudo access is ready (passwordless / active session).{C_RESET}\n")
+            return True
+    except Exception:
+        pass
+
+    # 2. Sudo requires authentication: prompt the user once interactively
+    print(f"  {C_YELLOW}[!] Root elevation is required for raw drive inspection (smartctl ioctls).{C_RESET}")
+    print(f"  {C_CYAN}[?] Please enter your sudo password below to continue:{C_RESET}")
+    try:
+        # Connects directly to terminal TTY for password entry
+        auth = subprocess.run(["sudo", "-v"])
+        if auth.returncode == 0:
+            print(f"  {C_GREEN}[✓] Sudo authentication successful.{C_RESET}\n")
+            return True
+        else:
+            print(f"\n  {C_RED}[!] Sudo authentication failed or cancelled.{C_RESET}")
+            return False
+    except Exception as e:
+        print(f"\n  {C_RED}[!] Error invoking sudo: {e}{C_RESET}")
+        return False
 
 def run_cmd(cmd: List[str], timeout: int = 6) -> Tuple[int, str]:
     """Runs a command with timeout. Automatically prepends sudo if run as non-root."""
@@ -337,11 +373,6 @@ def probe_drive_diagnostics(dev_map: Dict[str, Dict[str, Any]]) -> List[Dict[str
     log_section("LAYER 4: Protocol Disambiguation, SCT ERC / TLER & Health")
     drive_records = []
 
-    is_root = os.geteuid() == 0
-    if not is_root:
-        print(f"  {C_YELLOW}[!] Warning: Running without root privileges. If passwordless sudo is not configured,{C_RESET}")
-        print(f"  {C_YELLOW}    smartctl will be rejected by the kernel with 'Permission denied'.{C_RESET}\n")
-
     for name, d_info in dev_map.items():
         dev_path = d_info["dev_path"]
         serial = d_info["serial"]
@@ -510,9 +541,13 @@ def print_master_inventory(slot_map: Dict[str, str], drives: List[Dict[str, Any]
 # =====================================================================
 def main():
     print(f"\n{C_BOLD}{C_GREEN}============================================================================")
-    print(f" Multi-Report Hardware Diagnostics Probe - TrueNAS SCALE & Linux (v4)")
+    print(f" Multi-Report Hardware Diagnostics Probe - TrueNAS SCALE & Linux (v4.1)")
     print(f" Host: {socket.gethostname()} | Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"============================================================================{C_RESET}")
+
+    if not ensure_root_privileges():
+        print(f"\n{C_RED}[!] Exiting: Diagnostic probe requires root or sudo privileges.{C_RESET}\n")
+        sys.exit(1)
 
     dev_map = get_block_device_map()
     ses_data = probe_ses_enclosures(dev_map)
