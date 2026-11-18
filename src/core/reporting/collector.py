@@ -1,3 +1,8 @@
+"""
+src/core/reporting/collector.py
+Aggregates live storage, SMART, chassis, OpenZFS telemetry, and micro-badges into a report snapshot.
+"""
+
 import os
 import re
 import sys
@@ -8,16 +13,15 @@ import asyncio
 import logging
 from pathlib import Path
 from datetime import datetime
-from typing import List, Optional, Tuple, Dict
+from typing import List, Optional, Tuple, Dict, Any
 
-# Ensure project root is in sys.path
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry
 from src.core.smr import SMREngine
 from src.core.chassis import ChassisEngine, ChassisRenderer
-from src.core.selftest import SelfTestCoordinator, SelfTestConfig
 from src.core.reporting.models import (
     StorageReportSnapshot,
     SystemReportMeta,
@@ -76,7 +80,7 @@ class ReportDataCollector:
         elif release_str:
             full_release = release_str.replace("TrueNAS-SCALE-", "")
         else:
-            full_release = "Fangtooth 25.04.2.6"
+            full_release = "Fangtooth 25.04.2"
 
         return os_name, full_release
 
@@ -105,53 +109,83 @@ class ReportDataCollector:
 
     @staticmethod
     def _get_dtd_date() -> str:
-        script_file = Path("/app/legacy/multi_report.sh")
-        if script_file.exists():
-            try:
-                content = script_file.read_text(encoding="utf-8", errors="replace")
-                m = re.search(r'dtd:([0-9]{4}-[0-9]{2}-[0-9]{2})', content)
-                if m:
-                    return m.group(1)
-            except Exception:
-                pass
-        return "2026-09-23"
+        return datetime.now().strftime("%Y-%m-%d")
 
-    async def _get_raw_zpool_status(self) -> Dict[str, str]:
-        """Queries raw zpool status -v text for the technical appendix."""
-        result: Dict[str, str] = {}
+    async def _get_zpool_details(self) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+        """Parses in-flight scrub/resilver progress and ashift for each pool."""
+        details: Dict[str, Dict[str, Any]] = {}
+        raw_trees: Dict[str, str] = {}
+
         try:
             proc = await asyncio.create_subprocess_exec(
-                "zpool", "status", "-v",
+                "zpool", "status", "-p",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
             stdout, _ = await proc.communicate()
             text = stdout.decode("utf-8", errors="replace")
 
-            # Split by pool blocks
-            current_pool = "All Pools"
+            current_pool = ""
             current_lines = []
             for line in text.splitlines():
                 if line.strip().startswith("pool:"):
-                    if current_lines:
-                        result[current_pool] = "\n".join(current_lines)
+                    if current_pool and current_lines:
+                        raw_trees[current_pool] = "\n".join(current_lines)
                     current_pool = line.split(":", 1)[1].strip()
                     current_lines = [line]
+                    details[current_pool] = {
+                        "is_scan_active": False,
+                        "scan_type": "NONE",
+                        "scan_pct": 0.0,
+                        "scan_rate": "—",
+                        "scan_eta": "—",
+                    }
                 else:
                     current_lines.append(line)
-            if current_lines:
-                result[current_pool] = "\n".join(current_lines)
-        except Exception:
-            pass
-        return result
+                    if current_pool and "scan:" in line:
+                        if "in progress" in line:
+                            s_type = "RESILVER" if "resilver" in line.lower() else "SCRUB"
+                            pct_m = re.search(r'([0-9\.]+)%\s*done', line)
+                            rate_m = re.search(r'([0-9\.]+[KMGTP]?B/s)', line)
+                            eta_m = re.search(r'([0-9]+h[0-9]+m|[0-9]+m)\s*to go', line)
+                            details[current_pool].update(
+                                is_scan_active=True,
+                                scan_type=s_type,
+                                scan_pct=float(pct_m.group(1)) if pct_m else 0.0,
+                                scan_rate=rate_m.group(1) if rate_m else "—",
+                                scan_eta=eta_m.group(1) if eta_m else "—",
+                            )
+
+            if current_pool and current_lines:
+                raw_trees[current_pool] = "\n".join(current_lines)
+
+            # Query ashift values
+            ashift_proc = await asyncio.create_subprocess_exec(
+                "zpool", "get", "-Hp", "ashift",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            a_out, _ = await ashift_proc.communicate()
+            for a_line in a_out.decode("utf-8").splitlines():
+                parts = a_line.split()
+                if len(parts) >= 3 and parts[0] in details:
+                    try:
+                        details[parts[0]]["ashift"] = int(parts[2])
+                    except ValueError:
+                        pass
+
+        except Exception as e:
+            logger.debug(f"Could not scrape detailed zpool scan status: {e}")
+
+        return details, raw_trees
 
     async def collect_snapshot(self) -> StorageReportSnapshot:
         t_start = time.time()
         config = self.config_mgr.config
-        g_hdd_cfg = config.global_drive_settings.hdd
 
         disks: List[DiskTelemetry] = await self.hal.get_disks()
         pools: List[PoolTelemetry] = await self.hal.get_zpools()
+        pool_details, raw_zpool_trees = await self._get_zpool_details()
 
         highest_alert = AlertLevel.OK
 
@@ -170,6 +204,17 @@ class ReportDataCollector:
             is_healthy = p.health == "ONLINE" and (p.read_errors == 0 and p.write_errors == 0 and p.checksum_errors == 0)
             pool_status_alert = AlertLevel.OK if is_healthy else (AlertLevel.CRIT if p.health in ("DEGRADED", "FAULTED") else AlertLevel.WARN)
 
+            det = pool_details.get(p.name, {})
+            p_ashift = det.get("ashift")
+
+            # Check for ashift=9 mismatch on 4Kn physical sector drives
+            ashift_mismatch = False
+            if p_ashift == 9:
+                for d in disks:
+                    if d.pool == p.name and d.physical_sector_size == 4096:
+                        ashift_mismatch = True
+                        break
+
             item = PoolReportItem(
                 name=p.name,
                 status=MetricValue.create(p.health, p.health, pool_status_alert),
@@ -184,7 +229,14 @@ class ReportDataCollector:
                 last_scrub_age_days=self.evaluator.evaluate_scrub_age(p.last_scrub_age_days),
                 last_scrub_date=f"{p.last_scrub_age_days}d ago",
                 scrub_repaired_bytes=MetricValue.create(p.scrub_repaired_bytes, f"{round(p.scrub_repaired_bytes/(1024**2), 1)} MB"),
-                scrub_errors=self.evaluator.evaluate_pool_errors(p.scrub_errors)
+                scrub_errors=self.evaluator.evaluate_pool_errors(p.scrub_errors),
+                is_scan_active=det.get("is_scan_active", False),
+                scan_type=det.get("scan_type", "NONE"),
+                scan_progress_percent=det.get("scan_pct", 0.0),
+                scan_rate_human=det.get("scan_rate", "—"),
+                scan_eta_human=det.get("scan_eta", "—"),
+                ashift=p_ashift,
+                ashift_mismatch=ashift_mismatch,
             )
 
             track_alert(item.status)
@@ -205,14 +257,11 @@ class ReportDataCollector:
         flagged_smart_appendix: Dict[str, str] = {}
 
         for d in disks:
-            # SMR vs CMR vs Flash
-            if d.drive_type in ("SSD", "NVME"):
-                tech = "FLASH"
-            else:
-                smr_res = SMREngine.check_model(d.model, dev_name=d.name, serial_str=d.serial)
-                tech = "SMR (RISK)" if smr_res.is_smr else "CMR"
+            is_flash = d.drive_type in ("SSD", "NVME")
+            smr_res = SMREngine.check_model(d.model, dev_name=d.name, serial_str=d.serial)
+            is_smr = not is_flash and smr_res.is_smr
+            tech_str = "FLASH" if is_flash else ("SMR (RISK)" if is_smr else "CMR")
 
-            # Check custom offset for reallocated sectors
             offset = 0
             if d.serial in config.custom_drives:
                 offset = config.custom_drives[d.serial].reallocated_sectors_offset
@@ -231,6 +280,7 @@ class ReportDataCollector:
             uncorr_m = self.evaluator.evaluate_uncorrectable(d.offline_uncorrectable)
             udma_m = self.evaluator.evaluate_udma_crc(d.udma_crc_errors)
             wear_m = self.evaluator.evaluate_wear_level(d.wear_level_remaining)
+            tler_m = self.evaluator.evaluate_tler(d.tler_status, d.is_standby)
             test_age_m = self.evaluator.eval_threshold(d.last_test_age_days, 3, 7)
             test_age_metric = MetricValue.create(d.last_test_age_days, f"{d.last_test_age_days}d", test_age_m)
 
@@ -240,13 +290,20 @@ class ReportDataCollector:
                 media_err_metric = MetricValue.create(d.media_errors or 0, str(d.media_errors or 0), m_stat)
                 track_alert(media_err_metric)
 
+            p_match = next((p for p in pool_items if p.name == d.pool), None)
+            d_ashift_mismatch = bool(p_match and p_match.ashift_mismatch and d.physical_sector_size == 4096)
+
+            # Build Exception-Driven Micro-Badges
+            badges = self.evaluator.build_micro_badges(d, is_smr, d_ashift_mismatch)
+
             drive_item = DriveReportItem(
                 device=d.name,
                 serial=d.serial,
                 model=d.model,
                 capacity=d.capacity_human,
                 drive_type=d.drive_type,
-                tech=tech,
+                interface_type=d.interface_type,
+                tech=tech_str,
                 rpm="7200" if d.drive_type == "HDD" else "—",
                 smart_status=MetricValue.create(d.smart_status, d.smart_status, smart_alert),
                 temp=temp_metric,
@@ -259,19 +316,26 @@ class ReportDataCollector:
                 media_errors=media_err_metric,
                 last_test_age_days=test_age_metric,
                 assigned_pool=d.pool or "No Pool",
+                tler=tler_m,
+                link_speed=d.link_speed_current or "—",
+                is_link_degraded=d.is_link_degraded,
+                sector_format="4Kn" if d.logical_sector_size == 4096 else ("512e" if d.physical_sector_size == 4096 else "512n"),
+                is_standby=d.is_standby,
+                micro_badges=badges,
+                scsi_grown_defects=d.scsi_grown_defects,
+                scsi_phy_errors=d.scsi_phy_errors,
             )
 
-            # Track alerts
             track_alert(drive_item.smart_status)
             track_alert(drive_item.temp)
             track_alert(drive_item.realloc_sectors)
             track_alert(drive_item.pending_sectors)
             track_alert(drive_item.uncorrectable)
             track_alert(drive_item.udma_crc)
+            track_alert(drive_item.tler)
             if wear_m:
                 track_alert(wear_m)
 
-            # Check if this drive has any warning or critical errors
             has_issues = (
                 drive_item.smart_status.status != AlertLevel.OK or
                 drive_item.realloc_sectors.status != AlertLevel.OK or
@@ -279,21 +343,21 @@ class ReportDataCollector:
                 drive_item.uncorrectable.status != AlertLevel.OK or
                 drive_item.udma_crc.status != AlertLevel.OK or
                 drive_item.temp.status != AlertLevel.OK or
-                drive_item.tech == "SMR (RISK)"
+                is_smr
             )
 
-            # If drive has issues, build a mock or live SMART attribute excerpt for the appendix
             if has_issues:
                 excerpt = (
-                    f"=== SMART Attributes & Diagnostics for /dev/{d.name} ({d.model} - {d.serial}) ===\n"
+                    f"=== S.M.A.R.T. Diagnostics for /dev/{d.name} ({d.model} - {d.serial}) ===\n"
                     f"Overall Health: {d.smart_status}\n"
+                    f"Protocol: {d.interface_type} | Tech: {tech_str}\n"
+                    f"TLER / Recovery Limit: {d.tler_status}\n"
                     f"Current Temperature: {d.temperature_c}°C\n"
-                    f"Reallocated Sectors: {d.reallocated_sectors} (Raw)\n"
-                    f"Current Pending Sectors: {d.current_pending_sectors} (Raw)\n"
-                    f"Offline Uncorrectable: {d.offline_uncorrectable} (Raw)\n"
-                    f"UltraDMA CRC Errors: {d.udma_crc_errors} (Raw)\n"
+                    f"Reallocated Sectors: {d.reallocated_sectors}\n"
+                    f"Current Pending Sectors: {d.current_pending_sectors}\n"
+                    f"Offline Uncorrectable: {d.offline_uncorrectable}\n"
+                    f"UltraDMA CRC Errors: {d.udma_crc_errors}\n"
                     f"Power-On Hours: {d.power_on_hours} hrs\n"
-                    f"Firmware Diagnostic Status: ATTENTION REQUIRED\n"
                 )
                 flagged_smart_appendix[f"/dev/{d.name} ({d.serial})"] = excerpt
 
@@ -309,33 +373,50 @@ class ReportDataCollector:
         # -------------------------------------------------------------
         checklist: List[str] = []
 
-        # SMR Check status
+        # SMR Audit
         smr_count = sum(1 for d in hdds if d.tech == "SMR (RISK)")
         if smr_count > 0:
-            checklist.append(f"[!] SMR Drive Warning: {smr_count} SMR drive(s) detected in array (High risk during ZFS resilver).")
+            checklist.append(f"[!] SMR Warning: {smr_count} SMR drive(s) detected in storage array (High risk during ZFS resilver).")
         else:
-            checklist.append("[✓] SMR Checking: Complete — No SMR drive models detected (All conventional CMR/Flash).")
+            checklist.append("[✓] SMR Audit: Complete — Zero SMR drives detected (All conventional CMR/Flash).")
 
-        # ZFS Scrub / Resilver check
-        scrubbing = any("SCRUB" in p.health or "RESILVER" in p.health for p in pools)
-        if scrubbing:
-            checklist.append("[!] ZFS Activity: A pool scrub or resilver is currently in progress.")
+        # TLER Audit
+        tler_disabled_cnt = sum(1 for d in hdds if d.tler.display == "DISABLED")
+        if tler_disabled_cnt > 0:
+            checklist.append(f"[!] TLER/ERC Warning: {tler_disabled_cnt} SATA drive(s) have Error Recovery Control DISABLED (Infinite recovery loop hazard).")
+        else:
+            checklist.append("[✓] TLER/ERC Audit: Complete — All supported drives have active error recovery limits.")
+
+        # ZFS Resilver / Scrub status
+        active_scans = [p for p in pool_items if p.is_scan_active]
+        if active_scans:
+            for sc in active_scans:
+                checklist.append(f"[⚡] ZFS Activity: {sc.scan_type} in progress on pool '{sc.name}' ({sc.scan_progress_percent}% done, {sc.scan_rate_human}, ETA: {sc.scan_eta_human}).")
         else:
             checklist.append("[✓] ZFS Activity: No active scrubs or resilvering operations in progress.")
 
-        # S.M.A.R.T. Testing Schedule Checklist
-        st_cfg = config.smart_selftest
-        checklist.append(f"[✓] S.M.A.R.T. Self-Test Engine: Enabled — Short Mode {st_cfg.short_test_mode}, Long Mode {st_cfg.long_test_mode} (Stagger: {st_cfg.long_delay_between_drives}s).")
-        checklist.append(f"[✓] All {len(disks)} attached drives have S.M.A.R.T. monitoring enabled.")
+        # ARC Telemetry
+        arc_file = Path("/proc/spl/kstat/zfs/arcstats")
+        if arc_file.exists():
+            try:
+                stats = {}
+                for line in arc_file.read_text().splitlines():
+                    parts = line.split()
+                    if len(parts) >= 3 and parts[2].isdigit():
+                        stats[parts[0]] = int(parts[2])
+                size_gb = round(stats.get("size", 0) / (1024**3), 1)
+                hits = stats.get("hits", 0)
+                misses = stats.get("misses", 0)
+                hr = round(hits / (hits + misses) * 100, 1) if (hits + misses) > 0 else 100.0
+                checklist.append(f"[✓] OpenZFS ARC Cache: {size_gb} GiB active | Hit Ratio: {hr}%")
+            except Exception:
+                pass
 
-        raw_zpools = await self._get_raw_zpool_status()
-        if not raw_zpools:
-            # Fallback simulator or mock text
+        if not raw_zpool_trees:
             for item in pool_items:
-                raw_zpools[item.name] = (
+                raw_zpool_trees[item.name] = (
                     f"  pool: {item.name}\n"
                     f" state: {item.status.display}\n"
-                    f"  scan: scrub repaired {item.scrub_repaired_bytes.display} in 04:12:30 with {item.scrub_errors.display} errors\n"
                     f"config:\n"
                     f"    NAME          STATE     READ WRITE CKSUM\n"
                     f"    {item.name:<12}  {item.status.display:<8}     {item.read_errors.display:>4} {item.write_errors.display:>5} {item.cksum_errors.display:>5}\n"
@@ -344,12 +425,12 @@ class ReportDataCollector:
 
         appendix = DiagnosticAppendix(
             checklist_items=checklist,
-            zpool_status_raw=raw_zpools,
+            zpool_status_raw=raw_zpool_trees,
             flagged_drives_smart=flagged_smart_appendix
         )
 
         # -------------------------------------------------------------
-        # 4. CHASSIS VISUALIZATION & SYSTEM METADATA
+        # 4. CHASSIS VISUALIZATION & METADATA
         # -------------------------------------------------------------
         self.chassis_engine.enrich_with_telemetry(disks, pools)
         chassis_html = ChassisRenderer.render_email_table(self.chassis_engine.config)
@@ -366,7 +447,7 @@ class ReportDataCollector:
         meta = SystemReportMeta(
             hostname=hostname,
             app_name="Multi-Report",
-            app_version="v4.5.0",
+            app_version="v5.0.0",
             dtd_date=self._get_dtd_date(),
             os_name=os_name,
             os_release=os_rel,
@@ -380,7 +461,6 @@ class ReportDataCollector:
             email_subject=subject
         )
 
-        # Derive column visibility from master_config.json
         col_vis = ColumnVisibilityConfig(
             show_rpm=True,
             show_poh=True,
@@ -401,25 +481,3 @@ class ReportDataCollector:
             chassis_html=chassis_html,
             appendix=appendix
         )
-
-
-# Standalone verification runner
-if __name__ == "__main__":
-    from src.hal.simulator import SimulatorBackend
-
-    async def test_collector():
-        print("Testing ReportDataCollector with Diagnostic Appendix...")
-        cfg_mgr = ConfigManager()
-        hal = SimulatorBackend()
-
-        collector = ReportDataCollector(cfg_mgr, hal)
-        snapshot = await collector.collect_snapshot()
-
-        print(f"  [✓] Host Header: {snapshot.meta.hostname} — Storage Status Report")
-        print(f"  [✓] Appendix Checklist Items: {len(snapshot.appendix.checklist_items)}")
-        for item in snapshot.appendix.checklist_items:
-            print(f"      {item}")
-        print(f"  [✓] ZFS Raw Pools: {list(snapshot.appendix.zpool_status_raw.keys())}")
-        print(f"  [✓] Flagged Drives for Detailed SMART: {list(snapshot.appendix.flagged_drives_smart.keys())}")
-
-    asyncio.run(test_collector())

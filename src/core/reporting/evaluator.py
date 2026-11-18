@@ -1,14 +1,20 @@
-import logging
-from typing import Optional
+"""
+src/core/reporting/evaluator.py
+Evaluates raw hardware metrics against MasterConfig thresholds and generates micro-badges.
+"""
 
-from src.core.reporting.models import AlertLevel, MetricValue
-from src.config.models import MasterConfig, ThresholdMetric
+import logging
+from typing import Optional, List
+
+from src.core.reporting.models import AlertLevel, MetricValue, MicroBadge
+from src.config.models import MasterConfig
+from src.hal.base import DiskTelemetry
 
 logger = logging.getLogger("multireport.reporting.evaluator")
 
 
 class ThresholdEvaluator:
-    """Evaluates raw metrics against MasterConfig setpoints to assign alert levels."""
+    """Evaluates raw metrics against MasterConfig setpoints to assign alert levels and micro-badges."""
 
     def __init__(self, config: MasterConfig):
         self.config = config
@@ -20,10 +26,6 @@ class ThresholdEvaluator:
         crit: Optional[float],
         lower_is_worse: bool = False
     ) -> AlertLevel:
-        """
-        Evaluates a numeric value against warning and critical setpoints.
-        lower_is_worse=True is used for metrics where lower numbers are dangerous (e.g. Helium level, Wear level).
-        """
         if val is None:
             return AlertLevel.OK
 
@@ -42,7 +44,7 @@ class ThresholdEvaluator:
 
     def evaluate_pool_used(self, used_pct: float) -> MetricValue:
         warn = self.config.zpool_settings.used_warn_percent
-        crit = 90.0  # Default standard critical ceiling
+        crit = 90.0
         status = self.eval_threshold(used_pct, warn, crit)
         return MetricValue.create(val=used_pct, display=f"{used_pct:.1f}%", status=status)
 
@@ -84,17 +86,14 @@ class ThresholdEvaluator:
         if val == 0:
             return MetricValue.create(val=0, display="0", status=AlertLevel.OK)
 
-        # Case 1: Count has increased beyond the acknowledged baseline (CRITICAL)
         if net_increase > (g.sectors_warn or 0):
             display = f"{val} (+{net_increase})" if offset > 0 else str(val)
             return MetricValue.create(val=net_increase, display=display, status=AlertLevel.CRIT)
 
-        # Case 2: Sectors exist, but are 100% acknowledged by offset (AMBER OVERRIDE)
         if offset >= val:
             display = f"{val} [Ack]"
             return MetricValue.create(val=0, display=display, status=AlertLevel.OVERRIDE)
 
-        # Case 3: Within warning limits
         status = self.eval_threshold(net_increase, g.sectors_warn or 1, g.sectors_crit or 10)
         return MetricValue.create(val=net_increase, display=f"{val} ({net_increase})", status=status)
 
@@ -120,6 +119,61 @@ class ThresholdEvaluator:
         status = self.eval_threshold(remaining_pct, g.wear_level_warn or 30, g.wear_level_crit or 5, lower_is_worse=True)
         return MetricValue.create(val=remaining_pct, display=f"{remaining_pct}%", status=status)
 
+    def evaluate_tler(self, tler_status: str, is_standby: bool) -> MetricValue:
+        """Evaluates TLER / ERC status against policy rules."""
+        if is_standby:
+            return MetricValue.create(val=0, display="STANDBY", status=AlertLevel.OK)
+
+        tler_upper = tler_status.upper()
+        if "ACTIVE" in tler_upper or "SAS" in tler_upper:
+            return MetricValue.create(val=7.0, display=tler_status, status=AlertLevel.OK)
+        elif "DISABLED" in tler_upper:
+            stat = AlertLevel.WARN if self.config.tler.alert_on_disabled else AlertLevel.OK
+            return MetricValue.create(val=0.0, display="DISABLED", status=stat)
+        elif "UNSUPPORTED" in tler_upper:
+            return MetricValue.create(val=-1.0, display="UNSUPPORTED", status=AlertLevel.OK)
+
+        return MetricValue.create(val=-1.0, display=tler_status, status=AlertLevel.OK)
+
+    def build_micro_badges(self, disk: DiskTelemetry, is_smr: bool, pool_ashift_mismatch: bool) -> List[MicroBadge]:
+        """Constructs exception-driven micro-badges for dynamic inline pill rendering."""
+        badges: List[MicroBadge] = []
+
+        # 1. SMR Hazard Warning
+        if is_smr:
+            badges.append(MicroBadge(text="SMR RISK", severity="crit", tooltip="Shingled Magnetic Recording drive in ZFS pool (Resilver hazard)"))
+
+        # 2. Spindown Standby Flag
+        if disk.is_standby:
+            badges.append(MicroBadge(text="STANDBY", severity="info", tooltip="Drive is in low-power idle standby"))
+
+        # 3. TLER Disabled Alert
+        if "DISABLED" in disk.tler_status.upper() and self.config.tler.alert_on_disabled:
+            badges.append(MicroBadge(text="TLER: OFF", severity="warn", tooltip="Error Recovery Control is disabled (infinite retry loop hazard)"))
+
+        # 4. Helium Level Alert
+        if disk.helium_level is not None and disk.helium_level < 90:
+            sev = "crit" if disk.helium_level < 80 else "warn"
+            badges.append(MicroBadge(text=f"Helium: {disk.helium_level}%", severity=sev, tooltip="Hermetic seal integrity is dropping"))
+
+        # 5. Command Timeout Alert (Attribute 188)
+        if disk.command_timeouts > 0:
+            badges.append(MicroBadge(text=f"Timeouts: {disk.command_timeouts}", severity="warn", tooltip="Drive command timeout events detected"))
+
+        # 6. SAS PHY Errors (Log Page 0x18)
+        if disk.scsi_phy_errors > 0:
+            badges.append(MicroBadge(text=f"PHY Errors: {disk.scsi_phy_errors}", severity="warn", tooltip="SAS physical link synchronization or disparity errors"))
+
+        # 7. Degraded Link Speed
+        if disk.is_link_degraded and disk.link_speed_current:
+            badges.append(MicroBadge(text=f"Link: {disk.link_speed_current}", severity="warn", tooltip=f"Link speed degraded below maximum capable ({disk.link_speed_max})"))
+
+        # 8. ashift Mismatch Warning
+        if pool_ashift_mismatch:
+            badges.append(MicroBadge(text="ashift=9 Mismatch", severity="warn", tooltip="Drive has 4Kn physical sectors but pool is using ashift=9 (Write amplification)"))
+
+        return badges
+
     def generate_subject_line(self, highest_alert: AlertLevel, hostname: str) -> str:
         notif = self.config.notifications
         if highest_alert == AlertLevel.CRIT:
@@ -129,7 +183,6 @@ class ThresholdEvaluator:
         else:
             raw = notif.subject_normal or "SMART Testing Results for {hostname} - All is Good"
 
-        # Dynamically inject the active server hostname
         subject = raw.replace("{hostname}", hostname)
         if hostname.lower() != "neo":
             subject = subject.replace("for neo", f"for {hostname}").replace("neo —", f"{hostname} —")

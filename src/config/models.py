@@ -1,3 +1,8 @@
+"""
+src/config/models.py
+Pydantic data models for configuration schemas, thresholds, and notifications.
+"""
+
 from typing import Dict, List, Optional
 from pydantic import BaseModel, Field
 
@@ -33,9 +38,9 @@ class NotificationConfig(BaseModel):
     alert_on_warning_error: bool = True
     alert_on_critical_error: bool = True
     email_on_alarm_only: bool = False
-    subject_critical: str = "*CRITICAL ERROR* SMART Testing Results for neo *CRITICAL ERROR*"
-    subject_warning: str = "*WARNING* SMART Testing Results for neo *WARNING*"
-    subject_normal: str = "SMART Testing Results for neo - All is Good"
+    subject_critical: str = "*CRITICAL ERROR* SMART Testing Results for {hostname} *CRITICAL ERROR*"
+    subject_warning: str = "*WARNING* SMART Testing Results for {hostname} *WARNING*"
+    subject_normal: str = "SMART Testing Results for {hostname} - All is Good"
 
 
 class ThresholdMetric(BaseModel):
@@ -138,6 +143,16 @@ class SmartSelftestConfig(BaseModel):
     long_days_of_week: str = "1,2,3,4,5,6"
 
 
+class TLERConfig(BaseModel):
+    auto_enforce_enabled: bool = False
+    enforce_on_boot: bool = True
+    enforce_on_schedule: bool = True
+    read_timeout_seconds: float = 7.0
+    write_timeout_seconds: float = 7.0
+    skip_standby_drives: bool = True
+    alert_on_disabled: bool = True
+
+
 class AddonsConfig(BaseModel):
     smr_enable: bool = True
     smr_update: bool = False
@@ -149,7 +164,7 @@ class AddonsConfig(BaseModel):
 
 
 class MasterConfig(BaseModel):
-    version: str = "4.0.0"
+    version: str = "5.0.0"
     system: SystemConfig = Field(default_factory=SystemConfig)
     notifications: NotificationConfig = Field(default_factory=NotificationConfig)
     zpool_settings: ZpoolSettings = Field(default_factory=ZpoolSettings)
@@ -157,4 +172,5 @@ class MasterConfig(BaseModel):
     custom_drives: Dict[str, CustomDriveOverride] = Field(default_factory=dict)
     raw_custom_drives_list: str = ""
     smart_selftest: SmartSelftestConfig = Field(default_factory=SmartSelftestConfig)
+    tler: TLERConfig = Field(default_factory=TLERConfig)
     addons: AddonsConfig = Field(default_factory=AddonsConfig)
