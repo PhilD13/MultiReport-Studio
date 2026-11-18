@@ -1,3 +1,9 @@
+"""
+src/hal/base.py
+Hardware Abstraction Layer data contracts and base backend classes.
+Defines telemetry schemas for physical disks, vdevs, and ZFS storage pools.
+"""
+
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel
@@ -6,8 +12,8 @@ from pydantic import BaseModel
 class DiskTelemetry(BaseModel):
     name: str              # e.g. sda, nvme0n1
     device_path: str       # e.g. /dev/sda
-    serial: str            # e.g. 2F4920060284
-    model: str             # e.g. ST8000NM0045
+    serial: str            # e.g. 2F4920060284, ZA1JPHVQ
+    model: str             # e.g. ST8000NM0045, SSDSC2BB800G7R
     drive_type: str        # HDD, SSD, NVME
     interface_type: str = "SATA"  # SAS, SATA, NVME, USB
     pool: str = ""         # Active ZFS pool (e.g. "Pool1", "boot-pool")
@@ -24,6 +30,19 @@ class DiskTelemetry(BaseModel):
     media_errors: Optional[int] = None
     last_test_age_days: int = 0
     critical_warning: bool = False
+
+    # Extended Diagnostic & Protocol Telemetry
+    is_standby: bool = False
+    tler_status: str = "N/A"
+    tler_read_seconds: Optional[float] = None
+    tler_write_seconds: Optional[float] = None
+    logical_sector_size: int = 512
+    physical_sector_size: int = 512
+    link_speed_current: Optional[str] = None
+    link_speed_max: Optional[str] = None
+    is_link_degraded: bool = False
+    scsi_grown_defects: int = 0
+    scsi_phy_errors: int = 0
 
 
 class VdevNode(BaseModel):

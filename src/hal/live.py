@@ -9,6 +9,7 @@ import logging
 import asyncio
 import shutil
 import os
+import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry, VdevNode
@@ -19,10 +20,12 @@ logger = logging.getLogger("multireport.hal.live")
 def normalize_serial(serial: str) -> str:
     """Normalizes drive serials, stripping Seagate 20-byte SAS VPD padding."""
     s = (serial or "").strip().upper()
-    # Seagate SAS drives frequently return 20 chars in SCSI VPD 0x80: e.g. 'ZAD32BW00000C730KZK3'
-    # where the first 8 characters ('ZAD32BW0') are the true unit serial number.
-    if len(s) == 20 and s[8:13] == "00000":
-        return s[:8]
+    # Seagate SAS drives pad with 4 or 5 zeros: e.g. 'ZAD30K7N0000C8193NS4'
+    if len(s) == 20:
+        if s[8:12] == "0000":
+            return s[:8]
+        if s[8:13] == "00000":
+            return s[:8]
     return s
 
 
@@ -105,6 +108,33 @@ class HostSystemBackend(StorageHardwareBackend):
 
         return mapping
 
+    @staticmethod
+    def _resolve_serial(dev_name: str, smart_serial: str, raw_lsblk: str) -> str:
+        """Multi-tier authoritative serial resolution."""
+        if smart_serial:
+            return normalize_serial(smart_serial)
+
+        vpd_sn = _read_scsi_vpd_page80(dev_name)
+        if vpd_sn:
+            return vpd_sn
+
+        for sf in (
+            Path(f"/sys/block/{dev_name}/device/serial"),
+            Path(f"/sys/block/{dev_name}/device/device/serial"),
+        ):
+            if sf.exists():
+                try:
+                    val = sf.read_text(encoding="utf-8", errors="replace").strip()
+                    if val:
+                        return normalize_serial(val)
+                except Exception:
+                    pass
+
+        if raw_lsblk and raw_lsblk.upper() != "UNKNOWN_SERIAL":
+            return normalize_serial(raw_lsblk)
+
+        return "UNKNOWN_SERIAL"
+
     async def get_disks(self) -> List[DiskTelemetry]:
         disks: List[DiskTelemetry] = []
         pool_map = await self._get_disk_pool_map()
@@ -135,48 +165,32 @@ class HostSystemBackend(StorageHardwareBackend):
                 is_rotational = dev.get("rota", True)
                 transport = (dev.get("tran") or "").lower()
 
+                # Check Spindown / Standby State (-n standby,q)
+                is_standby = False
+                try:
+                    chk_proc = await asyncio.create_subprocess_exec(
+                        "smartctl", "-n", "standby,q", "-i", path,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE
+                    )
+                    await chk_proc.wait()
+                    is_standby = bool(chk_proc.returncode & 2)
+                except Exception:
+                    pass
+
                 assigned_pool = pool_map.get(name, "")
 
                 # Detailed smartctl JSON query
-                smart_data = await self.get_raw_smart(path)
+                smart_data = await self.get_raw_smart(path) if not is_standby else {}
                 smart_passed = smart_data.get("smart_status", {}).get("passed", True)
                 temp = smart_data.get("temperature", {}).get("current", 0)
 
                 # -------------------------------------------------------------
-                # 1. AUTHORITATIVE SERIAL & MODEL RESOLUTION (SAS, SATA, NVMe)
+                # 1. AUTHORITATIVE SERIAL & MODEL RESOLUTION
                 # -------------------------------------------------------------
-                serial = ""
-                # Priority 1: smartctl serial_number
                 smart_serial = (smart_data.get("serial_number") or "").strip()
-                if smart_serial:
-                    serial = normalize_serial(smart_serial)
+                serial = self._resolve_serial(name, smart_serial, raw_lsblk_serial)
 
-                # Priority 2: Kernel SCSI VPD page 0x80 direct binary read
-                if not serial or serial.upper() == "UNKNOWN_SERIAL":
-                    vpd_sn = _read_scsi_vpd_page80(name)
-                    if vpd_sn:
-                        serial = vpd_sn
-
-                # Priority 3: sysfs serial attribute
-                if not serial or serial.upper() == "UNKNOWN_SERIAL":
-                    for sf in (Path(f"/sys/block/{name}/device/serial"), Path(f"/sys/block/{name}/device/device/serial")):
-                        if sf.exists():
-                            try:
-                                s_val = sf.read_text(encoding="utf-8", errors="replace").strip()
-                                if s_val:
-                                    serial = normalize_serial(s_val)
-                                    break
-                            except Exception:
-                                pass
-
-                # Priority 4: lsblk serial
-                if not serial and raw_lsblk_serial and raw_lsblk_serial.upper() != "UNKNOWN_SERIAL":
-                    serial = normalize_serial(raw_lsblk_serial)
-
-                if not serial:
-                    serial = "UNKNOWN_SERIAL"
-
-                # Authoritative model resolution
                 smart_model = (
                     smart_data.get("model_name")
                     or smart_data.get("scsi_model_name")
@@ -187,23 +201,31 @@ class HostSystemBackend(StorageHardwareBackend):
                 elif not model:
                     model = "Generic Device"
 
-                reallocated = 0
-                pending = 0
-                uncorrectable = 0
-                udma_crc = 0
-                media_err = 0
-                poh = 0
-                crit_warn = False
-                wear_rem = None
+                # -------------------------------------------------------------
+                # 2. PROTOCOL DISAMBIGUATION (SATA vs TRUE SAS vs NVME)
+                # -------------------------------------------------------------
+                sys_vendor = ""
+                v_file = Path(f"/sys/block/{name}/device/vendor")
+                if v_file.exists():
+                    try:
+                        sys_vendor = v_file.read_text(encoding="utf-8", errors="replace").strip().upper()
+                    except Exception:
+                        pass
 
-                # Detect SCSI / SAS protocol vs ATA vs NVMe
-                protocol = smart_data.get("device", {}).get("protocol", "").upper()
-                is_scsi = (protocol == "SCSI" or transport == "sas")
+                has_ata_indicators = (
+                    sys_vendor == "ATA"
+                    or "ata_version" in smart_data
+                    or "sata_version" in smart_data
+                )
+                is_true_sas = (
+                    (transport == "sas" or sys_vendor in ("SEAGATE", "HGST", "TOSHIBA", "WDC"))
+                    and not has_ata_indicators
+                )
 
                 if "nvme" in name or transport == "nvme":
                     drive_type = "NVME"
                     interface_type = "NVME"
-                elif is_scsi:
+                elif is_true_sas:
                     drive_type = "HDD" if is_rotational else "SSD"
                     interface_type = "SAS"
                 elif transport == "usb":
@@ -213,10 +235,68 @@ class HostSystemBackend(StorageHardwareBackend):
                     drive_type = "HDD" if is_rotational else "SSD"
                     interface_type = "SATA"
 
-                # ---------------------------------------------------------
-                # 2. ATA / SATA Specific Attributes
-                # ---------------------------------------------------------
-                if not is_scsi and interface_type != "NVME":
+                # -------------------------------------------------------------
+                # 3. TLER / SCT ERROR RECOVERY LIMIT PROBING
+                # -------------------------------------------------------------
+                tler_disp = "N/A"
+                tler_r, tler_w = None, None
+
+                if interface_type == "SATA" and not is_standby:
+                    for p_args in (["-d", "sat", "-l", "scterc"], ["-d", "sat,12", "-l", "scterc"], ["-l", "scterc"]):
+                        try:
+                            p_proc = await asyncio.create_subprocess_exec(
+                                "smartctl", *p_args, path,
+                                stdout=asyncio.subprocess.PIPE,
+                                stderr=asyncio.subprocess.PIPE
+                            )
+                            p_out, _ = await p_proc.communicate()
+                            out_s = p_out.decode("utf-8", errors="replace")
+                            if "Read:" in out_s:
+                                m_r = re.search(r'Read:\s*(\d+)', out_s)
+                                m_w = re.search(r'Write:\s*(\d+)', out_s)
+                                if m_r and m_w:
+                                    tler_r = float(m_r.group(1)) / 10.0
+                                    tler_w = float(m_w.group(1)) / 10.0
+                                    if tler_r > 0 or tler_w > 0:
+                                        tler_disp = f"ACTIVE ({tler_r}s R / {tler_w}s W)"
+                                    else:
+                                        tler_disp = "DISABLED"
+                                    break
+                        except Exception:
+                            pass
+                    if tler_disp == "N/A":
+                        tler_disp = "UNSUPPORTED"
+                elif interface_type == "SAS":
+                    tler_disp = "SAS (Default FW Recovery)"
+
+                # -------------------------------------------------------------
+                # 4. PHYSICAL & LOGICAL SECTOR SIZING
+                # -------------------------------------------------------------
+                log_bs = 512
+                phys_bs = 512
+                try:
+                    q_p = Path(f"/sys/block/{name}/queue")
+                    if (q_p / "logical_block_size").exists():
+                        log_bs = int((q_p / "logical_block_size").read_text().strip())
+                    if (q_p / "physical_block_size").exists():
+                        phys_bs = int((q_p / "physical_block_size").read_text().strip())
+                except Exception:
+                    pass
+
+                # -------------------------------------------------------------
+                # 5. DIAGNOSTIC REGISTERS & LOG COUNTERS
+                # -------------------------------------------------------------
+                reallocated = 0
+                pending = 0
+                uncorrectable = 0
+                udma_crc = 0
+                media_err = 0
+                poh = 0
+                crit_warn = False
+                wear_rem = None
+                scsi_phy_errors = 0
+
+                if interface_type == "SATA":
                     ata_table = smart_data.get("ata_smart_attributes", {}).get("table", [])
                     for attr in ata_table:
                         attr_id = attr.get("id")
@@ -234,10 +314,7 @@ class HostSystemBackend(StorageHardwareBackend):
                         elif attr_id in (177, 231, 233):
                             wear_rem = attr.get("value", 100)
 
-                # ---------------------------------------------------------
-                # 3. SAS / SCSI Log Page Telemetry (Seagate Enterprise SAS)
-                # ---------------------------------------------------------
-                elif is_scsi:
+                elif interface_type == "SAS":
                     scsi_defects = smart_data.get("scsi_grown_defect_list")
                     if scsi_defects is not None:
                         try:
@@ -252,13 +329,25 @@ class HostSystemBackend(StorageHardwareBackend):
                         verify_uncorr = scsi_errors.get("verify", {}).get("total_uncorrected_errors", 0)
                         uncorrectable = read_uncorr + write_uncorr + verify_uncorr
 
-                    # SCSI Temperature Log Page fallback
                     if temp == 0:
                         temp = smart_data.get("scsi_temperature", {}).get("current", 0)
 
-                # ---------------------------------------------------------
-                # 4. NVMe Health Log Telemetry
-                # ---------------------------------------------------------
+                    # Query SAS PHY error counters (Page 0x18)
+                    try:
+                        phy_proc = await asyncio.create_subprocess_exec(
+                            "smartctl", "-l", "sasphy", path,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE
+                        )
+                        phy_out, _ = await phy_proc.communicate()
+                        phy_txt = phy_out.decode("utf-8", errors="replace")
+                        inv_dw = sum(int(x) for x in re.findall(r'Invalid DWORD count:\s*(\d+)', phy_txt))
+                        disp = sum(int(x) for x in re.findall(r'Running disparity error count:\s*(\d+)', phy_txt))
+                        sync = sum(int(x) for x in re.findall(r'Loss of DWORD synchronization count:\s*(\d+)', phy_txt))
+                        scsi_phy_errors = inv_dw + disp + sync
+                    except Exception:
+                        pass
+
                 elif interface_type == "NVME":
                     nvme_log = smart_data.get("nvme_smart_health_information_log", {})
                     if nvme_log:
@@ -295,6 +384,14 @@ class HostSystemBackend(StorageHardwareBackend):
                         power_on_hours=poh,
                         wear_level_remaining=wear_rem,
                         last_test_age_days=0,
+                        is_standby=is_standby,
+                        tler_status=tler_disp,
+                        tler_read_seconds=tler_r,
+                        tler_write_seconds=tler_w,
+                        logical_sector_size=log_bs,
+                        physical_sector_size=phys_bs,
+                        scsi_grown_defects=reallocated if is_true_sas else 0,
+                        scsi_phy_errors=scsi_phy_errors,
                     )
                 )
         except Exception as e:
@@ -348,7 +445,7 @@ class HostSystemBackend(StorageHardwareBackend):
         return pools
 
     async def get_raw_smart(self, device_path: str) -> Dict[str, Any]:
-        """Queries smartctl JSON representation with automatic SCSI/SAS fallback."""
+        """Queries smartctl JSON representation with automatic SCSI/SAT fallback."""
         try:
             proc = await asyncio.create_subprocess_exec(
                 "smartctl", "-j", "-a", device_path,
@@ -362,7 +459,21 @@ class HostSystemBackend(StorageHardwareBackend):
         except Exception:
             pass
 
-        # Explicit SCSI/SAS device type query fallback
+        # Try with explicit SAT pass-through for SATA behind SAS controllers
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "smartctl", "-j", "-a", "-d", "sat", device_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            stdout, _ = await proc.communicate()
+            data = json.loads(stdout.decode("utf-8", errors="replace"))
+            if data and data.get("serial_number"):
+                return data
+        except Exception:
+            pass
+
+        # Explicit SCSI device type fallback
         try:
             proc = await asyncio.create_subprocess_exec(
                 "smartctl", "-j", "-a", "-d", "scsi", device_path,
