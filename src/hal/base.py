@@ -45,6 +45,7 @@ class DiskTelemetry(BaseModel):
     scsi_phy_errors: int = 0
     helium_level: Optional[int] = None
     command_timeouts: int = 0
+    has_led: bool = False
 
 
 class VdevNode(BaseModel):

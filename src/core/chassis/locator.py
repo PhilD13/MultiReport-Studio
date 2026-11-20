@@ -1,8 +1,8 @@
 """
 src/core/chassis/locator.py
 Enterprise Hardware & Backplane Scanner matching map_disks.py logic.
-Scans SCSI Enclosure Services (SES), LSI/Broadcom controllers,
-cascaded SAS expanders, internal sleds, and direct motherboard storage.
+Scans SCSI Enclosure Services (SES), cascaded SAS2/SAS3 expanders,
+internal sleds, direct motherboard storage, and manages physical bay LED blinking.
 """
 
 import os
@@ -30,14 +30,15 @@ logger = logging.getLogger("multireport.chassis.locator")
 
 
 def normalize_serial(serial: str) -> str:
-    """Normalizes drive serials, stripping Seagate 20-byte SAS VPD padding."""
-    s = (serial or "").strip().upper()
-    if len(s) == 20:
-        if s[8:12] == "0000":
-            return s[:8]
-        if s[8:13] == "00000":
-            return s[:8]
-    return s
+    """Normalizes drive serials, stripping non-printable characters and Seagate 20-byte SAS VPD padding."""
+    if not serial:
+        return ""
+    clean = re.sub(r'^[^\w]+', '', str(serial).strip())
+    clean = re.sub(r'[^\w\-]', '', clean).upper()
+    if len(clean) == 20:
+        if clean[8:12] == "0000" or clean[8:13] == "00000":
+            return clean[:8]
+    return clean
 
 
 def serials_match(sn1: str, sn2: str) -> bool:
@@ -55,7 +56,7 @@ def serials_match(sn1: str, sn2: str) -> bool:
 
 
 def _read_scsi_vpd_page80(dev_name: str) -> Optional[str]:
-    """Reads ASCII Unit Serial Number directly from kernel SCSI VPD Page 0x80."""
+    """Reads ASCII Unit Serial Number directly from kernel SCSI VPD Page 0x80, filtering non-printable bytes."""
     candidates = [
         Path(f"/sys/block/{dev_name}/device/vpd_pg80"),
         Path(f"/sys/class/block/{dev_name}/device/vpd_pg80"),
@@ -66,8 +67,9 @@ def _read_scsi_vpd_page80(dev_name: str) -> Optional[str]:
                 raw = p.read_bytes()
                 if len(raw) >= 4 and raw[1] == 0x80:
                     length = int.from_bytes(raw[2:4], "big")
-                    sn = raw[4:4 + length].decode("ascii", errors="replace").strip()
-                    if sn and sn.isprintable():
+                    ascii_bytes = bytes([b for b in raw[4:4 + length] if 32 <= b <= 126])
+                    sn = ascii_bytes.decode("ascii", errors="ignore").strip()
+                    if sn:
                         return normalize_serial(sn)
             except Exception:
                 pass
@@ -93,6 +95,7 @@ class DiscoveredHardwareSlot:
     col: int = 0
     row: int = 0
     device_name: str = ""
+    has_led: bool = False
 
 
 @dataclass
@@ -141,6 +144,16 @@ class ChassisLocator:
     @classmethod
     def find_tool(cls, tool_name: str) -> Optional[str]:
         """Locates binary in system PATH, host mounts, or application directories."""
+        if tool_name == "sg_ses":
+            cmd = shutil.which("sg_ses")
+            if cmd and os.access(cmd, os.X_OK) and not cmd.startswith("/host"):
+                return cmd
+            for base in ["/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin"]:
+                cand = Path(base) / "sg_ses"
+                if cand.exists() and os.access(cand, os.X_OK):
+                    return str(cand)
+            return None
+
         cmd = shutil.which(tool_name)
         if cmd and os.access(cmd, os.X_OK):
             return cmd
@@ -180,6 +193,173 @@ class ChassisLocator:
         return indexes if indexes else [0, 1, 2, 3]
 
     @classmethod
+    def set_slot_led(cls, enclosure_id: str, slot_num: int, state: bool, device_name: str = "") -> Tuple[bool, str]:
+        """
+        Controls physical drive caddy identify/locate LED with strict enclosure isolation.
+        Dual-path:
+          Path 1: /sys/class/enclosure/<enc_id>/<slot>/locate (fastest, 0ms)
+          Path 2: sg_ses --dev-slot-num=<slot_num> --set=ident /dev/sgX
+        """
+        val_str = "1" if state else "0"
+        action_name = "ON" if state else "OFF"
+
+        if enclosure_id in ("internal", "onboard_direct") and not device_name:
+            return False, "This slot is in an internal or passive caddy with no physical locate LED."
+
+        target_enc_id = enclosure_id
+        target_slot_dir: Optional[Path] = None
+        target_slot_num = slot_num
+
+        # -------------------------------------------------------------
+        # STEP 1: RESOLVE THE EXACT SLOT DIRECTORY IN SYSFS
+        # -------------------------------------------------------------
+        # Method A: Direct Reverse Symlink from Block Device (/sys/block/<dev>/device/enclosure_device:*)
+        if device_name:
+            sys_dev = Path(f"/sys/block/{device_name}/device")
+            if sys_dev.exists():
+                for enc_link in sys_dev.glob("enclosure_device:*"):
+                    try:
+                        target_slot_dir = enc_link.resolve()
+                        target_enc_id = target_slot_dir.parent.name
+                        s_file = target_slot_dir / "slot"
+                        if s_file.exists():
+                            target_slot_num = int(s_file.read_text().strip())
+                        break
+                    except Exception:
+                        pass
+
+        # Method B: Search by Enclosure ID directory
+        if not target_slot_dir and target_enc_id and target_enc_id not in ("internal", "onboard_direct"):
+            enc_p = Path(f"/sys/class/enclosure/{target_enc_id}")
+            if enc_p.exists():
+                for s_dir in enc_p.iterdir():
+                    if not s_dir.is_dir():
+                        continue
+                    s_file = s_dir / "slot"
+                    if s_file.exists():
+                        try:
+                            if int(s_file.read_text().strip()) == target_slot_num:
+                                target_slot_dir = s_dir
+                                break
+                        except Exception:
+                            pass
+
+        # Method C: Match SCSI directory equality: (slot_dir / "device").resolve() == sys_dev.resolve()
+        if not target_slot_dir and device_name:
+            sys_dev = Path(f"/sys/block/{device_name}/device")
+            enc_root = Path("/sys/class/enclosure")
+            if sys_dev.exists() and enc_root.exists():
+                real_sys_dev = sys_dev.resolve()
+                for e_dir in enc_root.iterdir():
+                    if not e_dir.is_dir():
+                        continue
+                    for s_dir in e_dir.iterdir():
+                        dev_sym = s_dir / "device"
+                        if dev_sym.exists():
+                            try:
+                                if dev_sym.resolve() == real_sys_dev:
+                                    target_slot_dir = s_dir
+                                    target_enc_id = e_dir.name
+                                    s_file = s_dir / "slot"
+                                    if s_file.exists():
+                                        target_slot_num = int(s_file.read_text().strip())
+                                    break
+                            except Exception:
+                                pass
+                    if target_slot_dir:
+                        break
+
+        # Method D: Fallback by slot number across active SES backplanes
+        if not target_slot_dir and target_slot_num >= 0:
+            enc_root = Path("/sys/class/enclosure")
+            if enc_root.exists():
+                for e_dir in enc_root.iterdir():
+                    if not e_dir.is_dir():
+                        continue
+                    # Prioritize SAS expander enclosures
+                    for s_dir in e_dir.iterdir():
+                        s_file = s_dir / "slot"
+                        if s_file.exists():
+                            try:
+                                if int(s_file.read_text().strip()) == target_slot_num:
+                                    target_slot_dir = s_dir
+                                    target_enc_id = e_dir.name
+                                    break
+                            except Exception:
+                                pass
+                    if target_slot_dir:
+                        break
+
+        if not target_slot_dir and not target_enc_id:
+            return False, f"No physical enclosure hardware found managing drive /dev/{device_name or 'unknown'}."
+
+        # -------------------------------------------------------------
+        # STEP 2: PATH 1 - KERNEL SYSFS LOCATE (FASTEST, 0MS)
+        # -------------------------------------------------------------
+        if target_slot_dir:
+            locate_file = target_slot_dir / "locate"
+            if locate_file.exists():
+                try:
+                    locate_file.write_text(val_str)
+                    logger.info(f"Set sysfs locate LED {action_name} for {target_enc_id} slot {target_slot_num}")
+                    return True, f"Caddy LED turned {action_name} for Slot {target_slot_num:02d} (sysfs)"
+                except (PermissionError, OSError) as e:
+                    if shutil.which("sudo"):
+                        proc = subprocess.run(
+                            ["sudo", "-n", "tee", str(locate_file)],
+                            input=f"{val_str}\n",
+                            text=True,
+                            capture_output=True
+                        )
+                        if proc.returncode == 0:
+                            return True, f"Caddy LED turned {action_name} for Slot {target_slot_num:02d} (sudo sysfs)"
+                    logger.debug(f"Sysfs locate write to {locate_file} failed ({e}), attempting sg_ses fallback")
+
+        # -------------------------------------------------------------
+        # STEP 3: PATH 2 - CONTAINER-NATIVE SG_SES FALLBACK
+        # -------------------------------------------------------------
+        sg_bin = cls.find_tool("sg_ses")
+        if not sg_bin:
+            return False, "sg_ses tool not installed in container. Rebuild container with sg3-utils to enable LED control."
+
+        sg_node = ""
+        if target_slot_dir:
+            sg_link = target_slot_dir.parent / "device" / "scsi_generic"
+            if sg_link.exists():
+                for f in sg_link.iterdir():
+                    if f.name.startswith("sg"):
+                        sg_node = f"/dev/{f.name}"
+                        break
+
+        if not sg_node and target_enc_id and shutil.which("lsscsi"):
+            rc, out = subprocess.getstatusoutput("lsscsi -g")
+            if rc == 0:
+                for line in out.splitlines():
+                    if f"[{target_enc_id}]" in line or (target_enc_id in line and "enclosu" in line):
+                        m = re.search(r'(/dev/sg[0-9]+)', line)
+                        if m:
+                            sg_node = m.group(1)
+                            break
+
+        if sg_node:
+            set_flag = "--set=ident" if state else "--clear=ident"
+            cmd = [sg_bin, f"--dev-slot-num={target_slot_num}", set_flag, sg_node]
+            if os.geteuid() != 0 and shutil.which("sudo"):
+                cmd = ["sudo", "-n"] + cmd
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+                if proc.returncode == 0:
+                    logger.info(f"Set sg_ses LED {action_name} for {sg_node} slot {target_slot_num}")
+                    return True, f"Caddy LED turned {action_name} for Slot {target_slot_num:02d} (sg_ses on {sg_node})"
+                else:
+                    err = proc.stderr.strip() or proc.stdout.strip()
+                    return False, f"sg_ses error on {sg_node}: {err}"
+            except Exception as e:
+                return False, f"sg_ses execution failed: {e}"
+
+        return False, f"Enclosure {target_enc_id or 'unknown'} has no accessible sysfs locate file or SCSI generic node."
+
+    @classmethod
     def scan_sysfs_ses_enclosures(cls) -> Tuple[List[DiscoveredHardwareSlot], Set[str]]:
         """
         Authoritative backplane scanner reading /sys/class/enclosure/.
@@ -192,7 +372,6 @@ class ChassisLocator:
         if not enc_root.exists():
             return discovered, seen_serials
 
-        # Build map of block devices to SCSI H:B:T:L
         block_dir = Path("/sys/block")
         dev_hbtl_map: Dict[str, str] = {}
         if block_dir.exists():
@@ -253,7 +432,6 @@ class ChassisLocator:
                     continue
                 hw_slot = int(slot_file.read_text().strip())
 
-                # Resolve attached block device
                 attached_dev = ""
                 dev_sym = slot_dir / "device"
                 if dev_sym.exists():
@@ -265,11 +443,12 @@ class ChassisLocator:
                     except Exception:
                         pass
 
-                # AHCI SGPIO Fallback (Neo rear boot sleds on host13)
                 if not attached_dev and is_ahci_sgpio and host_num >= 0:
                     key = f"{host_num}:{hw_slot}"
                     if key in dev_hbtl_map:
                         attached_dev = dev_hbtl_map[key]
+
+                has_locate = (slot_dir / "locate").exists()
 
                 if attached_dev:
                     sn = normalize_serial(_read_scsi_vpd_page80(attached_dev) or "")
@@ -294,6 +473,7 @@ class ChassisLocator:
                             col=col_num,
                             row=row_num,
                             device_name=attached_dev,
+                            has_led=has_locate,
                         )
                     )
 
@@ -325,6 +505,7 @@ class ChassisLocator:
                             col=t_num + 1,
                             row=1,
                             device_name=dev_name,
+                            has_led=False,
                         )
                     )
 
@@ -425,6 +606,7 @@ class ChassisLocator:
                                     source=tool_name,
                                     col=col_num,
                                     row=row_num,
+                                    has_led=True,
                                 )
 
                             elif enc == "1":
@@ -445,6 +627,7 @@ class ChassisLocator:
                                     source=tool_name,
                                     col=internal_idx + 1,
                                     row=1,
+                                    has_led=False,
                                 )
 
                             elif enc == "3":
@@ -468,6 +651,7 @@ class ChassisLocator:
                                     source=tool_name,
                                     col=col_num,
                                     row=row_num,
+                                    has_led=True,
                                 )
                             else:
                                 slot_obj = DiscoveredHardwareSlot(
@@ -486,6 +670,7 @@ class ChassisLocator:
                                     source=tool_name,
                                     col=raw_slot + 1,
                                     row=1,
+                                    has_led=False,
                                 )
 
                             discovered.append(slot_obj)
@@ -590,7 +775,7 @@ class ChassisLocator:
                     model=model,
                     controller_index=99,
                     controller_tool="onboard",
-                    enclosure_id="onboard",
+                    enclosure_id="onboard_direct",
                     slot_raw=len(discovered),
                     slot_normalized=len(discovered),
                     bay_label=label,
@@ -600,6 +785,7 @@ class ChassisLocator:
                     slot_type=s_type,
                     source="onboard_direct",
                     device_name=dev_name,
+                    has_led=False,
                 )
             )
 
@@ -617,13 +803,9 @@ class ChassisLocator:
         """
         from src.core.chassis.catalog import ChassisCatalog
 
-        # 1. Native Sysfs SES Backplane Scan
         ses_slots, ses_serials = cls.scan_sysfs_ses_enclosures()
-
-        # 2. Controller Tooling Scan
         lsi_slots, hba_serials, _ = cls.scan_lsi_controllers()
 
-        # 3. Direct Onboard Storage Scan
         all_serials = ses_serials | hba_serials
         onboard_slots = cls.scan_motherboard_direct_drives(all_serials)
 
@@ -632,7 +814,6 @@ class ChassisLocator:
         if not active_slots and not onboard_slots:
             return None, "No hardware storage controllers or drives detected."
 
-        # DMI Vendor & Product interrogation
         dmi_vendor = ""
         dmi_product = ""
         for v_path in (Path("/sys/class/dmi/id/sys_vendor"), Path("/sys/devices/virtual/dmi/id/sys_vendor")):
@@ -656,26 +837,18 @@ class ChassisLocator:
         top_count = sum(1 for s in active_slots if s.compartment_id == "top")
         nvme_count = sum(1 for s in onboard_slots if s.slot_type == SlotType.M2_NVME)
 
-        # -------------------------------------------------------------
-        # 1. SUPERMICRO PRESET MATCHING
-        # -------------------------------------------------------------
-        # Owen: 24 Front + 12 Rear (SC847)
         if (front_count > 12 and rear_count > 0) or any(s.enclosure_id == "3" for s in active_slots):
             cfg = ChassisCatalog.get_preset_by_id("supermicro_sc847_36bay")
             if cfg:
                 cls.populate_chassis_with_hardware(cfg, active_slots, onboard_slots, disks)
                 return cfg, "Detected Supermicro 36-Bay 4U Chassis (SC847: 24 Front + 12 Rear)."
 
-        # Neo: 12 Front + 4 Mid Sleds + 2 Rear Boot (CSE829)
         elif top_count > 0 or (front_count <= 12 and len(onboard_slots) >= 2):
             cfg = ChassisCatalog.get_preset_by_id("supermicro_cse829_12_4_2")
             if cfg:
                 cls.populate_chassis_with_hardware(cfg, active_slots, onboard_slots, disks)
                 return cfg, "Detected Supermicro CSE829 2U Chassis (12 Front + 4 Mid Sleds + 2 Rear Boot)."
 
-        # -------------------------------------------------------------
-        # 2. DELL POWEREDGE MATCHING
-        # -------------------------------------------------------------
         if "dell" in dmi_vendor or "r740xd" in dmi_product:
             if nvme_count >= 12:
                 cfg = ChassisCatalog.get_preset_by_id("dell_r740xd_24sff_12nvme")
@@ -692,9 +865,6 @@ class ChassisLocator:
                 cls.populate_chassis_with_hardware(cfg, active_slots, onboard_slots, disks)
                 return cfg, f"Detected Dell PowerEdge Server ({cfg.model_name})."
 
-        # -------------------------------------------------------------
-        # 3. GENERIC FALLBACK MATCHING
-        # -------------------------------------------------------------
         total_drives = len(active_slots) + len(onboard_slots)
         if total_drives <= 8:
             cfg = ChassisCatalog.get_preset_by_id("generic_8bay_2u")
@@ -717,16 +887,12 @@ class ChassisLocator:
         onboard_slots: List[DiscoveredHardwareSlot],
         disks: List[DiskTelemetry]
     ) -> int:
-        """
-        Populates chassis layout with live hardware, binding by 1:1 normalized slot index.
-        """
         disk_map: Dict[str, DiskTelemetry] = {}
         for d in disks:
             if d.serial:
-                disk_map[d.serial.strip().upper()] = d
-                norm = normalize_serial(d.serial)
-                if norm:
-                    disk_map[norm] = d
+                clean = normalize_serial(d.serial)
+                if clean:
+                    disk_map[clean] = d
 
         mapped_count = 0
 
@@ -742,12 +908,10 @@ class ChassisLocator:
                     all_nums.append(int(m.group(0)))
             is_zero_indexed = (min(all_nums) == 0) if all_nums else True
 
-            # 1. FRONT COMPARTMENT
             if comp.id == "front":
                 for slot_pos, slot in enumerate(comp.slots):
                     m = re.search(r'\d+', slot.slot_id)
                     slot_target_idx = (int(m.group(0)) if is_zero_indexed else int(m.group(0)) - 1) if m else slot_pos
-
                     target_hw = front_by_slot.get(slot_target_idx)
                     if target_hw:
                         cls._assign_slot(slot, target_hw, disk_map, disks)
@@ -755,12 +919,10 @@ class ChassisLocator:
                     else:
                         cls._clear_slot(slot)
 
-            # 2. MID-CHASSIS INTERNAL COMPARTMENT
             elif comp.id == "top":
                 for slot_pos, slot in enumerate(comp.slots):
                     m = re.search(r'\d+', slot.slot_id)
                     slot_target_idx = (int(m.group(0)) if is_zero_indexed else int(m.group(0)) - 1) if m else slot_pos
-
                     target_hw = top_by_slot.get(slot_target_idx)
                     if target_hw:
                         cls._assign_slot(slot, target_hw, disk_map, disks)
@@ -768,13 +930,11 @@ class ChassisLocator:
                     else:
                         cls._clear_slot(slot)
 
-            # 3. REAR HOT-SWAP / BOOT COMPARTMENT
             elif comp.id == "rear":
                 if rear_by_slot:
                     for slot_pos, slot in enumerate(comp.slots):
                         m = re.search(r'\d+', slot.slot_id)
                         slot_target_idx = (int(m.group(0)) if is_zero_indexed else int(m.group(0)) - 1) if m else slot_pos
-
                         target_hw = rear_by_slot.get(slot_target_idx)
                         if target_hw:
                             cls._assign_slot(slot, target_hw, disk_map, disks)
@@ -790,7 +950,6 @@ class ChassisLocator:
                         else:
                             cls._clear_slot(slot)
 
-            # 4. INTERNAL BOOT COMPARTMENT (M.2 NVMe / SATADOM)
             elif comp.id in ("boot", "dom"):
                 onboard_boot = [ob for ob in onboard_slots if ob.compartment_id == "boot"]
                 for idx, slot in enumerate(comp.slots):
@@ -804,17 +963,14 @@ class ChassisLocator:
 
     @staticmethod
     def _assign_slot(slot: BaySlot, hw: DiscoveredHardwareSlot, disk_map: Dict[str, DiskTelemetry], all_disks: List[DiskTelemetry]):
-        """Injects hardware telemetry into an occupied BaySlot using SAS fuzzy matching."""
-        slot.serial = hw.serial.strip()
+        clean_sn = normalize_serial(hw.serial)
+        slot.serial = clean_sn
         slot.model = hw.model.strip()
         slot.address = f"Enc:{hw.enclosure_id} Slot:{hw.slot_raw}"
         slot.slot_type = hw.slot_type
+        slot.has_led = hw.has_led
 
-        clean_sn = hw.serial.strip().upper()
-        norm_sn = normalize_serial(hw.serial)
-
-        matched_d = disk_map.get(clean_sn) or disk_map.get(norm_sn)
-
+        matched_d = disk_map.get(clean_sn)
         if not matched_d:
             for d in all_disks:
                 if serials_match(clean_sn, d.serial):
@@ -836,7 +992,6 @@ class ChassisLocator:
 
     @staticmethod
     def _clear_slot(slot: BaySlot):
-        """Resets an unpopulated slot to a clean available state."""
         slot.serial = ""
         slot.model = ""
         slot.device_path = ""
@@ -844,4 +999,5 @@ class ChassisLocator:
         slot.pool = ""
         slot.temp = None
         slot.address = ""
+        slot.has_led = False
         slot.led_color = "grey"

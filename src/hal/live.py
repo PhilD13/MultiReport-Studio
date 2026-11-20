@@ -18,18 +18,19 @@ logger = logging.getLogger("multireport.hal.live")
 
 
 def normalize_serial(serial: str) -> str:
-    """Normalizes drive serials, stripping Seagate 20-byte SAS VPD padding."""
-    s = (serial or "").strip().upper()
-    if len(s) == 20:
-        if s[8:12] == "0000":
-            return s[:8]
-        if s[8:13] == "00000":
-            return s[:8]
-    return s
+    """Normalizes drive serials, stripping non-printable characters and Seagate 20-byte SAS VPD padding."""
+    if not serial:
+        return ""
+    clean = re.sub(r'^[^\w]+', '', str(serial).strip())
+    clean = re.sub(r'[^\w\-]', '', clean).upper()
+    if len(clean) == 20:
+        if clean[8:12] == "0000" or clean[8:13] == "00000":
+            return clean[:8]
+    return clean
 
 
 def _read_scsi_vpd_page80(dev_name: str) -> Optional[str]:
-    """Reads ASCII Unit Serial Number directly from kernel SCSI VPD Page 0x80."""
+    """Reads ASCII Unit Serial Number directly from kernel SCSI VPD Page 0x80, filtering non-printable bytes."""
     candidates = [
         Path(f"/sys/block/{dev_name}/device/vpd_pg80"),
         Path(f"/sys/class/block/{dev_name}/device/vpd_pg80"),
@@ -40,8 +41,9 @@ def _read_scsi_vpd_page80(dev_name: str) -> Optional[str]:
                 raw = p.read_bytes()
                 if len(raw) >= 4 and raw[1] == 0x80:
                     length = int.from_bytes(raw[2:4], "big")
-                    sn = raw[4:4 + length].decode("ascii", errors="replace").strip()
-                    if sn and sn.isprintable():
+                    ascii_bytes = bytes([b for b in raw[4:4 + length] if 32 <= b <= 126])
+                    sn = ascii_bytes.decode("ascii", errors="ignore").strip()
+                    if sn:
                         return normalize_serial(sn)
             except Exception:
                 pass
@@ -111,7 +113,9 @@ class HostSystemBackend(StorageHardwareBackend):
     def _resolve_serial(dev_name: str, smart_serial: str, raw_lsblk: str) -> str:
         """Multi-tier authoritative serial resolution."""
         if smart_serial:
-            return normalize_serial(smart_serial)
+            clean = normalize_serial(smart_serial)
+            if clean:
+                return clean
 
         vpd_sn = _read_scsi_vpd_page80(dev_name)
         if vpd_sn:
@@ -124,19 +128,23 @@ class HostSystemBackend(StorageHardwareBackend):
             if sf.exists():
                 try:
                     val = sf.read_text(encoding="utf-8", errors="replace").strip()
-                    if val:
-                        return normalize_serial(val)
+                    clean = normalize_serial(val)
+                    if clean:
+                        return clean
                 except Exception:
                     pass
 
         if raw_lsblk and raw_lsblk.upper() != "UNKNOWN_SERIAL":
-            return normalize_serial(raw_lsblk)
+            clean = normalize_serial(raw_lsblk)
+            if clean:
+                return clean
 
         return "UNKNOWN_SERIAL"
 
     async def get_disks(self) -> List[DiskTelemetry]:
         disks: List[DiskTelemetry] = []
         pool_map = await self._get_disk_pool_map()
+        enc_root = Path("/sys/class/enclosure")
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -164,7 +172,7 @@ class HostSystemBackend(StorageHardwareBackend):
                 is_rotational = dev.get("rota", True)
                 transport = (dev.get("tran") or "").lower()
 
-                # Check Spindown / Standby State (-n standby,q)
+                # Spindown check
                 is_standby = False
                 try:
                     chk_proc = await asyncio.create_subprocess_exec(
@@ -179,14 +187,10 @@ class HostSystemBackend(StorageHardwareBackend):
 
                 assigned_pool = pool_map.get(name, "")
 
-                # Detailed smartctl JSON query
                 smart_data = await self.get_raw_smart(path) if not is_standby else {}
                 smart_passed = smart_data.get("smart_status", {}).get("passed", True)
                 temp = smart_data.get("temperature", {}).get("current", 0)
 
-                # -------------------------------------------------------------
-                # 1. AUTHORITATIVE SERIAL & MODEL RESOLUTION
-                # -------------------------------------------------------------
                 smart_serial = (smart_data.get("serial_number") or "").strip()
                 serial = self._resolve_serial(name, smart_serial, raw_lsblk_serial)
 
@@ -200,9 +204,7 @@ class HostSystemBackend(StorageHardwareBackend):
                 elif not model:
                     model = "Generic Device"
 
-                # -------------------------------------------------------------
-                # 2. PROTOCOL DISAMBIGUATION (SATA vs TRUE SAS vs NVME)
-                # -------------------------------------------------------------
+                # Protocol disambiguation
                 sys_vendor = ""
                 v_file = Path(f"/sys/block/{name}/device/vendor")
                 if v_file.exists():
@@ -234,9 +236,33 @@ class HostSystemBackend(StorageHardwareBackend):
                     drive_type = "HDD" if is_rotational else "SSD"
                     interface_type = "SATA"
 
-                # -------------------------------------------------------------
-                # 3. TLER / SCT ERROR RECOVERY LIMIT PROBING
-                # -------------------------------------------------------------
+                # Check if hardware LED exists for this drive (Determined, not assumed)
+                has_led = False
+                sys_dev = Path(f"/sys/block/{name}/device")
+                if sys_dev.exists():
+                    for p in sys_dev.glob("enclosure_device:*"):
+                        if (p / "locate").exists():
+                            has_led = True
+                            break
+
+                if not has_led and enc_root.exists():
+                    for enc_dir in enc_root.iterdir():
+                        if not enc_dir.is_dir():
+                            continue
+                        for slot_dir in enc_dir.iterdir():
+                            dev_sym = slot_dir / "device"
+                            if dev_sym.exists():
+                                try:
+                                    if name in str(dev_sym.resolve()):
+                                        if (slot_dir / "locate").exists():
+                                            has_led = True
+                                            break
+                                except Exception:
+                                    pass
+                        if has_led:
+                            break
+
+                # TLER Probing
                 tler_disp = "N/A"
                 tler_r, tler_w = None, None
 
@@ -268,9 +294,6 @@ class HostSystemBackend(StorageHardwareBackend):
                 elif interface_type == "SAS":
                     tler_disp = "SAS (Default FW Recovery)"
 
-                # -------------------------------------------------------------
-                # 4. PHYSICAL & LOGICAL SECTOR SIZING
-                # -------------------------------------------------------------
                 log_bs = 512
                 phys_bs = 512
                 try:
@@ -282,9 +305,6 @@ class HostSystemBackend(StorageHardwareBackend):
                 except Exception:
                     pass
 
-                # -------------------------------------------------------------
-                # 5. DIAGNOSTIC REGISTERS & LOG COUNTERS
-                # -------------------------------------------------------------
                 reallocated = 0
                 pending = 0
                 uncorrectable = 0
@@ -307,7 +327,6 @@ class HostSystemBackend(StorageHardwareBackend):
                         elif attr_id == 9:
                             poh = raw_val
                         elif attr_id in (16, 22):
-                            # Helium Level (Percentage 0-100)
                             h_val = attr.get("value")
                             if h_val is not None:
                                 helium_lvl = int(h_val)
@@ -342,7 +361,6 @@ class HostSystemBackend(StorageHardwareBackend):
                     if temp == 0:
                         temp = smart_data.get("scsi_temperature", {}).get("current", 0)
 
-                    # Query SAS PHY error counters (Page 0x18)
                     try:
                         phy_proc = await asyncio.create_subprocess_exec(
                             "smartctl", "-l", "sasphy", path,
@@ -404,6 +422,7 @@ class HostSystemBackend(StorageHardwareBackend):
                         scsi_phy_errors=scsi_phy_errors,
                         helium_level=helium_lvl,
                         command_timeouts=cmd_timeouts,
+                        has_led=has_led,
                     )
                 )
         except Exception as e:

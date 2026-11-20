@@ -1,6 +1,7 @@
 """
 src/core/reporting/collector.py
 Aggregates live storage, SMART, chassis, OpenZFS telemetry, and micro-badges into a report snapshot.
+Auto-annotates GPT partuuids in vdev trees with /dev/sdX and serial numbers.
 """
 
 import os
@@ -35,6 +36,8 @@ from src.core.reporting.models import (
 from src.core.reporting.evaluator import ThresholdEvaluator
 
 logger = logging.getLogger("multireport.reporting.collector")
+
+UUID_PATTERN = re.compile(r'([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})')
 
 
 class ReportDataCollector:
@@ -111,10 +114,35 @@ class ReportDataCollector:
     def _get_dtd_date() -> str:
         return datetime.now().strftime("%Y-%m-%d")
 
-    async def _get_zpool_details(self) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
-        """Parses in-flight scrub/resilver progress and ashift for each pool."""
+    @staticmethod
+    def _build_partuuid_map(disks: List[DiskTelemetry]) -> Dict[str, str]:
+        """Resolves GPT partition UUIDs to /dev/sdX and drive serial numbers."""
+        mapping: Dict[str, str] = {}
+        by_partuuid = Path("/dev/disk/by-partuuid")
+        if not by_partuuid.exists():
+            return mapping
+
+        disk_by_name = {d.name: d for d in disks}
+
+        for link in by_partuuid.iterdir():
+            try:
+                uuid_key = link.name.lower()
+                target_node = link.resolve().name
+                # Strip partition suffix to get base block device name (e.g. sde2 -> sde)
+                base_disk = re.sub(r'p?\d+$', '', target_node)
+                d = disk_by_name.get(base_disk)
+                sn_tag = f" - {d.serial}" if d and d.serial else ""
+                mapping[uuid_key] = f"/dev/{base_disk}{sn_tag}"
+            except Exception:
+                pass
+
+        return mapping
+
+    async def _get_zpool_details(self, disks: List[DiskTelemetry]) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+        """Parses in-flight scrub/resilver progress and auto-annotates vdev partuuids with /dev/sdX and serials."""
         details: Dict[str, Dict[str, Any]] = {}
         raw_trees: Dict[str, str] = {}
+        uuid_map = self._build_partuuid_map(disks)
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -127,7 +155,17 @@ class ReportDataCollector:
 
             current_pool = ""
             current_lines = []
+
             for line in text.splitlines():
+                # In-flight annotation of UUID lines with /dev/sdX and Serial
+                m_uuid = UUID_PATTERN.search(line)
+                if m_uuid:
+                    raw_uuid = m_uuid.group(1).lower()
+                    if raw_uuid in uuid_map:
+                        annotated_tag = f" [{uuid_map[raw_uuid]}]"
+                        # Insert annotation right after the UUID string
+                        line = line[:m_uuid.end(1)] + annotated_tag + line[m_uuid.end(1):]
+
                 if line.strip().startswith("pool:"):
                     if current_pool and current_lines:
                         raw_trees[current_pool] = "\n".join(current_lines)
@@ -185,7 +223,7 @@ class ReportDataCollector:
 
         disks: List[DiskTelemetry] = await self.hal.get_disks()
         pools: List[PoolTelemetry] = await self.hal.get_zpools()
-        pool_details, raw_zpool_trees = await self._get_zpool_details()
+        pool_details, raw_zpool_trees = await self._get_zpool_details(disks)
 
         highest_alert = AlertLevel.OK
 
@@ -207,7 +245,6 @@ class ReportDataCollector:
             det = pool_details.get(p.name, {})
             p_ashift = det.get("ashift")
 
-            # Check for ashift=9 mismatch on 4Kn physical sector drives
             ashift_mismatch = False
             if p_ashift == 9:
                 for d in disks:

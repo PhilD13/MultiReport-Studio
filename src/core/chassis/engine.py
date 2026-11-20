@@ -1,12 +1,13 @@
 """
 src/core/chassis/engine.py
-Manages chassis layout persistence and telemetry enrichment.
+Manages chassis layout persistence, telemetry enrichment, caddy LED control, and geometric transforms.
 """
 
 import os
 import sys
 import json
 import shutil
+import re
 import logging
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
@@ -20,7 +21,7 @@ from src.core.chassis.models import (
     BaySlot,
     SlotType,
 )
-from src.core.chassis.locator import normalize_serial, serials_match
+from src.core.chassis.locator import ChassisLocator, normalize_serial, serials_match
 from src.hal.base import DiskTelemetry, PoolTelemetry
 
 logger = logging.getLogger("multireport.chassis.engine")
@@ -48,7 +49,7 @@ CHASSIS_CONFIG_FILE = _resolve_chassis_path()
 
 
 class ChassisEngine:
-    """Manages chassis configurations, drive count recommendations, and telemetry enrichment."""
+    """Manages chassis configurations, physical LED control, and geometric grid transforms."""
 
     def __init__(self, config_path: Path = CHASSIS_CONFIG_FILE):
         self.config_path = config_path
@@ -93,6 +94,111 @@ class ChassisEngine:
         except Exception as e:
             logger.error(f"Error saving chassis config: {e}")
 
+    def blink_slot(self, slot: BaySlot, state: bool) -> Tuple[bool, str]:
+        """Controls physical drive caddy identify/locate LED for a bay slot."""
+        if not getattr(slot, "has_led", True) or slot.slot_type == SlotType.INTERNAL_SLED:
+            return False, f"Slot {slot.slot_id} is in a passive caddy or direct header with no physical locate LED."
+
+        enc_id = ""
+        slot_raw = 0
+
+        if slot.address and "Enc:" in slot.address and "Slot:" in slot.address:
+            m_enc = re.search(r'Enc:([^\s]+)', slot.address)
+            m_slot = re.search(r'Slot:(\d+)', slot.address)
+            if m_enc:
+                enc_id = m_enc.group(1)
+            if m_slot:
+                slot_raw = int(m_slot.group(1))
+
+        if not enc_id:
+            m_num = re.search(r'\d+', slot.slot_id)
+            if m_num:
+                slot_raw = int(m_num.group(0))
+
+        clean_dev = slot.device_path.replace("/dev/", "").strip() if slot.device_path else ""
+        return ChassisLocator.set_slot_led(enc_id, slot_raw, state, clean_dev)
+
+    # -------------------------------------------------------------
+    # GEOMETRIC GRID TRANSFORMS (Row/Col Major & Inversions)
+    # -------------------------------------------------------------
+    def flip_progression(self, comp_id: str) -> bool:
+        """Toggles between Row-Major and Column-Major ordering for a compartment."""
+        comp = next((c for c in self.config.compartments if c.id == comp_id), None)
+        if not comp or len(comp.slots) <= 1:
+            return False
+
+        r, c = comp.rows, comp.cols
+        if r * c != len(comp.slots):
+            return False
+
+        matrix = [[None for _ in range(c)] for _ in range(r)]
+        idx = 0
+        for row in range(r):
+            for col in range(c):
+                if idx < len(comp.slots):
+                    matrix[row][col] = comp.slots[idx]
+                    idx += 1
+
+        reordered = []
+        for col in range(c):
+            for row in range(r):
+                if matrix[row][col]:
+                    reordered.append(matrix[row][col])
+
+        comp.slots = reordered
+        self.save_config()
+        return True
+
+    def invert_vertical(self, comp_id: str) -> bool:
+        """Inverts row order (Top-to-Bottom <-> Bottom-to-Top)."""
+        comp = next((c for c in self.config.compartments if c.id == comp_id), None)
+        if not comp:
+            return False
+
+        r, c = comp.rows, comp.cols
+        matrix = [[None for _ in range(c)] for _ in range(r)]
+        idx = 0
+        for row in range(r):
+            for col in range(c):
+                if idx < len(comp.slots):
+                    matrix[row][col] = comp.slots[idx]
+                    idx += 1
+
+        reordered = []
+        for row in reversed(range(r)):
+            for col in range(c):
+                if matrix[row][col]:
+                    reordered.append(matrix[row][col])
+
+        comp.slots = reordered
+        self.save_config()
+        return True
+
+    def invert_horizontal(self, comp_id: str) -> bool:
+        """Inverts column order (Left-to-Right <-> Right-to-Left)."""
+        comp = next((c for c in self.config.compartments if c.id == comp_id), None)
+        if not comp:
+            return False
+
+        r, c = comp.rows, comp.cols
+        matrix = [[None for _ in range(c)] for _ in range(r)]
+        idx = 0
+        for row in range(r):
+            for col in range(c):
+                if idx < len(comp.slots):
+                    matrix[row][col] = comp.slots[idx]
+                    idx += 1
+
+        reordered = []
+        for row in range(r):
+            for col in reversed(range(c)):
+                if matrix[row][col]:
+                    reordered.append(matrix[row][col])
+
+        comp.slots = reordered
+        self.save_config()
+        return True
+
     def enrich_with_telemetry(
         self,
         disks: List[DiskTelemetry],
@@ -102,21 +208,19 @@ class ChassisEngine:
         disk_by_serial: Dict[str, DiskTelemetry] = {}
         for d in disks:
             if d.serial:
-                disk_by_serial[d.serial.strip().upper()] = d
-                norm = normalize_serial(d.serial)
-                if norm:
-                    disk_by_serial[norm] = d
+                clean = normalize_serial(d.serial)
+                if clean:
+                    disk_by_serial[clean] = d
 
         disk_by_dev = {d.name.strip(): d for d in disks if d.name}
 
         for comp in self.config.compartments:
             for slot in comp.slots:
                 matched: Optional[DiskTelemetry] = None
-                slot_sn = slot.serial.strip().upper() if slot.serial else ""
-                norm_sn = normalize_serial(slot.serial) if slot.serial else ""
+                slot_sn = normalize_serial(slot.serial)
 
                 if slot_sn:
-                    matched = disk_by_serial.get(slot_sn) or disk_by_serial.get(norm_sn)
+                    matched = disk_by_serial.get(slot_sn)
                     if not matched:
                         for k, v in disk_by_serial.items():
                             if serials_match(slot_sn, k):
@@ -133,6 +237,7 @@ class ChassisEngine:
                     slot.model = matched.model
                     slot.capacity = matched.capacity_human
                     slot.temp = matched.temperature_c if matched.temperature_c > 0 else None
+                    slot.has_led = matched.has_led
                     if matched.pool:
                         slot.pool = matched.pool
 

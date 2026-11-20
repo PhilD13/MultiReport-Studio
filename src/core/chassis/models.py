@@ -29,6 +29,7 @@ class BaySlot(BaseModel):
     temp: Optional[int] = None
     led_color: str = "grey"
     address: str = ""
+    has_led: bool = True           # Determined dynamically by enclosure and sysfs capabilities
 
     @property
     def is_occupied(self) -> bool:

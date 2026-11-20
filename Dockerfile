@@ -6,7 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # 1. Enable Debian contrib (for zfsutils-linux OpenZFS 2.3.9)
 # 2. Add trixie-backports (for smartmontools 7.5)
-# 3. Install core Linux storage diagnostics suite
+# 3. Install core Linux storage diagnostics suite (including sg3-utils, ledmon, and udev)
 RUN set -x && \
     if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
         sed -i 's/Components: main/Components: main contrib/' /etc/apt/sources.list.d/debian.sources; \
@@ -17,6 +17,9 @@ RUN set -x && \
     apt-get update && apt-get install -y --no-install-recommends \
         zfsutils-linux \
         lsscsi \
+        sg3-utils \
+        ledmon \
+        udev \
         wget \
         curl \
         git \

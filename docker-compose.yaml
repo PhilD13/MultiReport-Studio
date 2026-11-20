@@ -17,9 +17,9 @@ services:
     tmpfs:
       - /tmp:size=512M,mode=1777
     volumes:
-      # Hardware, Udev & Kernel metrics
+      # Hardware, Udev & Kernel metrics (Writable /sys for physical caddy locate LED control)
       - /dev:/dev
-      - /sys:/sys:ro
+      - /sys:/sys
       - /run/udev:/run/udev:ro
       # TrueNAS Middleware Socket
       - /var/run/middleware/middlewared.sock:/var/run/middleware/middlewared.sock:ro
