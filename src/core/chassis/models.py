@@ -1,6 +1,6 @@
 """
 src/core/chassis/models.py
-Pydantic data models for physical chassis layout, compartments, slots, and presets.
+Pydantic data models for physical chassis layout, compartments, slots, illumination tiers, and presets.
 """
 
 from enum import Enum
@@ -17,6 +17,13 @@ class SlotType(str, Enum):
     PCIE_AIC = "pcie_aic"          # PCIe Add-in card storage
 
 
+class IlluminationMode(str, Enum):
+    SES_LOCATE = "ses_locate"            # Physical blue/amber locate LED via in-band SES
+    ACTIVITY_STROBE = "activity_strobe"  # Physical green activity strobe via unbuffered direct I/O read pulses
+    BLIND_INTERNAL = "blind_internal"    # No physical LEDs exist (bare bracket under lid / SATADOM)
+    TOP_LOAD_DRAWER = "top_load_drawer"  # Slide-out drawer or silk-screened top-loading tray
+
+
 class BaySlot(BaseModel):
     """Represents an individual physical drive bay, slot, or internal header."""
     slot_id: str
@@ -29,7 +36,9 @@ class BaySlot(BaseModel):
     temp: Optional[int] = None
     led_color: str = "grey"
     address: str = ""
-    has_led: bool = True           # Determined dynamically by enclosure and sysfs capabilities
+    has_led: bool = True
+    illumination_mode: IlluminationMode = IlluminationMode.SES_LOCATE
+    location_guide: str = ""             # Human-readable physical navigation instructions
 
     @property
     def is_occupied(self) -> bool:
@@ -45,11 +54,15 @@ class BaySlot(BaseModel):
 
 
 class Compartment(BaseModel):
-    """Represents a physical enclosure, compartment, or drawer."""
+    """Represents a physical enclosure, compartment, drawer, or external JBOD shelf."""
     id: str
     name: str
     rack_unit: str = ""
     is_internal: bool = False
+    is_external: bool = False            # True if external JBOD expansion chassis
+    is_powered_on: bool = True           # False if external JBOD is turned off
+    enclosure_wwn: str = ""              # Bound physical backplane WWN
+    illumination_mode: IlluminationMode = IlluminationMode.SES_LOCATE
     rows: int = 1
     cols: int = 4
     slots: List[BaySlot] = Field(default_factory=list)
@@ -64,7 +77,7 @@ class Compartment(BaseModel):
 
 
 class ChassisConfig(BaseModel):
-    """Root configuration representing an entire storage server chassis."""
+    """Root configuration representing an entire storage server chassis and attached shelves."""
     id: str = "default_chassis"
     name: str = "Main Storage System"
     vendor: str = "Generic"
@@ -78,11 +91,11 @@ class ChassisConfig(BaseModel):
 
     @property
     def total_drives_capacity(self) -> int:
-        return sum(c.total_slots for c in self.compartments)
+        return sum(c.total_slots for c in self.compartments if c.is_powered_on)
 
     @property
     def total_occupied_drives(self) -> int:
-        return sum(c.occupied_count for c in self.compartments)
+        return sum(c.occupied_count for c in self.compartments if c.is_powered_on)
 
     def find_by_serial(self, serial: str) -> Optional[Tuple[Compartment, BaySlot]]:
         clean = serial.strip().upper()

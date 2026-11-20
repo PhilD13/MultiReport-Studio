@@ -1,7 +1,8 @@
 """
 src/ui/views/dashboard.py
 Main storage overview dashboard displaying ZFS pools, live visual chassis layout,
-physical bay inspection with interactive caddy LED blinking, and discovered devices.
+physical bay inspection with 4-tier illumination actions (Locate, Strobe, Location Guide),
+and discovered devices.
 """
 
 import asyncio
@@ -10,6 +11,7 @@ from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
 from src.core.smr import SMREngine
 from src.core.chassis import ChassisEngine, ChassisRenderer, BaySlot
+from src.core.chassis.models import IlluminationMode
 from src.core.chassis.locator import serials_match
 
 
@@ -19,7 +21,7 @@ def render_dashboard_view(
     chassis_engine: ChassisEngine,
 ):
     config = config_mgr.config
-    bay_blink_tracker = {"slot": None, "countdown": 0}
+    bay_action_tracker = {"slot": None, "countdown": 0, "mode": None}
 
     with ui.column().classes("w-full gap-4"):
 
@@ -54,9 +56,9 @@ def render_dashboard_view(
         chassis_container = ui.column().classes("w-full")
 
         # =========================================================
-        # BAY INSPECTION MODAL WITH CADDY LED BLINK CONTROL
+        # BAY INSPECTION MODAL (4-TIER ILLUMINATION & GUIDE)
         # =========================================================
-        with ui.dialog() as bay_dialog, ui.card().classes("w-[500px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
+        with ui.dialog() as bay_dialog, ui.card().classes("w-[540px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
             with ui.row().classes("items-center justify-between w-full border-b pb-2"):
                 with ui.row().classes("items-center gap-2"):
                     ui.icon("hard_drive", size="1.6rem").classes("text-blue-700")
@@ -65,65 +67,96 @@ def render_dashboard_view(
 
             bay_dialog_body = ui.column().classes("w-full gap-1.5 text-xs text-slate-700")
 
-            # Active Caddy Blink Control Row
+            # Dynamic Physical Location Guide Card (Rendered for blind internal sleds)
+            location_guide_container = ui.column().classes("w-full")
+
+            # Active Action Row
             with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2"):
                 ui.button("Close", on_click=bay_dialog.close).props("dense flat")
 
-                async def toggle_caddy_led():
-                    active_s: BaySlot = bay_blink_tracker["slot"]
-                    if not active_s or not getattr(active_s, "has_led", True):
+                async def toggle_bay_action():
+                    active_s: BaySlot = bay_action_tracker["slot"]
+                    if not active_s:
                         return
 
-                    is_blinking = bay_blink_tracker["countdown"] > 0
-                    new_state = not is_blinking
+                    mode = getattr(active_s, "illumination_mode", IlluminationMode.SES_LOCATE)
+                    is_active = bay_action_tracker["countdown"] > 0
+                    new_state = not is_active
 
                     ok, msg = chassis_engine.blink_slot(active_s, new_state)
                     if ok:
                         if new_state:
-                            bay_blink_tracker["countdown"] = 60
-                            blink_btn.set_text("Blinking LED (60s)... [Stop]")
-                            blink_btn.props("color=amber-9")
-                            ui.notify(f"Blinking caddy LED for {active_s.slot_id} ({active_s.device_path or 'Empty'})", type="info")
+                            duration = 30 if mode == IlluminationMode.ACTIVITY_STROBE else 60
+                            bay_action_tracker["countdown"] = duration
+                            bay_action_tracker["mode"] = mode
+                            action_btn.set_text(f"{'Strobing' if mode == IlluminationMode.ACTIVITY_STROBE else 'Blinking'} ({duration}s)... [Stop]")
+                            action_btn.props("color=amber-9")
+                            ui.notify(msg, type="info")
                         else:
-                            bay_blink_tracker["countdown"] = 0
-                            blink_btn.set_text("Blink Caddy LED (60s)")
-                            blink_btn.props("color=indigo")
-                            ui.notify(f"Stopped blinking {active_s.slot_id}", type="positive")
+                            bay_action_tracker["countdown"] = 0
+                            btn_text = "Strobe Activity LED (30s)" if mode == IlluminationMode.ACTIVITY_STROBE else "Blink Locate LED (60s)"
+                            btn_col = "teal-8" if mode == IlluminationMode.ACTIVITY_STROBE else "indigo"
+                            action_btn.set_text(btn_text)
+                            action_btn.props(f"color={btn_col}")
+                            ui.notify(f"Stopped on {active_s.slot_id}", type="positive")
                     else:
-                        ui.notify(f"LED Control: {msg}", type="warning")
+                        ui.notify(f"Hardware response: {msg}", type="warning")
 
-                blink_btn = ui.button("Blink Caddy LED (60s)", icon="lightbulb", on_click=toggle_caddy_led).props("dense color=indigo text-xs")
-                no_led_badge = ui.badge("No Physical LED", color="slate").props("text-color=white text-xs")
+                action_btn = ui.button("Blink Locate LED (60s)", icon="lightbulb", on_click=toggle_bay_action).props("dense color=indigo text-xs")
 
             def tick_bay_dialog_timer():
-                if bay_blink_tracker["countdown"] > 0:
-                    bay_blink_tracker["countdown"] -= 1
-                    blink_btn.set_text(f"Blinking LED ({bay_blink_tracker['countdown']}s)... [Stop]")
-                    if bay_blink_tracker["countdown"] <= 0:
-                        if bay_blink_tracker["slot"]:
-                            chassis_engine.blink_slot(bay_blink_tracker["slot"], False)
-                        blink_btn.set_text("Blink Caddy LED (60s)")
-                        blink_btn.props("color=indigo")
+                if bay_action_tracker["countdown"] > 0:
+                    bay_action_tracker["countdown"] -= 1
+                    m = bay_action_tracker["mode"]
+                    label_str = "Strobing Activity" if m == IlluminationMode.ACTIVITY_STROBE else "Blinking Locate"
+                    action_btn.set_text(f"{label_str} ({bay_action_tracker['countdown']}s)... [Stop]")
+                    if bay_action_tracker["countdown"] <= 0:
+                        if bay_action_tracker["slot"]:
+                            chassis_engine.blink_slot(bay_action_tracker["slot"], False)
+                        btn_text = "Strobe Activity LED (30s)" if m == IlluminationMode.ACTIVITY_STROBE else "Blink Locate LED (60s)"
+                        btn_col = "teal-8" if m == IlluminationMode.ACTIVITY_STROBE else "indigo"
+                        action_btn.set_text(btn_text)
+                        action_btn.props(f"color={btn_col}")
 
             ui.timer(1.0, tick_bay_dialog_timer)
 
         def inspect_bay(bay: BaySlot):
-            bay_blink_tracker["slot"] = bay
-            bay_blink_tracker["countdown"] = 0
+            bay_action_tracker["slot"] = bay
+            bay_action_tracker["countdown"] = 0
+            mode = getattr(bay, "illumination_mode", IlluminationMode.SES_LOCATE)
+            bay_action_tracker["mode"] = mode
 
-            # Toggle button visibility based on determined hardware capability
-            has_led = getattr(bay, "has_led", True) and bay.slot_type != "internal"
-            blink_btn.set_visibility(has_led)
-            no_led_badge.set_visibility(not has_led)
-            blink_btn.set_text("Blink Caddy LED (60s)")
-            blink_btn.props("color=indigo")
+            # Configure button visibility based on 4-tier model
+            if mode == IlluminationMode.SES_LOCATE:
+                action_btn.set_visibility(True)
+                action_btn.set_text("Blink Locate LED (60s)")
+                action_btn.props("color=indigo icon=lightbulb")
+            elif mode == IlluminationMode.ACTIVITY_STROBE:
+                action_btn.set_visibility(bool(bay.device_path))
+                action_btn.set_text("Strobe Activity LED (30s)")
+                action_btn.props("color=teal-8 icon=flash_on")
+            else:
+                action_btn.set_visibility(False)
 
             dev_clean = bay.device_path.replace("/dev/", "").strip() if bay.device_path else ""
             title_str = f"{bay.slot_id} — /dev/{dev_clean}" if dev_clean else f"{bay.slot_id} — (Unassigned)"
             bay_dialog_title.set_text(title_str)
             bay_dialog_body.clear()
+            location_guide_container.clear()
 
             matched_d = next((d for d in disk_table.rows if serials_match(d.get("serial", ""), bay.serial)), {})
+
+            # Render Physical Location Guide for blind internal sleds
+            if mode == IlluminationMode.BLIND_INTERNAL:
+                with location_guide_container:
+                    with ui.card().classes("w-full p-3 bg-slate-100 border border-slate-300 rounded gap-1 my-1"):
+                        with ui.row().classes("items-center gap-2 text-slate-800 font-bold text-xs"):
+                            ui.icon("lock", size="1.2rem").classes("text-slate-600")
+                            ui.label("Physical Location Guide (Internal Drive — No LEDs)")
+                        guide_text = bay.location_guide or "Under chassis lid on non-hot-swap mounting bracket."
+                        ui.label(guide_text).classes("text-[11px] text-slate-700 leading-relaxed font-semibold")
+                        ui.label(f"• Drive Serial to verify on label: {bay.serial or 'Unknown'}").classes("text-[11px] font-mono text-blue-900")
+                        ui.label("• Non-Hot-Swap: Requires server lid removal; verify pool health before pulling.").classes("text-[10px] text-amber-900 italic")
 
             with bay_dialog_body:
                 def modal_row(k: str, v: str, is_mono: bool = False, col: str = ""):
@@ -138,7 +171,13 @@ def render_dashboard_view(
                 modal_row("Assigned Pool:", bay.pool or "No Pool", col="text-indigo-900 font-bold")
                 modal_row("Current Temperature:", f"{bay.temp}°C" if bay.temp is not None else "—")
                 modal_row("Hardware Address:", bay.address or "Direct Breakout / Onboard")
-                modal_row("Hardware Locate LED:", "Available" if has_led else "Not Supported (Passive / Internal)", col="text-green-700" if has_led else "text-slate-500")
+
+                illum_labels = {
+                    IlluminationMode.SES_LOCATE: "In-Band SES Locate LED",
+                    IlluminationMode.ACTIVITY_STROBE: "Direct Activity Strobe (Pin 11)",
+                    IlluminationMode.BLIND_INTERNAL: "None (Internal Sled / Under Lid)",
+                }
+                modal_row("Hardware Illumination:", illum_labels.get(mode, "Available"))
 
                 if matched_d:
                     modal_row("Protocol:", matched_d.get("drive_type", "—"), is_mono=True)

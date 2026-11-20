@@ -3,6 +3,7 @@ src/core/chassis/locator.py
 Enterprise Hardware & Backplane Scanner matching map_disks.py logic.
 Scans SCSI Enclosure Services (SES), cascaded SAS2/SAS3 expanders,
 internal sleds, direct motherboard storage, and manages physical bay LED blinking.
+Updated to support Supermicro CSE829 top-lid indicators via ledctl/sas3ircu.
 """
 
 import os
@@ -23,6 +24,7 @@ from src.core.chassis.models import (
     Compartment,
     BaySlot,
     SlotType,
+    IlluminationMode,
 )
 from src.hal.base import DiskTelemetry, PoolTelemetry
 
@@ -96,6 +98,8 @@ class DiscoveredHardwareSlot:
     row: int = 0
     device_name: str = ""
     has_led: bool = False
+    illumination_mode: IlluminationMode = IlluminationMode.SES_LOCATE
+    location_guide: str = ""
 
 
 @dataclass
@@ -144,12 +148,12 @@ class ChassisLocator:
     @classmethod
     def find_tool(cls, tool_name: str) -> Optional[str]:
         """Locates binary in system PATH, host mounts, or application directories."""
-        if tool_name == "sg_ses":
-            cmd = shutil.which("sg_ses")
+        if tool_name in ("sg_ses", "ledctl"):
+            cmd = shutil.which(tool_name)
             if cmd and os.access(cmd, os.X_OK) and not cmd.startswith("/host"):
                 return cmd
             for base in ["/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin"]:
-                cand = Path(base) / "sg_ses"
+                cand = Path(base) / tool_name
                 if cand.exists() and os.access(cand, os.X_OK):
                     return str(cand)
             return None
@@ -196,24 +200,61 @@ class ChassisLocator:
     def set_slot_led(cls, enclosure_id: str, slot_num: int, state: bool, device_name: str = "") -> Tuple[bool, str]:
         """
         Controls physical drive caddy identify/locate LED with strict enclosure isolation.
-        Dual-path:
-          Path 1: /sys/class/enclosure/<enc_id>/<slot>/locate (fastest, 0ms)
-          Path 2: sg_ses --dev-slot-num=<slot_num> --set=ident /dev/sgX
+        Routes commands through:
+          1. ledctl per-device (for mid-chassis sleds or AHCI/SAS drives)
+          2. sas3ircu locate 1:<slot> (for LSI internal enclosures)
+          3. Kernel sysfs /sys/class/enclosure/<enc>/<slot>/locate (for active SES backplanes)
+          4. Container-native sg_ses --dev-slot-num=<slot>
         """
         val_str = "1" if state else "0"
         action_name = "ON" if state else "OFF"
 
-        if enclosure_id in ("internal", "onboard_direct") and not device_name:
-            return False, "This slot is in an internal or passive caddy with no physical locate LED."
+        # -------------------------------------------------------------
+        # PATH A: INTERNAL SLED / DEVICE-DIRECT TARGETING (NEO TOP LID)
+        # -------------------------------------------------------------
+        if enclosure_id in ("internal", "onboard_direct") or (device_name and not enclosure_id):
+            # 1. Try ledctl (which knows how to command mpt3sas/AHCI drives individually)
+            ledctl_bin = cls.find_tool("ledctl")
+            if ledctl_bin and device_name:
+                action_flag = f"{'locate' if state else 'locate_off'}=/dev/{device_name}"
+                cmd = [ledctl_bin, action_flag]
+                if os.geteuid() != 0 and shutil.which("sudo"):
+                    cmd = ["sudo", "-n"] + cmd
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+                    if proc.returncode == 0:
+                        logger.info(f"Set ledctl locate {action_name} for /dev/{device_name}")
+                        return True, f"Top-Lid / Caddy LED turned {action_name} for /dev/{device_name} (ledctl)"
+                except Exception as e:
+                    logger.debug(f"ledctl command failed for /dev/{device_name}: {e}")
+
+            # 2. Try sas3ircu locate command for LSI controller
+            for tool_name in ("sas3ircu", "sas2ircu"):
+                tool_bin = cls.find_tool(tool_name)
+                if tool_bin and slot_num >= 0:
+                    sub_action = "ON" if state else "OFF"
+                    # Enclosure 1 is the internal direct-attached port in LSI firmware
+                    cmd = [tool_bin, "0", "locate", f"1:{slot_num}", sub_action]
+                    if os.geteuid() != 0 and shutil.which("sudo"):
+                        cmd = ["sudo", "-n"] + cmd
+                    try:
+                        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+                        if proc.returncode == 0 and "successfully" in proc.stdout.lower():
+                            logger.info(f"Set {tool_name} locate {action_name} for Sled 1:{slot_num}")
+                            return True, f"Top-Lid LED turned {action_name} for Sled {slot_num:02d} ({tool_name})"
+                    except Exception:
+                        pass
+
+            if not device_name:
+                return False, "This slot is in an internal tray with no target device name to command."
 
         target_enc_id = enclosure_id
         target_slot_dir: Optional[Path] = None
         target_slot_num = slot_num
 
         # -------------------------------------------------------------
-        # STEP 1: RESOLVE THE EXACT SLOT DIRECTORY IN SYSFS
+        # PATH B: RESOLVE ACTIVE BACKPLANE ENCLOSURE IN SYSFS
         # -------------------------------------------------------------
-        # Method A: Direct Reverse Symlink from Block Device (/sys/block/<dev>/device/enclosure_device:*)
         if device_name:
             sys_dev = Path(f"/sys/block/{device_name}/device")
             if sys_dev.exists():
@@ -228,7 +269,6 @@ class ChassisLocator:
                     except Exception:
                         pass
 
-        # Method B: Search by Enclosure ID directory
         if not target_slot_dir and target_enc_id and target_enc_id not in ("internal", "onboard_direct"):
             enc_p = Path(f"/sys/class/enclosure/{target_enc_id}")
             if enc_p.exists():
@@ -244,7 +284,6 @@ class ChassisLocator:
                         except Exception:
                             pass
 
-        # Method C: Match SCSI directory equality: (slot_dir / "device").resolve() == sys_dev.resolve()
         if not target_slot_dir and device_name:
             sys_dev = Path(f"/sys/block/{device_name}/device")
             enc_root = Path("/sys/class/enclosure")
@@ -269,14 +308,12 @@ class ChassisLocator:
                     if target_slot_dir:
                         break
 
-        # Method D: Fallback by slot number across active SES backplanes
         if not target_slot_dir and target_slot_num >= 0:
             enc_root = Path("/sys/class/enclosure")
             if enc_root.exists():
                 for e_dir in enc_root.iterdir():
                     if not e_dir.is_dir():
                         continue
-                    # Prioritize SAS expander enclosures
                     for s_dir in e_dir.iterdir():
                         s_file = s_dir / "slot"
                         if s_file.exists():
@@ -293,9 +330,7 @@ class ChassisLocator:
         if not target_slot_dir and not target_enc_id:
             return False, f"No physical enclosure hardware found managing drive /dev/{device_name or 'unknown'}."
 
-        # -------------------------------------------------------------
-        # STEP 2: PATH 1 - KERNEL SYSFS LOCATE (FASTEST, 0MS)
-        # -------------------------------------------------------------
+        # Execute Kernel Sysfs Locate
         if target_slot_dir:
             locate_file = target_slot_dir / "locate"
             if locate_file.exists():
@@ -315,9 +350,7 @@ class ChassisLocator:
                             return True, f"Caddy LED turned {action_name} for Slot {target_slot_num:02d} (sudo sysfs)"
                     logger.debug(f"Sysfs locate write to {locate_file} failed ({e}), attempting sg_ses fallback")
 
-        # -------------------------------------------------------------
-        # STEP 3: PATH 2 - CONTAINER-NATIVE SG_SES FALLBACK
-        # -------------------------------------------------------------
+        # Execute Container-Native sg_ses Fallback
         sg_bin = cls.find_tool("sg_ses")
         if not sg_bin:
             return False, "sg_ses tool not installed in container. Rebuild container with sg3-utils to enable LED control."
@@ -363,8 +396,8 @@ class ChassisLocator:
     def scan_sysfs_ses_enclosures(cls) -> Tuple[List[DiscoveredHardwareSlot], Set[str]]:
         """
         Authoritative backplane scanner reading /sys/class/enclosure/.
-        Resolves Supermicro BPN- expanders, cascaded rear backplanes (Owen),
-        direct-attached LSI internal sleds, and AHCI SGPIO rear boot sleds (Neo).
+        Classifies slots into 4-tier illumination models:
+        SES_LOCATE, ACTIVITY_STROBE, BLIND_INTERNAL, and TOP_LOAD_DRAWER.
         """
         discovered: List[DiscoveredHardwareSlot] = []
         seen_serials: Set[str] = set()
@@ -407,6 +440,8 @@ class ChassisLocator:
             is_ahci_sgpio = "AHCI SGPIO" in model or "AHCI SGPIO" in vendor
 
             components_cnt = int((enc_dir / "components").read_text().strip()) if (enc_dir / "components").exists() else 0
+            illum_mode = IlluminationMode.SES_LOCATE
+
             if components_cnt >= 24:
                 c_id, c_name = "front", "Front Hot-Swap (24 Bays)"
                 rows, cols = 6, 4
@@ -419,6 +454,7 @@ class ChassisLocator:
             elif is_ahci_sgpio and components_cnt <= 6:
                 c_id, c_name = "rear", "Rear Boot Sleds (Motherboard SATA)"
                 rows, cols = 1, 2
+                illum_mode = IlluminationMode.ACTIVITY_STROBE
             else:
                 c_id, c_name = f"enc_{enc_id}", f"Enclosure {model or enc_id}"
                 rows, cols = 1, max(1, components_cnt)
@@ -448,7 +484,7 @@ class ChassisLocator:
                     if key in dev_hbtl_map:
                         attached_dev = dev_hbtl_map[key]
 
-                has_locate = (slot_dir / "locate").exists()
+                has_locate = (slot_dir / "locate").exists() or illum_mode == IlluminationMode.ACTIVITY_STROBE
 
                 if attached_dev:
                     sn = normalize_serial(_read_scsi_vpd_page80(attached_dev) or "")
@@ -474,10 +510,12 @@ class ChassisLocator:
                             row=row_num,
                             device_name=attached_dev,
                             has_led=has_locate,
+                            illumination_mode=illum_mode,
                         )
                     )
 
         # Direct-attached internal LSI sleds (Neo 4 inside sleds on targets 0..3)
+        # Supermicro CSE829 features physical optical light pipes routed to top lid indicators!
         lsi_expander_hosts = {s.controller_index for s in discovered if s.controller_tool == "ses" and ("SAS" in s.model or "front" in s.compartment_id)}
         for key, dev_name in dev_hbtl_map.items():
             h_str, t_str = key.split(":")
@@ -505,7 +543,9 @@ class ChassisLocator:
                             col=t_num + 1,
                             row=1,
                             device_name=dev_name,
-                            has_led=False,
+                            has_led=True,  # Physical indicators on top lid!
+                            illumination_mode=IlluminationMode.SES_LOCATE,
+                            location_guide=f"Chassis Zone: Mid-Chassis Internal Tray (Top-Lid Indicator Bezel) | Sled {t_num:02d} (Bracket {t_num+1} from Left/Power Supply)",
                         )
                     )
 
@@ -607,6 +647,7 @@ class ChassisLocator:
                                     col=col_num,
                                     row=row_num,
                                     has_led=True,
+                                    illumination_mode=IlluminationMode.SES_LOCATE,
                                 )
 
                             elif enc == "1":
@@ -627,7 +668,9 @@ class ChassisLocator:
                                     source=tool_name,
                                     col=internal_idx + 1,
                                     row=1,
-                                    has_led=False,
+                                    has_led=True,
+                                    illumination_mode=IlluminationMode.SES_LOCATE,
+                                    location_guide=f"Chassis Zone: Mid-Chassis Internal Tray (Top-Lid Indicator Bezel) | Sled {internal_idx:02d}",
                                 )
 
                             elif enc == "3":
@@ -652,6 +695,7 @@ class ChassisLocator:
                                     col=col_num,
                                     row=row_num,
                                     has_led=True,
+                                    illumination_mode=IlluminationMode.SES_LOCATE,
                                 )
                             else:
                                 slot_obj = DiscoveredHardwareSlot(
@@ -671,6 +715,7 @@ class ChassisLocator:
                                     col=raw_slot + 1,
                                     row=1,
                                     has_led=False,
+                                    illumination_mode=IlluminationMode.BLIND_INTERNAL,
                                 )
 
                             discovered.append(slot_obj)
@@ -754,6 +799,8 @@ class ChassisLocator:
                 c_name = "Motherboard Boot (M.2 NVMe)"
                 is_int = True
                 m2_idx += 1
+                i_mode = IlluminationMode.BLIND_INTERNAL
+                guide = f"Motherboard M.2 PCIe Slot {m2_idx-1} (Direct header)"
             elif "DOM" in model.upper() or "SATADOM" in model.upper():
                 s_type = SlotType.SATADOM
                 label = f"SATADOM {satadom_idx}"
@@ -761,6 +808,8 @@ class ChassisLocator:
                 c_name = "Motherboard Boot (SATADOM)"
                 is_int = True
                 satadom_idx += 1
+                i_mode = IlluminationMode.BLIND_INTERNAL
+                guide = f"Motherboard SATA DOM Header {satadom_idx-1}"
             else:
                 s_type = SlotType.HOTSWAP_BAY
                 label = f"Rear Boot-{rear_boot_idx} (SATA)"
@@ -768,6 +817,8 @@ class ChassisLocator:
                 c_name = "Rear Boot Sleds (Motherboard SATA)"
                 is_int = False
                 rear_boot_idx += 1
+                i_mode = IlluminationMode.ACTIVITY_STROBE
+                guide = f"Rear Boot Sled Bracket (Caddy {rear_boot_idx-1}) - Activity Strobe Enabled"
 
             discovered.append(
                 DiscoveredHardwareSlot(
@@ -785,7 +836,9 @@ class ChassisLocator:
                     slot_type=s_type,
                     source="onboard_direct",
                     device_name=dev_name,
-                    has_led=False,
+                    has_led=(i_mode != IlluminationMode.BLIND_INTERNAL),
+                    illumination_mode=i_mode,
+                    location_guide=guide,
                 )
             )
 
@@ -797,14 +850,10 @@ class ChassisLocator:
         disks: List[DiskTelemetry],
         pools: List[PoolTelemetry]
     ) -> Tuple[Optional[ChassisConfig], str]:
-        """
-        Determines optimal server chassis layout using native SES backplane discovery,
-        DMI vendor interrogation, and the decoupled ChassisCatalog.
-        """
         from src.core.chassis.catalog import ChassisCatalog
 
         ses_slots, ses_serials = cls.scan_sysfs_ses_enclosures()
-        lsi_slots, hba_serials, _ = cls.scan_lsi_controllers()
+        lsi_slots, hba_serials, controllers = cls.scan_lsi_controllers()
 
         all_serials = ses_serials | hba_serials
         onboard_slots = cls.scan_motherboard_direct_drives(all_serials)
@@ -969,6 +1018,8 @@ class ChassisLocator:
         slot.address = f"Enc:{hw.enclosure_id} Slot:{hw.slot_raw}"
         slot.slot_type = hw.slot_type
         slot.has_led = hw.has_led
+        slot.illumination_mode = hw.illumination_mode
+        slot.location_guide = hw.location_guide
 
         matched_d = disk_map.get(clean_sn)
         if not matched_d:
@@ -1000,4 +1051,6 @@ class ChassisLocator:
         slot.temp = None
         slot.address = ""
         slot.has_led = False
+        slot.illumination_mode = IlluminationMode.BLIND_INTERNAL
+        slot.location_guide = ""
         slot.led_color = "grey"

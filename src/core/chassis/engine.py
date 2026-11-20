@@ -1,6 +1,8 @@
 """
 src/core/chassis/engine.py
-Manages chassis layout persistence, telemetry enrichment, caddy LED control, and geometric transforms.
+Manages chassis layout persistence, telemetry enrichment, caddy LED control,
+direct I/O activity strobing, and geometric grid transforms.
+Updated to support Supermicro CSE829 top-lid indicators and device-isolated locate execution.
 """
 
 import os
@@ -8,6 +10,7 @@ import sys
 import json
 import shutil
 import re
+import asyncio
 import logging
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
@@ -20,6 +23,7 @@ from src.core.chassis.models import (
     Compartment,
     BaySlot,
     SlotType,
+    IlluminationMode,
 )
 from src.core.chassis.locator import ChassisLocator, normalize_serial, serials_match
 from src.hal.base import DiskTelemetry, PoolTelemetry
@@ -55,6 +59,7 @@ class ChassisEngine:
         self.config_path = config_path
         self.is_customized: bool = self.config_path.exists()
         self.config: ChassisConfig = self.load_config()
+        self._active_strobe_tasks: Dict[str, asyncio.Task] = {}
 
     @staticmethod
     def recommend_preset(disk_count: int) -> str:
@@ -94,11 +99,26 @@ class ChassisEngine:
         except Exception as e:
             logger.error(f"Error saving chassis config: {e}")
 
+    # -------------------------------------------------------------
+    # PHYSICAL LED CONTROL (SES LOCATE VS. ACTIVITY STROBE)
+    # -------------------------------------------------------------
     def blink_slot(self, slot: BaySlot, state: bool) -> Tuple[bool, str]:
-        """Controls physical drive caddy identify/locate LED for a bay slot."""
-        if not getattr(slot, "has_led", True) or slot.slot_type == SlotType.INTERNAL_SLED:
-            return False, f"Slot {slot.slot_id} is in a passive caddy or direct header with no physical locate LED."
+        """Controls physical drive caddy identify/locate LED or initiates activity strobe."""
+        mode = getattr(slot, "illumination_mode", IlluminationMode.SES_LOCATE)
 
+        if mode == IlluminationMode.BLIND_INTERNAL:
+            guide = slot.location_guide or "Under chassis lid on non-hot-swap mounting bracket."
+            return False, f"Internal drive has no physical LED. {guide}"
+
+        clean_dev = slot.device_path.replace("/dev/", "").strip() if slot.device_path else ""
+
+        # Activity Strobe Mode (For passive caddies with light pipes like Neo rear boot)
+        if mode == IlluminationMode.ACTIVITY_STROBE:
+            if not clean_dev:
+                return False, "Cannot strobe activity on an empty bay."
+            return self.trigger_activity_strobe(clean_dev, state)
+
+        # Standard In-Band SES Locate Mode or Mid-Sled Top-Lid Locate
         enc_id = ""
         slot_raw = 0
 
@@ -115,8 +135,46 @@ class ChassisEngine:
             if m_num:
                 slot_raw = int(m_num.group(0))
 
-        clean_dev = slot.device_path.replace("/dev/", "").strip() if slot.device_path else ""
+        # Direct Mid-Sled handling on Supermicro chassis:
+        # Prevent any internal sled from routing to front expander
+        if slot.slot_type == SlotType.INTERNAL_SLED or "inside" in slot.slot_id.lower() or enc_id == "internal":
+            enc_id = "internal"
+
         return ChassisLocator.set_slot_led(enc_id, slot_raw, state, clean_dev)
+
+    def trigger_activity_strobe(self, dev_name: str, state: bool, duration: int = 30) -> Tuple[bool, str]:
+        """Spawns non-destructive direct I/O read pulses to flash physical activity LEDs."""
+        dev_path = f"/dev/{dev_name}"
+
+        # If turning off, cancel background strobe task
+        if not state:
+            if dev_name in self._active_strobe_tasks:
+                task = self._active_strobe_tasks.pop(dev_name)
+                task.cancel()
+            return True, f"Stopped activity strobe on {dev_path}"
+
+        if dev_name in self._active_strobe_tasks:
+            self._active_strobe_tasks.pop(dev_name).cancel()
+
+        async def _strobe_worker():
+            t_end = asyncio.get_event_loop().time() + duration
+            try:
+                while asyncio.get_event_loop().time() < t_end:
+                    proc = await asyncio.create_subprocess_exec(
+                        "dd", f"if={dev_path}", "of=/dev/null", "bs=1M", "count=32", "iflag=direct", "status=none",
+                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+                    )
+                    await proc.wait()
+                    await asyncio.sleep(0.3)
+            except asyncio.CancelledError:
+                pass
+            finally:
+                self._active_strobe_tasks.pop(dev_name, None)
+
+        task = asyncio.create_task(_strobe_worker())
+        self._active_strobe_tasks[dev_name] = task
+        logger.info(f"Started activity LED read strobe on {dev_path} ({duration}s)")
+        return True, f"Flashing activity LED on {dev_path} ({duration}s strobe)"
 
     # -------------------------------------------------------------
     # GEOMETRIC GRID TRANSFORMS (Row/Col Major & Inversions)
@@ -215,6 +273,11 @@ class ChassisEngine:
         disk_by_dev = {d.name.strip(): d for d in disks if d.name}
 
         for comp in self.config.compartments:
+            if comp.is_external and not comp.is_powered_on:
+                for slot in comp.slots:
+                    slot.led_color = "grey"
+                continue
+
             for slot in comp.slots:
                 matched: Optional[DiskTelemetry] = None
                 slot_sn = normalize_serial(slot.serial)
@@ -237,7 +300,7 @@ class ChassisEngine:
                     slot.model = matched.model
                     slot.capacity = matched.capacity_human
                     slot.temp = matched.temperature_c if matched.temperature_c > 0 else None
-                    slot.has_led = matched.has_led
+                    slot.has_led = matched.has_led or (slot.slot_type == SlotType.INTERNAL_SLED)
                     if matched.pool:
                         slot.pool = matched.pool
 
