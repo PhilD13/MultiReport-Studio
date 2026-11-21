@@ -1,7 +1,7 @@
 """
 src/core/chassis/drift.py
 Audits physical controller slots against saved layouts using drive serial numbers.
-Suppresses missing drive alarms for powered-off external JBOD expansion shelves.
+Includes positional fallback in apply_drift_resolution to resolve swapped boot drives.
 """
 
 import sys
@@ -71,14 +71,11 @@ class ChassisDriftAuditor:
             (s.compartment_id, s.bay_label): s for s in live_slots
         }
 
-        # Set of active enclosure IDs detected in live hardware
         active_enclosure_ids = {s.enclosure_id for s in live_slots if s.enclosure_id}
 
         for comp in saved_config.compartments:
-            # Check if this is an external JBOD shelf that is currently powered off
             is_shelf_offline = False
             if comp.is_external:
-                # If bound to a specific enclosure WWN/ID, check if present in live scan
                 if comp.enclosure_wwn and comp.enclosure_wwn not in active_enclosure_ids:
                     is_shelf_offline = True
                 elif not any(s.compartment_id == comp.id for s in live_slots):
@@ -189,11 +186,25 @@ class ChassisDriftAuditor:
             (s.compartment_id, s.bay_label): s for s in live_slots
         }
 
+        # Build fallback list of live slots per compartment ordered by slot_raw
+        live_by_comp: Dict[str, List[DiscoveredHardwareSlot]] = {}
+        for s in live_slots:
+            live_by_comp.setdefault(s.compartment_id, []).append(s)
+        for c_id in live_by_comp:
+            live_by_comp[c_id].sort(key=lambda x: x.slot_raw)
+
         for comp in saved_config.compartments:
-            for slot in comp.slots:
+            comp_candidates = live_by_comp.get(comp.id, [])
+
+            for slot_idx, slot in enumerate(comp.slots):
                 key = (comp.id, slot.slot_id)
-                if key in live_by_bay:
-                    live_slot = live_by_bay[key]
+                live_slot = live_by_bay.get(key)
+
+                # Positional fallback if bay names differ (e.g. Rear Boot-L vs Rear Boot-0)
+                if not live_slot and slot_idx < len(comp_candidates):
+                    live_slot = comp_candidates[slot_idx]
+
+                if live_slot:
                     slot.serial = live_slot.serial
                     slot.model = live_slot.model
                     slot.device_path = live_slot.device_path

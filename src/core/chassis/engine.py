@@ -1,8 +1,8 @@
 """
 src/core/chassis/engine.py
 Manages chassis layout persistence, telemetry enrichment, caddy LED control,
-direct I/O activity strobing, and geometric grid transforms.
-Updated to support Supermicro CSE829 top-lid indicators and device-isolated locate execution.
+distinctive in-band Pin 11 activity strobing, and geometric grid transforms.
+Completely removes hardcoded drive letters; illumination is strictly topology-driven.
 """
 
 import os
@@ -100,25 +100,25 @@ class ChassisEngine:
             logger.error(f"Error saving chassis config: {e}")
 
     # -------------------------------------------------------------
-    # PHYSICAL LED CONTROL (SES LOCATE VS. ACTIVITY STROBE)
+    # PHYSICAL LED CONTROL (OOB SES VS. INBAND PIN 11 VS. NONE)
     # -------------------------------------------------------------
     def blink_slot(self, slot: BaySlot, state: bool) -> Tuple[bool, str]:
-        """Controls physical drive caddy identify/locate LED or initiates activity strobe."""
-        mode = getattr(slot, "illumination_mode", IlluminationMode.SES_LOCATE)
+        """Controls physical drive caddy identify/locate LED or initiates activity pulse."""
+        clean_dev = slot.device_path.replace("/dev/", "").strip() if slot.device_path else ""
+        mode = getattr(slot, "illumination_mode", IlluminationMode.OOB_SES)
 
-        if mode == IlluminationMode.BLIND_INTERNAL:
+        # Mode: NONE (Blind internal slot / no LEDs)
+        if mode in (IlluminationMode.NONE, IlluminationMode.BLIND_INTERNAL):
             guide = slot.location_guide or "Under chassis lid on non-hot-swap mounting bracket."
             return False, f"Internal drive has no physical LED. {guide}"
 
-        clean_dev = slot.device_path.replace("/dev/", "").strip() if slot.device_path else ""
-
-        # Activity Strobe Mode (For passive caddies with light pipes like Neo rear boot)
-        if mode == IlluminationMode.ACTIVITY_STROBE:
+        # Mode: INBAND_PIN11 (Distinctive Pin 11 read pulse)
+        if mode in (IlluminationMode.INBAND_PIN11, IlluminationMode.ACTIVITY_STROBE):
             if not clean_dev:
-                return False, "Cannot strobe activity on an empty bay."
+                return False, f"Cannot strobe activity on {slot.slot_id}: bay is unpopulated."
             return self.trigger_activity_strobe(clean_dev, state)
 
-        # Standard In-Band SES Locate Mode or Mid-Sled Top-Lid Locate
+        # Mode: OOB_SES (In-band SES expander beacon)
         enc_id = ""
         slot_raw = 0
 
@@ -135,46 +135,48 @@ class ChassisEngine:
             if m_num:
                 slot_raw = int(m_num.group(0))
 
-        # Direct Mid-Sled handling on Supermicro chassis:
-        # Prevent any internal sled from routing to front expander
-        if slot.slot_type == SlotType.INTERNAL_SLED or "inside" in slot.slot_id.lower() or enc_id == "internal":
-            enc_id = "internal"
-
         return ChassisLocator.set_slot_led(enc_id, slot_raw, state, clean_dev)
 
     def trigger_activity_strobe(self, dev_name: str, state: bool, duration: int = 30) -> Tuple[bool, str]:
-        """Spawns non-destructive direct I/O read pulses to flash physical activity LEDs."""
+        """
+        Executes a distinctive 'heartbeat' triple-pulse direct I/O read cadence:
+        3 rapid 120ms read bursts separated by 80ms pauses, followed by a 700ms dark pause.
+        Unmistakable to human eyes compared to random background ZFS traffic.
+        """
         dev_path = f"/dev/{dev_name}"
 
-        # If turning off, cancel background strobe task
         if not state:
             if dev_name in self._active_strobe_tasks:
                 task = self._active_strobe_tasks.pop(dev_name)
                 task.cancel()
-            return True, f"Stopped activity strobe on {dev_path}"
+            return True, f"Stopped activity pulse on {dev_path}"
 
         if dev_name in self._active_strobe_tasks:
             self._active_strobe_tasks.pop(dev_name).cancel()
 
-        async def _strobe_worker():
+        async def _heartbeat_worker():
             t_end = asyncio.get_event_loop().time() + duration
             try:
                 while asyncio.get_event_loop().time() < t_end:
-                    proc = await asyncio.create_subprocess_exec(
-                        "dd", f"if={dev_path}", "of=/dev/null", "bs=1M", "count=32", "iflag=direct", "status=none",
-                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-                    )
-                    await proc.wait()
-                    await asyncio.sleep(0.3)
+                    for _ in range(3):
+                        proc = await asyncio.create_subprocess_exec(
+                            "dd", f"if={dev_path}", "of=/dev/null", "bs=64k", "count=8", "iflag=direct", "status=none",
+                            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+                        )
+                        await proc.wait()
+                        await asyncio.sleep(0.08)
+                    await asyncio.sleep(0.7)
             except asyncio.CancelledError:
                 pass
+            except Exception as e:
+                logger.error(f"Error during Pin 11 pulse on {dev_path}: {e}")
             finally:
                 self._active_strobe_tasks.pop(dev_name, None)
 
-        task = asyncio.create_task(_strobe_worker())
+        task = asyncio.create_task(_heartbeat_worker())
         self._active_strobe_tasks[dev_name] = task
-        logger.info(f"Started activity LED read strobe on {dev_path} ({duration}s)")
-        return True, f"Flashing activity LED on {dev_path} ({duration}s strobe)"
+        logger.info(f"Started Pin 11 heartbeat pulse on {dev_path} ({duration}s)")
+        return True, f"Pulsing Pin 11 heartbeat on {dev_path} ({duration}s)"
 
     # -------------------------------------------------------------
     # GEOMETRIC GRID TRANSFORMS (Row/Col Major & Inversions)
@@ -273,6 +275,11 @@ class ChassisEngine:
         disk_by_dev = {d.name.strip(): d for d in disks if d.name}
 
         for comp in self.config.compartments:
+            # Synchronize compartment illumination mode with topology groups configuration
+            grp_key = comp.topology_group_id or comp.id
+            if grp_key in self.config.topology_groups:
+                comp.illumination_mode = IlluminationMode(self.config.topology_groups[grp_key])
+
             if comp.is_external and not comp.is_powered_on:
                 for slot in comp.slots:
                     slot.led_color = "grey"
@@ -290,7 +297,8 @@ class ChassisEngine:
                                 matched = v
                                 break
 
-                elif slot.device_path:
+                # Secondary match by device path (/dev/sdq, /dev/sdr)
+                if not matched and slot.device_path:
                     dev_clean = slot.device_path.replace("/dev/", "").strip()
                     if dev_clean in disk_by_dev:
                         matched = disk_by_dev[dev_clean]
@@ -300,9 +308,17 @@ class ChassisEngine:
                     slot.model = matched.model
                     slot.capacity = matched.capacity_human
                     slot.temp = matched.temperature_c if matched.temperature_c > 0 else None
-                    slot.has_led = matched.has_led or (slot.slot_type == SlotType.INTERNAL_SLED)
                     if matched.pool:
                         slot.pool = matched.pool
+
+                    # Apply illumination mode purely by topology group or compartment setting
+                    slot_grp = slot.topology_group_id or grp_key
+                    if slot_grp in self.config.topology_groups:
+                        slot.illumination_mode = IlluminationMode(self.config.topology_groups[slot_grp])
+                    else:
+                        slot.illumination_mode = getattr(slot, "illumination_mode", comp.illumination_mode)
+
+                    slot.has_led = (slot.illumination_mode != IlluminationMode.NONE)
 
                     offset = 0
                     if custom_drives and matched.serial in custom_drives:

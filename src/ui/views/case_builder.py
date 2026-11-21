@@ -2,8 +2,8 @@
 src/ui/views/case_builder.py
 Interactive Chassis & Drive Bay Layout Builder.
 Supports automated backplane topology scanning, Supermicro SC847/CSE829 geometry,
-semantic 3-point orientation calibration (Blink 00, 01, Last by hardware slot number),
-layout transforms, and verified physical LED blinking.
+full controller inventory cards (including active motherboard SATA),
+3-point orientation calibration, and physical LED controls.
 """
 
 import uuid
@@ -20,6 +20,7 @@ from src.core.chassis import (
     ChassisConfig,
     Compartment,
     SlotType,
+    IlluminationMode,
     ChassisRenderer,
     BaySlot,
     ChassisLocator,
@@ -123,7 +124,7 @@ def render_case_builder_view(
                     ui.icon("inventory_2", size="1.8rem").classes("text-slate-800")
                     with ui.column().classes("gap-0"):
                         ui.label("Chassis & Drive Bay Layout Builder").classes("text-xl font-bold text-slate-800")
-                        ui.label("Select enterprise vendor presets, auto-detect backplanes, and calibrate geometry.").classes("text-xs text-slate-500")
+                        ui.label("Calibrate backplane orientation, map physical controllers, and manage layout presets.").classes("text-xs text-slate-500")
 
                 with ui.row().classes("items-center gap-2 flex-wrap"):
                     async def run_auto_detect():
@@ -137,6 +138,20 @@ def render_case_builder_view(
                         onboard_slots = ChassisLocator.scan_motherboard_direct_drives(all_serials)
                         active_slots = ses_slots if ses_slots else lsi_slots
                         all_live = active_slots + onboard_slots
+
+                        # Add active motherboard SATA controller to inventory list if onboard drives exist
+                        onboard_sata_cnt = sum(1 for s in onboard_slots if s.compartment_id == "rear")
+                        if onboard_sata_cnt > 0 and not any(c.tool == "ahci" for c in controllers):
+                            controllers.append(
+                                DiscoveredController(
+                                    tool="ahci",
+                                    index=0,
+                                    name="Intel SATA Controller [AHCI]",
+                                    is_active=True,
+                                    drive_count=onboard_sata_cnt,
+                                    enclosures={"Motherboard SATA (Rear Boot)"}
+                                )
+                            )
 
                         auto_btn.props(remove="loading")
 
@@ -184,6 +199,7 @@ def render_case_builder_view(
 
                     drift_btn = ui.button("Check Hardware Drift", icon="fact_check", on_click=run_drift_check).props("dense flat color=teal text-xs")
 
+                    ui.button("Calibrate Backplane LEDs", icon="tune", on_click=lambda: open_calibration_wizard()).props("dense flat color=indigo-9 text-xs")
                     ui.button("Save as New Preset", icon="bookmark_add", on_click=lambda: save_preset_dialog.open()).props("dense flat color=purple-8 text-xs")
                     ui.button("Add Compartment", icon="add_box", on_click=lambda: add_comp_dialog.open()).props("dense flat color=secondary text-xs")
 
@@ -390,9 +406,9 @@ def render_case_builder_view(
                     ui.button("Apply Preset", icon="view_quilt", on_click=apply_catalog_preset).props("dense flat color=secondary")
 
         # =========================================================
-        # 5. MODAL: AUTO-DISCOVERY REVIEW
+        # 5. MODAL: AUTO-DISCOVERY REVIEW (RESTORED CONTROLLERS GRID)
         # =========================================================
-        with ui.dialog() as auto_detect_dialog, ui.card().classes("w-[780px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
+        with ui.dialog() as auto_detect_dialog, ui.card().classes("w-[820px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
             with ui.row().classes("items-center gap-2 border-b pb-2 w-full"):
                 ui.icon("auto_fix_high", size="1.8rem").classes("text-indigo-600")
                 ui.label("Backplane & Controller Auto-Discovery").classes("text-lg font-bold text-slate-800")
@@ -402,15 +418,36 @@ def render_case_builder_view(
             def render_discovery_modal():
                 discovery_modal_body.clear()
                 with discovery_modal_body:
+                    controllers: List[DiscoveredController] = detected_state["controllers"]
                     all_live: List[DiscoveredHardwareSlot] = detected_state["all_live"]
                     rec_msg: str = detected_state["rec_msg"]
 
-                    ui.label(f"Discovered {len(all_live)} Physical Slots:").classes("font-bold text-xs text-slate-700")
-                    for s in all_live[:10]:
-                        led_tag = "[LED Ready]" if s.has_led else "[Passive/No LED]"
-                        ui.label(f"• {s.bay_label} in {s.compartment_name} -> {s.device_name or 'Empty'} {led_tag}").classes("text-xs font-mono text-slate-700")
-                    if len(all_live) > 10:
-                        ui.label(f"... and {len(all_live) - 10} more physical slots").classes("text-xs text-slate-400 italic")
+                    # 1. Detected Storage Controllers Cards
+                    ui.label("Detected Storage Controllers & HBAs:").classes("font-bold text-xs text-slate-700")
+                    with ui.row().classes("w-full gap-2 flex-wrap"):
+                        if controllers:
+                            for ctrl in controllers:
+                                bg_c = "bg-green-50 border-green-300" if ctrl.is_active else "bg-slate-100 border-slate-300"
+                                badge_c = "green-8" if ctrl.is_active else "slate"
+                                stat_txt = f"{ctrl.drive_count} Drives Active" if ctrl.is_active else "Standby / Empty (0 Drives)"
+                                with ui.card().classes(f"p-2.5 border {bg_c} rounded shadow-2xs flex-1 min-w-[220px]"):
+                                    with ui.row().classes("justify-between items-center w-full"):
+                                        ui.label(f"{ctrl.name}").classes("font-bold text-xs text-slate-800")
+                                        ui.badge(stat_txt, color=badge_c).props("text-color=white text-[10px]")
+                                    enc_str = ", ".join(f"{e}" for e in sorted(ctrl.enclosures)) if ctrl.enclosures else "Direct / No Expander"
+                                    ui.label(f"Channels: {enc_str}").classes("text-[10px] text-slate-500 font-mono mt-1")
+                        else:
+                            ui.label("No discrete SAS/RAID controllers enumerated; direct SATA/NVMe discovery active.").classes("text-xs text-slate-500 italic")
+
+                    ui.separator().classes("my-1")
+
+                    # 2. Discovered Slots Summary
+                    ui.label(f"Discovered Physical Drive Slots ({len(all_live)} Total):").classes("font-bold text-xs text-slate-700")
+                    for s in all_live[:12]:
+                        method_tag = f"[{s.illumination_mode.value.upper()}]"
+                        ui.label(f"• {s.bay_label} in {s.compartment_name} -> {s.device_name or 'Empty'} (S/N: {s.serial or '—'}) {method_tag}").classes("text-xs font-mono text-slate-700")
+                    if len(all_live) > 12:
+                        ui.label(f"... and {len(all_live) - 12} more physical slots").classes("text-xs text-slate-400 italic")
 
                     with ui.card().classes("w-full p-3 bg-indigo-50 border border-indigo-200 rounded mt-2"):
                         ui.label("Catalog Recommendation:").classes("font-bold text-xs text-indigo-950")
@@ -433,59 +470,152 @@ def render_case_builder_view(
                 ui.button("Adopt Recommended Preset", icon="done_all", on_click=adopt_recommended).props("dense color=primary text-xs")
 
         # =========================================================
-        # 6. DIALOG: SAVE PRESET & ADD COMPARTMENT
+        # 6. USER-IN-THE-LOOP CALIBRATION WIZARD MODAL
         # =========================================================
-        with ui.dialog() as save_preset_dialog, ui.card().classes("w-[500px] p-6 gap-3 border border-slate-300 shadow-2xl"):
-            ui.label("Save as Reusable Preset Template").classes("text-lg font-bold text-slate-800")
-            tpl_id_in = ui.input(label="Preset Identifier", value=f"custom_{uuid.uuid4().hex[:6]}").classes("w-full").props("dense outlined")
-            tpl_vendor_in = ui.input(label="Vendor / Category", value="Custom User Presets").classes("w-full").props("dense outlined")
-            tpl_model_in = ui.input(label="Chassis Model Name", value=chassis_engine.config.name or "Custom Layout").classes("w-full").props("dense outlined")
+        calib_state = {
+            "groups": [],
+            "current_idx": 0,
+            "stage": "oob",
+            "active_dev": None,
+        }
 
-            with ui.row().classes("justify-end w-full gap-2 mt-4"):
-                ui.button("Cancel", on_click=save_preset_dialog.close).props("flat dense")
+        with ui.dialog() as calib_dialog, ui.card().classes("w-[680px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
+            with ui.row().classes("items-center justify-between w-full border-b pb-2"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.icon("tune", size="1.6rem").classes("text-indigo-700")
+                    ui.label("Backplane & Enclosure LED Calibration Wizard").classes("text-lg font-bold text-slate-800")
+                ui.button(icon="close", on_click=calib_dialog.close).props("flat dense round")
 
-                def execute_save_preset():
-                    ok, msg = ChassisCatalog.save_user_preset(
-                        config=chassis_engine.config,
-                        preset_id=tpl_id_in.value,
-                        vendor=tpl_vendor_in.value,
-                        model_name=tpl_model_in.value,
-                    )
-                    save_preset_dialog.close()
-                    ui.notify(msg, type="positive" if ok else "negative")
+            calib_body = ui.column().classes("w-full gap-3 my-2")
 
-                ui.button("Save Template", icon="save", on_click=execute_save_preset).props("color=primary dense")
+            def render_calibration_step():
+                calib_body.clear()
+                groups = calib_state["groups"]
+                idx = calib_state["current_idx"]
 
-        with ui.dialog() as add_comp_dialog, ui.card().classes("w-[520px] p-6 gap-3 border border-slate-300 shadow-2xl"):
-            ui.label("Add Custom Compartment").classes("text-lg font-bold text-slate-800")
-            comp_name_in = ui.input(label="Compartment Title", value="Custom Bays").classes("w-full").props("dense outlined")
-            comp_internal_cb = ui.checkbox("Internal Device (Lid Required)", value=False).props("dense")
-            with ui.row().classes("w-full gap-4"):
-                comp_rows_in = ui.number("Rows", value=3, min=1, max=20).classes("flex-1").props("dense outlined")
-                comp_cols_in = ui.number("Columns", value=4, min=1, max=20).classes("flex-1").props("dense outlined")
+                if idx >= len(groups):
+                    with calib_body:
+                        with ui.card().classes("w-full p-4 bg-green-50 border border-green-200 text-center"):
+                            ui.icon("check_circle", size="2.5rem").classes("text-green-700 mb-1")
+                            ui.label("Calibration Complete!").classes("text-base font-bold text-green-900")
+                            ui.label("All backplane groups have been validated and saved permanently.").classes("text-xs text-green-700")
+                        with ui.row().classes("justify-end w-full mt-3"):
+                            ui.button("Finish & Apply", icon="check", on_click=finish_calibration).props("color=primary dense")
+                    return
 
-            with ui.row().classes("justify-end w-full gap-2 mt-4"):
-                ui.button("Cancel", on_click=add_comp_dialog.close).props("flat dense")
+                grp = groups[idx]
+                target_slot = grp["rep_slot"]
+                dev_name = target_slot.device_path.replace("/dev/", "").strip()
+                calib_state["active_dev"] = dev_name
 
-                def create_custom_compartment():
-                    rows = int(comp_rows_in.value or 1)
-                    cols = int(comp_cols_in.value or 1)
-                    slots = [BaySlot(slot_id=f"Bay {i+1:02d}") for i in range(rows * cols)]
-                    new_comp = Compartment(
-                        id=f"comp_{uuid.uuid4().hex[:6]}",
-                        name=comp_name_in.value.strip() or "Custom Section",
-                        is_internal=comp_internal_cb.value,
-                        rows=rows,
-                        cols=cols,
-                        slots=slots,
-                    )
-                    chassis_engine.config.compartments.append(new_comp)
-                    chassis_engine.save_config()
-                    add_comp_dialog.close()
-                    ui.notify(f"Added '{new_comp.name}' with {len(slots)} bays!", type="positive")
-                    render_editor.refresh()
+                with calib_body:
+                    ui.badge(f"Testing Group {idx+1} of {len(groups)}", color="blue-8").props("text-color=white text-xs")
+                    ui.label(f"Hardware Group: {grp['name']}").classes("font-bold text-base text-slate-800")
+                    ui.label(f"Representative Drive: /dev/{dev_name} ({target_slot.slot_id} • S/N: {target_slot.serial})").classes("font-mono text-xs text-blue-900")
 
-                ui.button("Create Compartment", icon="check", on_click=create_custom_compartment).props("color=primary dense")
+                    if calib_state["stage"] == "oob":
+                        with ui.card().classes("w-full p-4 bg-indigo-50 border border-indigo-200 gap-2"):
+                            ui.label("Step 1: Testing Out-of-Band Locate LED (SES / SGPIO)").classes("font-bold text-sm text-indigo-950")
+                            ui.label("Triggering hardware locate beacon on this drive. Look at your server rack:").classes("text-xs text-indigo-800")
+                            ui.label("Is a physical Blue or Red Locate/Fault LED blinking on this drive caddy?").classes("text-xs font-bold text-slate-800 mt-1")
+
+                        with ui.row().classes("justify-between w-full mt-3"):
+                            ui.button("Skip Group", on_click=skip_group).props("flat dense text-xs")
+                            with ui.row().classes("gap-2"):
+                                ui.button("No (Try In-Band)", icon="close", on_click=lambda: advance_to_stage("inband")).props("dense color=amber-9 text-xs")
+                                ui.button("Yes (LED Is Blinking)", icon="check", on_click=lambda: save_group_method("oob_ses")).props("dense color=positive text-xs")
+
+                    elif calib_state["stage"] == "inband":
+                        with ui.card().classes("w-full p-4 bg-teal-50 border border-teal-200 gap-2"):
+                            ui.label("Step 2: Testing In-Band Pin 11 Activity Pulse").classes("font-bold text-sm text-teal-950")
+                            ui.label("Pulsing distinctive 'heartbeat' read bursts across SATA Pin 11 (120ms x3 / 700ms pause).").classes("text-xs text-teal-800")
+                            ui.label("Is the Green or Blue Activity LED pulsing in a steady, distinct beat?").classes("text-xs font-bold text-slate-800 mt-1")
+
+                        with ui.row().classes("justify-between w-full mt-3"):
+                            ui.button("Back to OOB", on_click=lambda: advance_to_stage("oob")).props("flat dense text-xs")
+                            with ui.row().classes("gap-2"):
+                                ui.button("No (No LEDs Visible / Blind)", icon="close", on_click=lambda: save_group_method("none")).props("dense color=slate text-xs")
+                                ui.button("Yes (Activity LED is Pulsing)", icon="check", on_click=lambda: save_group_method("inband_pin11")).props("dense color=positive text-xs")
+
+            def advance_to_stage(stage_name: str):
+                if calib_state["active_dev"]:
+                    chassis_engine.trigger_activity_strobe(calib_state["active_dev"], False)
+                    ChassisLocator.set_slot_led("", 0, False, calib_state["active_dev"])
+
+                calib_state["stage"] = stage_name
+                target_slot = calib_state["groups"][calib_state["current_idx"]]["rep_slot"]
+
+                if stage_name == "oob":
+                    chassis_engine.blink_slot(target_slot, True)
+                elif stage_name == "inband":
+                    clean = target_slot.device_path.replace("/dev/", "").strip()
+                    chassis_engine.trigger_activity_strobe(clean, True, duration=60)
+
+                render_calibration_step()
+
+            def save_group_method(method_val: str):
+                grp = calib_state["groups"][calib_state["current_idx"]]
+                chassis_engine.config.topology_groups[grp["group_id"]] = method_val
+
+                # Synchronize matching compartment illumination mode directly
+                for c in chassis_engine.config.compartments:
+                    if (c.topology_group_id or c.id) == grp["group_id"]:
+                        c.illumination_mode = IlluminationMode(method_val)
+                        for s in c.slots:
+                            s.illumination_mode = IlluminationMode(method_val)
+
+                if calib_state["active_dev"]:
+                    chassis_engine.trigger_activity_strobe(calib_state["active_dev"], False)
+                    ChassisLocator.set_slot_led("", 0, False, calib_state["active_dev"])
+
+                ui.notify(f"Group '{grp['name']}' calibrated as: {method_val.upper()}", type="positive")
+                calib_state["current_idx"] += 1
+                calib_state["stage"] = "oob"
+
+                if calib_state["current_idx"] < len(calib_state["groups"]):
+                    nxt_slot = calib_state["groups"][calib_state["current_idx"]]["rep_slot"]
+                    chassis_engine.blink_slot(nxt_slot, True)
+
+                render_calibration_step()
+
+            def skip_group():
+                calib_state["current_idx"] += 1
+                calib_state["stage"] = "oob"
+                render_calibration_step()
+
+            def finish_calibration():
+                chassis_engine.save_config()
+                calib_dialog.close()
+                render_editor.refresh()
+                ui.notify("Chassis illumination settings successfully saved!", type="positive")
+
+            def open_calibration_wizard():
+                groups_map: Dict[str, Dict[str, Any]] = {}
+                for comp in chassis_engine.config.compartments:
+                    for s in comp.slots:
+                        if not s.device_path:
+                            continue
+                        grp_id = s.topology_group_id or comp.topology_group_id or comp.id
+                        if grp_id not in groups_map:
+                            groups_map[grp_id] = {
+                                "group_id": grp_id,
+                                "name": comp.name,
+                                "rep_slot": s,
+                            }
+
+                calib_state["groups"] = list(groups_map.values())
+                calib_state["current_idx"] = 0
+                calib_state["stage"] = "oob"
+
+                if not calib_state["groups"]:
+                    ui.notify("No populated drives found to calibrate.", type="warning")
+                    return
+
+                first_slot = calib_state["groups"][0]["rep_slot"]
+                chassis_engine.blink_slot(first_slot, True)
+
+                render_calibration_step()
+                calib_dialog.open()
 
         # =========================================================
         # 7. INTERACTIVE DRIVE ASSIGNMENT & PER-BAY BLINK EDITOR
@@ -522,13 +652,38 @@ def render_case_builder_view(
                                 ui.label(comp.name).classes("font-bold text-base text-slate-800")
                                 ui.badge(f"{comp.rows} rows × {comp.cols} cols ({len(comp.slots)} bays)", color="slate").props("text-color=white text-xs")
 
-                            def delete_comp(target_comp=comp):
-                                cfg.compartments.remove(target_comp)
-                                chassis_engine.save_config()
-                                ui.notify(f"Removed '{target_comp.name}'", type="info")
-                                render_editor.refresh()
+                            with ui.row().classes("items-center gap-2"):
+                                ui.label("Illumination:").classes("text-xs font-semibold text-slate-600")
+                                illum_opts = {
+                                    IlluminationMode.OOB_SES.value: "💡 Out-of-Band (Locate)",
+                                    IlluminationMode.INBAND_PIN11.value: "⚡ In-Band (Pin 11)",
+                                    IlluminationMode.NONE.value: "— None (Blind)",
+                                }
 
-                            ui.button(icon="delete", on_click=delete_comp).props("flat dense color=red text-xs").tooltip("Delete compartment")
+                                def on_comp_illum_changed(val, c=comp):
+                                    c.illumination_mode = IlluminationMode(val)
+                                    grp_key = c.topology_group_id or c.id
+                                    chassis_engine.config.topology_groups[grp_key] = val
+                                    for s in c.slots:
+                                        s.illumination_mode = IlluminationMode(val)
+                                        s.has_led = (val != "none")
+                                    chassis_engine.save_config()
+                                    ui.notify(f"Updated {c.name} illumination mode to: {val.upper()}", type="info")
+                                    render_editor.refresh()
+
+                                ui.select(
+                                    options=illum_opts,
+                                    value=comp.illumination_mode.value,
+                                    on_change=lambda e, c=comp: on_comp_illum_changed(e.value, c),
+                                ).classes("w-48").props("dense outlined text-xs")
+
+                                def delete_comp(target_comp=comp):
+                                    cfg.compartments.remove(target_comp)
+                                    chassis_engine.save_config()
+                                    ui.notify(f"Removed '{target_comp.name}'", type="info")
+                                    render_editor.refresh()
+
+                                ui.button(icon="delete", on_click=delete_comp).props("flat dense color=red text-xs").tooltip("Delete compartment")
 
                         with ui.column().classes("w-full overflow-x-auto pb-2"):
                             with ui.element("div").style(f"display: grid; grid-template-columns: repeat({comp.cols}, 175px); gap: 8px; justify-content: start; min-width: fit-content;"):
@@ -537,27 +692,38 @@ def render_case_builder_view(
                                         with ui.row().classes("justify-between items-center w-full mb-1"):
                                             ui.input(value=slot.slot_id).bind_value(slot, "slot_id").classes("w-16").props("dense outlined text-xs")
 
-                                            has_led = getattr(slot, "has_led", True) and slot.slot_type != SlotType.INTERNAL_SLED and not comp.is_internal
-
-                                            if has_led:
+                                            mode_val = getattr(slot, "illumination_mode", comp.illumination_mode)
+                                            if mode_val == IlluminationMode.OOB_SES:
                                                 def toggle_slot_blink(s=slot, c=comp):
                                                     is_on = blink_state["active_slot"] == s
                                                     ok, msg = chassis_engine.blink_slot(s, not is_on)
-                                                    if ok:
-                                                        pos = get_slot_grid_position(c, s)
-                                                        blink_state["active_slot"] = None if is_on else s
-                                                        blink_state["countdown"] = 0 if is_on else 60
-                                                        blink_state["pos_desc"] = "" if is_on else pos
-                                                        ui.notify(f"{'Stopped' if is_on else 'Started'} blinking {s.slot_id} ({pos})", type="info" if not is_on else "positive")
-                                                    else:
-                                                        ui.notify(f"Blink error: {msg}", type="warning")
+                                                    pos = get_slot_grid_position(c, s)
+                                                    blink_state["active_slot"] = None if is_on else s
+                                                    blink_state["countdown"] = 0 if is_on else 60
+                                                    blink_state["pos_desc"] = "" if is_on else pos
+                                                    ui.notify(f"{'Stopped' if is_on else 'Started'} blinking {s.slot_id} ({pos})", type="info" if not is_on else "positive")
 
                                                 is_blinking = blink_state["active_slot"] == slot
                                                 ui.button(icon="lightbulb", on_click=toggle_slot_blink).props(
                                                     f"dense flat round text-xs color={'amber-9' if is_blinking else 'slate'}"
-                                                ).tooltip("Toggle physical caddy locate LED")
+                                                ).tooltip("Out-of-band locate beacon (SES / SGPIO)")
+
+                                            elif mode_val == IlluminationMode.INBAND_PIN11:
+                                                def toggle_slot_strobe(s=slot, c=comp):
+                                                    is_on = blink_state["active_slot"] == s
+                                                    ok, msg = chassis_engine.blink_slot(s, not is_on)
+                                                    pos = get_slot_grid_position(c, s)
+                                                    blink_state["active_slot"] = None if is_on else s
+                                                    blink_state["countdown"] = 0 if is_on else 30
+                                                    blink_state["pos_desc"] = "" if is_on else pos
+                                                    ui.notify(f"{'Stopped' if is_on else 'Started'} Pin 11 pulse on {s.slot_id} ({pos})", type="info" if not is_on else "positive")
+
+                                                is_blinking = blink_state["active_slot"] == slot
+                                                ui.button(icon="flash_on", on_click=toggle_slot_strobe).props(
+                                                    f"dense flat round text-xs color={'amber-9' if is_blinking else 'teal-7'}"
+                                                ).tooltip("In-band Pin 11 activity heartbeat pulse")
                                             else:
-                                                ui.icon("block", size="1rem").classes("text-slate-300").tooltip("Passive caddy / direct cable (No physical LED)")
+                                                ui.icon("block", size="1rem").classes("text-slate-300").tooltip("Blind caddy / internal bracket (No physical LED)")
 
                                         def assign_drive(selected_serial: str, target_slot: BaySlot = slot):
                                             clean = normalize_serial(selected_serial)
@@ -569,7 +735,6 @@ def render_case_builder_view(
                                                     target_slot.model = d.model
                                                     target_slot.capacity = d.capacity_human
                                                     target_slot.temp = d.temperature_c if d.temperature_c > 0 else None
-                                                    target_slot.has_led = d.has_led
                                                     target_slot.pool = d.pool
                                             else:
                                                 target_slot.device_path = ""
@@ -577,7 +742,6 @@ def render_case_builder_view(
                                                 target_slot.capacity = ""
                                                 target_slot.pool = ""
                                                 target_slot.temp = None
-                                                target_slot.has_led = False
 
                                         slot_selected = normalize_serial(slot.serial)
                                         if slot_selected not in disk_options:

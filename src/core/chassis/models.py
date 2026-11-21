@@ -1,11 +1,12 @@
 """
 src/core/chassis/models.py
 Pydantic data models for physical chassis layout, compartments, slots, illumination tiers, and presets.
+Includes backward-compatible validators for legacy layout configurations.
 """
 
 from enum import Enum
-from typing import List, Optional, Tuple, Any
-from pydantic import BaseModel, Field
+from typing import List, Optional, Tuple, Dict, Any
+from pydantic import BaseModel, Field, field_validator
 
 
 class SlotType(str, Enum):
@@ -18,10 +19,16 @@ class SlotType(str, Enum):
 
 
 class IlluminationMode(str, Enum):
-    SES_LOCATE = "ses_locate"            # Physical blue/amber locate LED via in-band SES
-    ACTIVITY_STROBE = "activity_strobe"  # Physical green activity strobe via unbuffered direct I/O read pulses
-    BLIND_INTERNAL = "blind_internal"    # No physical LEDs exist (bare bracket under lid / SATADOM)
-    TOP_LOAD_DRAWER = "top_load_drawer"  # Slide-out drawer or silk-screened top-loading tray
+    # Canonical methods
+    OOB_SES = "oob_ses"                  # Out-of-band: SES / SGPIO locate LED beacon (Blue/Amber)
+    INBAND_PIN11 = "inband_pin11"        # In-band: Pin 11 activity rhythmic pulse (Green/Blue)
+    NONE = "none"                        # No physical LEDs (Blind internal bracket / M.2)
+
+    # Backward compatibility aliases for existing saved configs
+    SES_LOCATE = "ses_locate"
+    ACTIVITY_STROBE = "activity_strobe"
+    BLIND_INTERNAL = "blind_internal"
+    TOP_LOAD_DRAWER = "top_load_drawer"
 
 
 class BaySlot(BaseModel):
@@ -37,8 +44,26 @@ class BaySlot(BaseModel):
     led_color: str = "grey"
     address: str = ""
     has_led: bool = True
-    illumination_mode: IlluminationMode = IlluminationMode.SES_LOCATE
+    illumination_mode: IlluminationMode = IlluminationMode.OOB_SES
+    topology_group_id: str = ""          # Hardware path identifier (e.g. expander WWN or HBA bus)
     location_guide: str = ""             # Human-readable physical navigation instructions
+
+    @field_validator("illumination_mode", mode="before")
+    @classmethod
+    def _normalize_illumination_mode(cls, v: Any) -> IlluminationMode:
+        """Migrates legacy enum values seamlessly into canonical methods."""
+        if isinstance(v, IlluminationMode):
+            v_str = v.value
+        else:
+            v_str = str(v).lower()
+
+        if v_str in ("ses_locate", "oob_ses"):
+            return IlluminationMode.OOB_SES
+        if v_str in ("activity_strobe", "inband_pin11"):
+            return IlluminationMode.INBAND_PIN11
+        if v_str in ("blind_internal", "top_load_drawer", "none"):
+            return IlluminationMode.NONE
+        return IlluminationMode.OOB_SES
 
     @property
     def is_occupied(self) -> bool:
@@ -62,10 +87,28 @@ class Compartment(BaseModel):
     is_external: bool = False            # True if external JBOD expansion chassis
     is_powered_on: bool = True           # False if external JBOD is turned off
     enclosure_wwn: str = ""              # Bound physical backplane WWN
-    illumination_mode: IlluminationMode = IlluminationMode.SES_LOCATE
+    topology_group_id: str = ""
+    illumination_mode: IlluminationMode = IlluminationMode.OOB_SES
     rows: int = 1
     cols: int = 4
     slots: List[BaySlot] = Field(default_factory=list)
+
+    @field_validator("illumination_mode", mode="before")
+    @classmethod
+    def _normalize_compartment_illumination_mode(cls, v: Any) -> IlluminationMode:
+        """Migrates legacy enum values seamlessly into canonical methods."""
+        if isinstance(v, IlluminationMode):
+            v_str = v.value
+        else:
+            v_str = str(v).lower()
+
+        if v_str in ("ses_locate", "oob_ses"):
+            return IlluminationMode.OOB_SES
+        if v_str in ("activity_strobe", "inband_pin11"):
+            return IlluminationMode.INBAND_PIN11
+        if v_str in ("blind_internal", "top_load_drawer", "none"):
+            return IlluminationMode.NONE
+        return IlluminationMode.OOB_SES
 
     @property
     def total_slots(self) -> int:
@@ -87,6 +130,7 @@ class ChassisConfig(BaseModel):
     description: str = ""
     high_contrast: bool = False
     is_custom: bool = False
+    topology_groups: Dict[str, str] = Field(default_factory=dict)  # { group_id: method_str }
     compartments: List[Compartment] = Field(default_factory=list)
 
     @property

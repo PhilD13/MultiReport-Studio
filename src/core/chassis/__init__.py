@@ -8,6 +8,7 @@ from src.core.chassis.models import (
     Compartment,
     BaySlot,
     SlotType,
+    IlluminationMode,
 )
 from src.core.chassis.renderer import ChassisRenderer
 from src.core.chassis.engine import ChassisEngine
@@ -31,6 +32,7 @@ __all__ = [
     "Compartment",
     "BaySlot",
     "SlotType",
+    "IlluminationMode",
     "ChassisRenderer",
     "ChassisEngine",
     "ChassisLocator",

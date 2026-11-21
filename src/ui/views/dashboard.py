@@ -11,7 +11,7 @@ from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
 from src.core.smr import SMREngine
 from src.core.chassis import ChassisEngine, ChassisRenderer, BaySlot
-from src.core.chassis.models import IlluminationMode
+from src.core.chassis.models import IlluminationMode, SlotType
 from src.core.chassis.locator import serials_match
 
 
@@ -56,7 +56,7 @@ def render_dashboard_view(
         chassis_container = ui.column().classes("w-full")
 
         # =========================================================
-        # BAY INSPECTION MODAL (4-TIER ILLUMINATION & GUIDE)
+        # BAY INSPECTION MODAL (CALIBRATED ILLUMINATION ACTIONS)
         # =========================================================
         with ui.dialog() as bay_dialog, ui.card().classes("w-[540px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
             with ui.row().classes("items-center justify-between w-full border-b pb-2"):
@@ -67,10 +67,6 @@ def render_dashboard_view(
 
             bay_dialog_body = ui.column().classes("w-full gap-1.5 text-xs text-slate-700")
 
-            # Dynamic Physical Location Guide Card (Rendered for blind internal sleds)
-            location_guide_container = ui.column().classes("w-full")
-
-            # Active Action Row
             with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2"):
                 ui.button("Close", on_click=bay_dialog.close).props("dense flat")
 
@@ -79,23 +75,23 @@ def render_dashboard_view(
                     if not active_s:
                         return
 
-                    mode = getattr(active_s, "illumination_mode", IlluminationMode.SES_LOCATE)
+                    mode = bay_action_tracker["mode"]
                     is_active = bay_action_tracker["countdown"] > 0
                     new_state = not is_active
 
                     ok, msg = chassis_engine.blink_slot(active_s, new_state)
                     if ok:
                         if new_state:
-                            duration = 30 if mode == IlluminationMode.ACTIVITY_STROBE else 60
+                            duration = 30 if mode == IlluminationMode.INBAND_PIN11 else 60
                             bay_action_tracker["countdown"] = duration
-                            bay_action_tracker["mode"] = mode
-                            action_btn.set_text(f"{'Strobing' if mode == IlluminationMode.ACTIVITY_STROBE else 'Blinking'} ({duration}s)... [Stop]")
+                            label_prefix = "Pulsing Heartbeat" if mode == IlluminationMode.INBAND_PIN11 else "Blinking Locate"
+                            action_btn.set_text(f"{label_prefix} ({duration}s)... [Stop]")
                             action_btn.props("color=amber-9")
                             ui.notify(msg, type="info")
                         else:
                             bay_action_tracker["countdown"] = 0
-                            btn_text = "Strobe Activity LED (30s)" if mode == IlluminationMode.ACTIVITY_STROBE else "Blink Locate LED (60s)"
-                            btn_col = "teal-8" if mode == IlluminationMode.ACTIVITY_STROBE else "indigo"
+                            btn_text = "Strobe Pin 11 Pulse (30s)" if mode == IlluminationMode.INBAND_PIN11 else "Blink Locate LED (60s)"
+                            btn_col = "teal-8" if mode == IlluminationMode.INBAND_PIN11 else "indigo"
                             action_btn.set_text(btn_text)
                             action_btn.props(f"color={btn_col}")
                             ui.notify(f"Stopped on {active_s.slot_id}", type="positive")
@@ -108,13 +104,13 @@ def render_dashboard_view(
                 if bay_action_tracker["countdown"] > 0:
                     bay_action_tracker["countdown"] -= 1
                     m = bay_action_tracker["mode"]
-                    label_str = "Strobing Activity" if m == IlluminationMode.ACTIVITY_STROBE else "Blinking Locate"
+                    label_str = "Pulsing Heartbeat" if m == IlluminationMode.INBAND_PIN11 else "Blinking Locate"
                     action_btn.set_text(f"{label_str} ({bay_action_tracker['countdown']}s)... [Stop]")
                     if bay_action_tracker["countdown"] <= 0:
                         if bay_action_tracker["slot"]:
                             chassis_engine.blink_slot(bay_action_tracker["slot"], False)
-                        btn_text = "Strobe Activity LED (30s)" if m == IlluminationMode.ACTIVITY_STROBE else "Blink Locate LED (60s)"
-                        btn_col = "teal-8" if m == IlluminationMode.ACTIVITY_STROBE else "indigo"
+                        btn_text = "Strobe Pin 11 Pulse (30s)" if m == IlluminationMode.INBAND_PIN11 else "Blink Locate LED (60s)"
+                        btn_col = "teal-8" if m == IlluminationMode.INBAND_PIN11 else "indigo"
                         action_btn.set_text(btn_text)
                         action_btn.props(f"color={btn_col}")
 
@@ -123,17 +119,17 @@ def render_dashboard_view(
         def inspect_bay(bay: BaySlot):
             bay_action_tracker["slot"] = bay
             bay_action_tracker["countdown"] = 0
-            mode = getattr(bay, "illumination_mode", IlluminationMode.SES_LOCATE)
+
+            mode = getattr(bay, "illumination_mode", IlluminationMode.OOB_SES)
             bay_action_tracker["mode"] = mode
 
-            # Configure button visibility based on 4-tier model
-            if mode == IlluminationMode.SES_LOCATE:
+            if mode == IlluminationMode.OOB_SES:
                 action_btn.set_visibility(True)
                 action_btn.set_text("Blink Locate LED (60s)")
                 action_btn.props("color=indigo icon=lightbulb")
-            elif mode == IlluminationMode.ACTIVITY_STROBE:
+            elif mode == IlluminationMode.INBAND_PIN11:
                 action_btn.set_visibility(bool(bay.device_path))
-                action_btn.set_text("Strobe Activity LED (30s)")
+                action_btn.set_text("Strobe Pin 11 Pulse (30s)")
                 action_btn.props("color=teal-8 icon=flash_on")
             else:
                 action_btn.set_visibility(False)
@@ -142,21 +138,8 @@ def render_dashboard_view(
             title_str = f"{bay.slot_id} — /dev/{dev_clean}" if dev_clean else f"{bay.slot_id} — (Unassigned)"
             bay_dialog_title.set_text(title_str)
             bay_dialog_body.clear()
-            location_guide_container.clear()
 
             matched_d = next((d for d in disk_table.rows if serials_match(d.get("serial", ""), bay.serial)), {})
-
-            # Render Physical Location Guide for blind internal sleds
-            if mode == IlluminationMode.BLIND_INTERNAL:
-                with location_guide_container:
-                    with ui.card().classes("w-full p-3 bg-slate-100 border border-slate-300 rounded gap-1 my-1"):
-                        with ui.row().classes("items-center gap-2 text-slate-800 font-bold text-xs"):
-                            ui.icon("lock", size="1.2rem").classes("text-slate-600")
-                            ui.label("Physical Location Guide (Internal Drive — No LEDs)")
-                        guide_text = bay.location_guide or "Under chassis lid on non-hot-swap mounting bracket."
-                        ui.label(guide_text).classes("text-[11px] text-slate-700 leading-relaxed font-semibold")
-                        ui.label(f"• Drive Serial to verify on label: {bay.serial or 'Unknown'}").classes("text-[11px] font-mono text-blue-900")
-                        ui.label("• Non-Hot-Swap: Requires server lid removal; verify pool health before pulling.").classes("text-[10px] text-amber-900 italic")
 
             with bay_dialog_body:
                 def modal_row(k: str, v: str, is_mono: bool = False, col: str = ""):
@@ -173,11 +156,14 @@ def render_dashboard_view(
                 modal_row("Hardware Address:", bay.address or "Direct Breakout / Onboard")
 
                 illum_labels = {
-                    IlluminationMode.SES_LOCATE: "In-Band SES Locate LED",
-                    IlluminationMode.ACTIVITY_STROBE: "Direct Activity Strobe (Pin 11)",
-                    IlluminationMode.BLIND_INTERNAL: "None (Internal Sled / Under Lid)",
+                    IlluminationMode.OOB_SES: "Out-of-Band Locate Beacon (SES / SGPIO)",
+                    IlluminationMode.INBAND_PIN11: "In-Band Pin 11 Heartbeat Strobe",
+                    IlluminationMode.NONE: "None (Internal / Blind Bracket)",
                 }
-                modal_row("Hardware Illumination:", illum_labels.get(mode, "Available"))
+                modal_row("Hardware Illumination:", illum_labels.get(mode, "Available"), col="text-green-700")
+
+                if bay.location_guide:
+                    modal_row("Physical Location:", bay.location_guide, col="text-slate-700")
 
                 if matched_d:
                     modal_row("Protocol:", matched_d.get("drive_type", "—"), is_mono=True)
