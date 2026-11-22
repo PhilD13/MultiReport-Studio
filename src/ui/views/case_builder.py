@@ -2,8 +2,9 @@
 src/ui/views/case_builder.py
 Interactive Chassis & Drive Bay Layout Builder.
 Supports automated backplane topology scanning, Supermicro SC847/CSE829 geometry,
-full controller inventory cards (including active motherboard SATA),
-3-point orientation calibration, and physical LED controls.
+full controller inventory cards, 3-point orientation calibration,
+canonical hardware address badges (allowing arbitrary bay renaming without drift alarms),
+and graceful standby/external shelf handling.
 """
 
 import uuid
@@ -40,11 +41,17 @@ from src.core.chassis.locator import (
 
 
 def get_hw_slot_number(slot: BaySlot) -> int:
-    """Extracts numeric hardware slot number from address (Enc:X Slot:Y) or slot_id."""
-    if slot.address and "Slot:" in slot.address:
-        m = re.search(r'Slot:(\d+)', slot.address)
-        if m:
-            return int(m.group(1))
+    """Extracts numeric hardware slot number from address or slot_id."""
+    if slot.address:
+        m_slot = re.search(r'Slot:(\d+)', slot.address, re.IGNORECASE)
+        if m_slot:
+            return int(m_slot.group(1))
+        m_port = re.search(r'Port:(\d+)', slot.address, re.IGNORECASE)
+        if m_port:
+            return int(m_port.group(1))
+        m_tgt = re.search(r'Target:(\d+)', slot.address, re.IGNORECASE)
+        if m_tgt:
+            return int(m_tgt.group(1))
     m = re.search(r'\d+', slot.slot_id)
     if m:
         return int(m.group(0))
@@ -110,6 +117,7 @@ def render_case_builder_view(
     }
 
     blink_state = {"active_slot": None, "countdown": 0, "pos_desc": ""}
+    expanded_standby_shelves: Set[str] = set()
 
     vendor_options = ["All Vendors"] + ChassisCatalog.get_vendors()
 
@@ -139,7 +147,7 @@ def render_case_builder_view(
                         active_slots = ses_slots if ses_slots else lsi_slots
                         all_live = active_slots + onboard_slots
 
-                        # Add active motherboard SATA controller to inventory list if onboard drives exist
+                        # Enumerate active motherboard SATA controller alongside LSI HBAs
                         onboard_sata_cnt = sum(1 for s in onboard_slots if s.compartment_id == "rear")
                         if onboard_sata_cnt > 0 and not any(c.tool == "ahci" for c in controllers):
                             controllers.append(
@@ -194,6 +202,8 @@ def render_case_builder_view(
                         render_drift_banner.refresh()
                         if summary.has_drift:
                             ui.notify(f"Hardware drift detected ({summary.moved_count} moved, {summary.replaced_count} replaced).", type="warning")
+                        elif summary.standby_shelves_count > 0:
+                            ui.notify(f"Hardware aligned (Note: {summary.standby_shelves_count} external shelf/shelves in standby).", type="info")
                         else:
                             ui.notify("Physical hardware is perfectly aligned with saved layout.", type="positive")
 
@@ -323,7 +333,7 @@ def render_case_builder_view(
             ui.timer(1.0, tick_blink_timer)
 
         # =========================================================
-        # 3. DRIFT BANNER
+        # 3. DRIFT BANNER (WITH STANDBY SHELF PROTECTION)
         # =========================================================
         drift_banner_container = ui.column().classes("w-full")
 
@@ -331,30 +341,43 @@ def render_case_builder_view(
         def render_drift_banner():
             drift_banner_container.clear()
             summary: Optional[ChassisDriftSummary] = drift_state["summary"]
-            if not summary or not summary.has_drift:
+            if not summary:
+                return
+
+            if not summary.has_drift and summary.standby_shelves_count == 0:
                 return
 
             with drift_banner_container:
-                with ui.card().classes("w-full p-4 bg-amber-50 border-2 border-amber-400 rounded shadow-sm"):
-                    with ui.row().classes("justify-between items-center w-full flex-wrap gap-2"):
-                        with ui.row().classes("items-center gap-2 text-amber-900 font-bold"):
-                            ui.icon("warning", size="1.6rem").classes("text-amber-600")
-                            ui.label("Physical Hardware Drift Detected").classes("text-base")
-                            ui.badge(f"{summary.moved_count} Moved | {summary.replaced_count} Replaced", color="amber-9").props("text-color=white text-xs")
+                if summary.has_drift:
+                    with ui.card().classes("w-full p-4 bg-amber-50 border-2 border-amber-400 rounded shadow-sm"):
+                        with ui.row().classes("justify-between items-center w-full flex-wrap gap-2"):
+                            with ui.row().classes("items-center gap-2 text-amber-900 font-bold"):
+                                ui.icon("warning", size="1.6rem").classes("text-amber-600")
+                                ui.label("Physical Hardware Drift Detected").classes("text-base")
+                                ui.badge(f"{summary.moved_count} Moved | {summary.replaced_count} Replaced", color="amber-9").props("text-color=white text-xs")
 
-                        def resolve_drift():
-                            ChassisDriftAuditor.apply_drift_resolution(chassis_engine.config, drift_state["live_slots"])
-                            chassis_engine.save_config()
-                            drift_state["summary"] = None
-                            render_drift_banner.refresh()
-                            render_editor.refresh()
-                            ui.notify("Updated saved layout to match current physical hardware positions!", type="positive")
+                            def resolve_drift():
+                                ChassisDriftAuditor.apply_drift_resolution(chassis_engine.config, drift_state["live_slots"])
+                                chassis_engine.save_config()
+                                drift_state["summary"] = None
+                                render_drift_banner.refresh()
+                                render_editor.refresh()
+                                ui.notify("Updated saved layout to match current physical hardware positions!", type="positive")
 
-                        ui.button("Update Layout to Match Hardware", icon="sync", on_click=resolve_drift).props("dense color=amber-9 text-xs")
+                            ui.button("Update Layout to Match Hardware", icon="sync", on_click=resolve_drift).props("dense color=amber-9 text-xs")
 
-                    with ui.column().classes("gap-1 mt-1"):
-                        for r in summary.reports:
-                            ui.label(f"• {r.details}").classes("text-xs font-mono text-amber-900")
+                        with ui.column().classes("gap-1 mt-1"):
+                            for r in summary.reports:
+                                if r.drift_type != DriftType.STANDBY_SHELF:
+                                    ui.label(f"• {r.details}").classes("text-xs font-mono text-amber-900")
+
+                if summary.standby_shelves_count > 0:
+                    with ui.card().classes("w-full p-3 bg-blue-50 border border-blue-200 rounded shadow-2xs mt-2"):
+                        with ui.row().classes("justify-between items-center w-full"):
+                            with ui.row().classes("items-center gap-2 text-blue-900"):
+                                ui.icon("power_off", size="1.3rem").classes("text-blue-600")
+                                ui.label(f"External Shelves in Standby ({summary.standby_shelves_count}): {', '.join(summary.standby_shelves)}").classes("text-xs font-semibold")
+                            ui.badge("Powered Off / Standby", color="blue-7").props("text-color=white text-[10px]")
 
         render_drift_banner()
 
@@ -406,7 +429,7 @@ def render_case_builder_view(
                     ui.button("Apply Preset", icon="view_quilt", on_click=apply_catalog_preset).props("dense flat color=secondary")
 
         # =========================================================
-        # 5. MODAL: AUTO-DISCOVERY REVIEW (RESTORED CONTROLLERS GRID)
+        # 5. MODAL: AUTO-DISCOVERY REVIEW (WITH PHYSICAL CONTROLLERS)
         # =========================================================
         with ui.dialog() as auto_detect_dialog, ui.card().classes("w-[820px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
             with ui.row().classes("items-center gap-2 border-b pb-2 w-full"):
@@ -423,7 +446,7 @@ def render_case_builder_view(
                     rec_msg: str = detected_state["rec_msg"]
 
                     # 1. Detected Storage Controllers Cards
-                    ui.label("Detected Storage Controllers & HBAs:").classes("font-bold text-xs text-slate-700")
+                    ui.label("Detected Storage Controllers & Interfaces:").classes("font-bold text-xs text-slate-700")
                     with ui.row().classes("w-full gap-2 flex-wrap"):
                         if controllers:
                             for ctrl in controllers:
@@ -434,18 +457,19 @@ def render_case_builder_view(
                                     with ui.row().classes("justify-between items-center w-full"):
                                         ui.label(f"{ctrl.name}").classes("font-bold text-xs text-slate-800")
                                         ui.badge(stat_txt, color=badge_c).props("text-color=white text-[10px]")
-                                    enc_str = ", ".join(f"{e}" for e in sorted(ctrl.enclosures)) if ctrl.enclosures else "Direct / No Expander"
+                                    enc_str = ", ".join(f"{e}" for e in sorted(ctrl.enclosures)) if ctrl.enclosures else "Direct Breakout"
                                     ui.label(f"Channels: {enc_str}").classes("text-[10px] text-slate-500 font-mono mt-1")
                         else:
                             ui.label("No discrete SAS/RAID controllers enumerated; direct SATA/NVMe discovery active.").classes("text-xs text-slate-500 italic")
 
                     ui.separator().classes("my-1")
 
-                    # 2. Discovered Slots Summary
+                    # 2. Discovered Slots Summary with Canonical Addresses
                     ui.label(f"Discovered Physical Drive Slots ({len(all_live)} Total):").classes("font-bold text-xs text-slate-700")
                     for s in all_live[:12]:
                         method_tag = f"[{s.illumination_mode.value.upper()}]"
-                        ui.label(f"• {s.bay_label} in {s.compartment_name} -> {s.device_name or 'Empty'} (S/N: {s.serial or '—'}) {method_tag}").classes("text-xs font-mono text-slate-700")
+                        addr_tag = f"<{s.address}>" if s.address else ""
+                        ui.label(f"• {s.bay_label} ({addr_tag}) in {s.compartment_name} -> {s.device_name or 'Empty'} (S/N: {s.serial or '—'}) {method_tag}").classes("text-xs font-mono text-slate-700")
                     if len(all_live) > 12:
                         ui.label(f"... and {len(all_live) - 12} more physical slots").classes("text-xs text-slate-400 italic")
 
@@ -618,7 +642,84 @@ def render_case_builder_view(
                 calib_dialog.open()
 
         # =========================================================
-        # 7. INTERACTIVE DRIVE ASSIGNMENT & PER-BAY BLINK EDITOR
+        # 7. MODALS: SAVE AS NEW PRESET & ADD COMPARTMENT
+        # =========================================================
+        with ui.dialog() as save_preset_dialog, ui.card().classes("w-[500px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
+            with ui.row().classes("items-center justify-between w-full border-b pb-2"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.icon("bookmark_add", size="1.6rem").classes("text-purple-700")
+                    ui.label("Save Current Layout as Preset").classes("text-lg font-bold text-slate-800")
+                ui.button(icon="close", on_click=save_preset_dialog.close).props("flat dense round")
+
+            preset_vendor_inp = ui.input(label="Vendor / Category", value="Custom").classes("w-full").props("dense outlined")
+            preset_model_inp = ui.input(label="Chassis Model Name", placeholder="e.g. My 36-Bay Storage Server").classes("w-full").props("dense outlined")
+            preset_ff_inp = ui.select(options=["1U", "2U", "3U", "4U", "JBOD Shelf", "Custom"], value="4U", label="Form Factor").classes("w-full").props("dense outlined")
+            preset_id_inp = ui.input(label="Preset Identifier (Slug)", placeholder="e.g. my_custom_36bay").classes("w-full").props("dense outlined")
+
+            with ui.row().classes("justify-end w-full gap-2 mt-2"):
+                ui.button("Cancel", on_click=save_preset_dialog.close).props("flat dense")
+
+                def do_save_preset():
+                    if not preset_model_inp.value.strip():
+                        ui.notify("Please enter a model name.", type="warning")
+                        return
+                    clean_slug = preset_id_inp.value.strip() or preset_model_inp.value.strip().lower().replace(" ", "_")
+                    ok, msg = ChassisCatalog.save_user_preset(
+                        config=chassis_engine.config,
+                        preset_id=clean_slug,
+                        vendor=preset_vendor_inp.value.strip() or "Custom",
+                        model_name=preset_model_inp.value.strip(),
+                        form_factor=preset_ff_inp.value,
+                    )
+                    if ok:
+                        save_preset_dialog.close()
+                        ui.notify(msg, type="positive")
+                    else:
+                        ui.notify(msg, type="negative")
+
+                ui.button("Save Preset", icon="save", on_click=do_save_preset).props("dense color=purple-8")
+
+        with ui.dialog() as add_comp_dialog, ui.card().classes("w-[500px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
+            with ui.row().classes("items-center justify-between w-full border-b pb-2"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.icon("add_box", size="1.6rem").classes("text-teal-700")
+                    ui.label("Add Chassis Compartment").classes("text-lg font-bold text-slate-800")
+                ui.button(icon="close", on_click=add_comp_dialog.close).props("flat dense round")
+
+            c_name_inp = ui.input(label="Compartment Name", value="Front Bays").classes("w-full").props("dense outlined")
+            with ui.row().classes("w-full gap-4"):
+                c_rows_inp = ui.number(label="Rows", value=6, min=1, max=24).classes("flex-1").props("dense outlined")
+                c_cols_inp = ui.number(label="Columns", value=4, min=1, max=24).classes("flex-1").props("dense outlined")
+            c_external_cb = ui.checkbox("External JBOD Expansion Shelf", value=False).props("dense")
+            c_internal_cb = ui.checkbox("Internal Bracket / Lid Required", value=False).props("dense")
+
+            with ui.row().classes("justify-end w-full gap-2 mt-2"):
+                ui.button("Cancel", on_click=add_comp_dialog.close).props("flat dense")
+
+                def do_add_comp():
+                    new_id = f"comp_{uuid.uuid4().hex[:6]}"
+                    r = int(c_rows_inp.value or 1)
+                    c = int(c_cols_inp.value or 1)
+                    slots = [BaySlot(slot_id=f"Slot {i:02d}") for i in range(r * c)]
+                    comp = Compartment(
+                        id=new_id,
+                        name=c_name_inp.value.strip() or "Compartment",
+                        rows=r,
+                        cols=c,
+                        is_external=c_external_cb.value,
+                        is_internal=c_internal_cb.value,
+                        slots=slots
+                    )
+                    chassis_engine.config.compartments.append(comp)
+                    chassis_engine.save_config()
+                    add_comp_dialog.close()
+                    ui.notify(f"Added compartment '{comp.name}' ({r}x{c})", type="positive")
+                    render_editor.refresh()
+
+                ui.button("Create Compartment", icon="add", on_click=do_add_comp).props("dense color=teal-8")
+
+        # =========================================================
+        # 8. INTERACTIVE DRIVE ASSIGNMENT & PER-BAY BLINK EDITOR
         # =========================================================
         editor_container = ui.column().classes("w-full gap-4")
 
@@ -645,12 +746,18 @@ def render_case_builder_view(
                     return
 
                 for comp in cfg.compartments:
+                    is_standby = comp.is_external and not comp.is_powered_on
+                    is_expanded = comp.id in expanded_standby_shelves
+
                     with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
                         with ui.row().classes("justify-between items-center w-full mb-3 border-b pb-2 flex-wrap gap-2"):
                             with ui.row().classes("items-center gap-2"):
                                 ui.icon("dns" if not comp.is_internal else "memory", size="1.4rem").classes("text-blue-700")
                                 ui.label(comp.name).classes("font-bold text-base text-slate-800")
                                 ui.badge(f"{comp.rows} rows × {comp.cols} cols ({len(comp.slots)} bays)", color="slate").props("text-color=white text-xs")
+                                if comp.is_external:
+                                    status_color = "positive" if comp.is_powered_on else "blue-7"
+                                    ui.badge("Online" if comp.is_powered_on else "Standby Shelf", color=status_color).props("text-color=white text-xs")
 
                             with ui.row().classes("items-center gap-2"):
                                 ui.label("Illumination:").classes("text-xs font-semibold text-slate-600")
@@ -685,11 +792,30 @@ def render_case_builder_view(
 
                                 ui.button(icon="delete", on_click=delete_comp).props("flat dense color=red text-xs").tooltip("Delete compartment")
 
+                        # If external shelf is powered off, show sleek collapsed card by default
+                        if is_standby and not is_expanded:
+                            with ui.card().classes("w-full p-4 bg-slate-50 border border-dashed border-slate-300 rounded text-center my-2"):
+                                with ui.row().classes("justify-between items-center w-full"):
+                                    with ui.row().classes("items-center gap-2 text-slate-600"):
+                                        ui.icon("power_off", size="1.4rem").classes("text-slate-400")
+                                        ui.label(f"External shelf '{comp.name}' is currently powered off / disconnected.").classes("text-xs font-semibold")
+                                        if comp.enclosure_wwn:
+                                            ui.label(f"(WWN: {comp.enclosure_wwn})").classes("text-[10px] font-mono text-slate-400")
+
+                                    def toggle_expand(c_id=comp.id):
+                                        expanded_standby_shelves.add(c_id)
+                                        render_editor.refresh()
+
+                                    ui.button("Show Grid", icon="visibility", on_click=toggle_expand).props("dense flat text-xs color=slate")
+                            continue
+
+                        # When expanded or online, render the physical grid with hardware address badges
                         with ui.column().classes("w-full overflow-x-auto pb-2"):
                             with ui.element("div").style(f"display: grid; grid-template-columns: repeat({comp.cols}, 175px); gap: 8px; justify-content: start; min-width: fit-content;"):
                                 for slot in comp.slots:
                                     with ui.card().classes("w-[175px] p-2 bg-slate-50 border border-slate-200 shadow-2xs rounded"):
                                         with ui.row().classes("justify-between items-center w-full mb-1"):
+                                            # Customizable display name (User can rename freely!)
                                             ui.input(value=slot.slot_id).bind_value(slot, "slot_id").classes("w-16").props("dense outlined text-xs")
 
                                             mode_val = getattr(slot, "illumination_mode", comp.illumination_mode)
@@ -724,6 +850,12 @@ def render_case_builder_view(
                                                 ).tooltip("In-band Pin 11 activity heartbeat pulse")
                                             else:
                                                 ui.icon("block", size="1rem").classes("text-slate-300").tooltip("Blind caddy / internal bracket (No physical LED)")
+
+                                        # Canonical Hardware Address Badge
+                                        if slot.address:
+                                            ui.label(slot.address).classes("font-mono text-[9px] text-slate-500 truncate w-full").tooltip(f"Immutable Physical Address: {slot.address}")
+                                        else:
+                                            ui.label("Address Unassigned").classes("text-[9px] text-slate-400 italic")
 
                                         def assign_drive(selected_serial: str, target_slot: BaySlot = slot):
                                             clean = normalize_serial(selected_serial)

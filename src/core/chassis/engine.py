@@ -2,7 +2,7 @@
 src/core/chassis/engine.py
 Manages chassis layout persistence, telemetry enrichment, caddy LED control,
 distinctive in-band Pin 11 activity strobing, and geometric grid transforms.
-Completely removes hardcoded drive letters; illumination is strictly topology-driven.
+Illumination and drift tracking are strictly physical address-driven.
 """
 
 import os
@@ -109,8 +109,8 @@ class ChassisEngine:
 
         # Mode: NONE (Blind internal slot / no LEDs)
         if mode in (IlluminationMode.NONE, IlluminationMode.BLIND_INTERNAL):
-            guide = slot.location_guide or "Under chassis lid on non-hot-swap mounting bracket."
-            return False, f"Internal drive has no physical LED. {guide}"
+            guide = slot.location_guide or "Internal mounting bracket without physical LED."
+            return False, f"Internal slot has no physical LED. {guide}"
 
         # Mode: INBAND_PIN11 (Distinctive Pin 11 read pulse)
         if mode in (IlluminationMode.INBAND_PIN11, IlluminationMode.ACTIVITY_STROBE):
@@ -122,13 +122,20 @@ class ChassisEngine:
         enc_id = ""
         slot_raw = 0
 
-        if slot.address and "Enc:" in slot.address and "Slot:" in slot.address:
+        # Parse canonical address: Enc:<WWN_or_ID> Slot:<NUM>
+        if slot.address and "Enc:" in slot.address:
             m_enc = re.search(r'Enc:([^\s]+)', slot.address)
             m_slot = re.search(r'Slot:(\d+)', slot.address)
             if m_enc:
                 enc_id = m_enc.group(1)
             if m_slot:
                 slot_raw = int(m_slot.group(1))
+
+        # Direct SATA or HBA address: route to Pin 11 strobe automatically
+        if slot.address and ("AHCI:" in slot.address or "HBA:" in slot.address):
+            if clean_dev:
+                return self.trigger_activity_strobe(clean_dev, state)
+            return False, f"Slot {slot.slot_id} ({slot.address}) has no drive attached to strobe."
 
         if not enc_id:
             m_num = re.search(r'\d+', slot.slot_id)
@@ -280,6 +287,7 @@ class ChassisEngine:
             if grp_key in self.config.topology_groups:
                 comp.illumination_mode = IlluminationMode(self.config.topology_groups[grp_key])
 
+            # Standby external shelves: show grey idle caddies
             if comp.is_external and not comp.is_powered_on:
                 for slot in comp.slots:
                     slot.led_color = "grey"

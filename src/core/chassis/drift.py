@@ -1,10 +1,11 @@
 """
 src/core/chassis/drift.py
-Audits physical controller slots against saved layouts using drive serial numbers.
-Includes positional fallback in apply_drift_resolution to resolve swapped boot drives.
+Audits physical controller slots against saved layouts using immutable hardware addresses
+and drive serial numbers. Completely decoupled from cosmetic bay labels.
 """
 
 import sys
+import re
 import logging
 from pathlib import Path
 from enum import Enum
@@ -14,17 +15,17 @@ from dataclasses import dataclass, field
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from src.core.chassis.models import ChassisConfig, Compartment, BaySlot
-from src.core.chassis.locator import ChassisLocator, DiscoveredHardwareSlot
+from src.core.chassis.locator import ChassisLocator, DiscoveredHardwareSlot, normalize_serial, serials_match
 
 logger = logging.getLogger("multireport.chassis.drift")
 
 
 class DriftType(str, Enum):
-    ALIGNED = "ALIGNED"                    # Drive is physically in the expected bay
-    MOVED = "MOVED"                        # Drive was physically moved to another bay/slot
-    REPLACED = "REPLACED"                  # A different drive serial is in this bay
-    MISSING = "MISSING"                    # The drive expected in this bay is gone/pulled
-    NEW_UNASSIGNED = "NEW_UNASSIGNED"      # A drive is in a bay that was thought to be empty
+    ALIGNED = "ALIGNED"                    # Drive is physically in the expected hardware address
+    MOVED = "MOVED"                        # Drive was physically moved to another address/slot
+    REPLACED = "REPLACED"                  # A different drive serial is in this hardware address
+    MISSING = "MISSING"                    # The drive expected at this address is missing/pulled
+    NEW_UNASSIGNED = "NEW_UNASSIGNED"      # A drive is detected in a previously unassigned address
     STANDBY_SHELF = "STANDBY_SHELF"        # External shelf is powered off (audit skipped)
 
 
@@ -36,6 +37,8 @@ class SlotDriftReport:
     drift_type: DriftType
     expected_serial: str = ""
     detected_serial: str = ""
+    address: str = ""
+    detected_address: str = ""
     details: str = ""
 
 
@@ -49,11 +52,70 @@ class ChassisDriftSummary:
     missing_count: int = 0
     new_count: int = 0
     standby_shelves_count: int = 0
+    standby_shelves: List[str] = field(default_factory=list)
     reports: List[SlotDriftReport] = field(default_factory=list)
 
 
+def normalize_address(addr: str) -> str:
+    """Normalizes whitespace and case for hardware address comparisons."""
+    if not addr:
+        return ""
+    return re.sub(r'\s+', ' ', addr.strip().upper())
+
+
+def addresses_match(addr1: str, addr2: str) -> bool:
+    """
+    Determines whether two hardware addresses point to the exact same electrical location.
+    Handles exact matches, WWN equivalences, and enclosure ID fallbacks.
+    """
+    n1 = normalize_address(addr1)
+    n2 = normalize_address(addr2)
+
+    if not n1 or not n2:
+        return False
+    if n1 == n2:
+        return True
+
+    # 1. Compare SES Enclosure Addresses: Enc:<ID_or_WWN> Slot:<NUM>
+    if "ENC:" in n1 and "ENC:" in n2:
+        m1_slot = re.search(r'SLOT:(\d+)', n1)
+        m2_slot = re.search(r'SLOT:(\d+)', n2)
+        if m1_slot and m2_slot and m1_slot.group(1) == m2_slot.group(1):
+            m1_enc = re.search(r'ENC:([^\s]+)', n1)
+            m2_enc = re.search(r'ENC:([^\s]+)', n2)
+            if m1_enc and m2_enc:
+                e1 = m1_enc.group(1)
+                e2 = m2_enc.group(1)
+                # True if WWNs or Enclosure IDs match or one contains the other
+                if e1 == e2 or e1 in e2 or e2 in e1:
+                    return True
+
+    # 2. Compare AHCI SATA Port Addresses: AHCI:<BDF> Port:<NUM>
+    if "AHCI:" in n1 and "AHCI:" in n2:
+        m1_port = re.search(r'PORT:(\d+)', n1)
+        m2_port = re.search(r'PORT:(\d+)', n2)
+        if m1_port and m2_port and m1_port.group(1) == m2_port.group(1):
+            return True
+
+    # 3. Compare Direct HBA Target Addresses: HBA:<BDF> Target:<NUM>
+    if "HBA:" in n1 and "HBA:" in n2:
+        m1_tgt = re.search(r'TARGET:(\d+)', n1)
+        m2_tgt = re.search(r'TARGET:(\d+)', n2)
+        if m1_tgt and m2_tgt and m1_tgt.group(1) == m2_tgt.group(1):
+            return True
+
+    # 4. Compare PCIe NVMe Addresses: NVME:<BDF> NS:<NUM>
+    if "NVME:" in n1 and "NVME:" in n2:
+        m1_ns = re.search(r'NS:(\d+)', n1)
+        m2_ns = re.search(r'NS:(\d+)', n2)
+        if m1_ns and m2_ns and m1_ns.group(1) == m2_ns.group(1):
+            return True
+
+    return False
+
+
 class ChassisDriftAuditor:
-    """Compares saved layout configurations against live physical backplane scans."""
+    """Compares saved layout configurations against live physical backplane scans via hardware addresses."""
 
     @classmethod
     def audit_drift(
@@ -61,22 +123,31 @@ class ChassisDriftAuditor:
         saved_config: ChassisConfig,
         live_slots: List[DiscoveredHardwareSlot]
     ) -> ChassisDriftSummary:
-        """Audits every saved slot against live hardware controller locations using serial numbers."""
+        """Audits every saved slot against live hardware controller locations using physical addresses and serials."""
         summary = ChassisDriftSummary()
 
-        live_by_serial: Dict[str, DiscoveredHardwareSlot] = {
-            s.serial.strip().upper(): s for s in live_slots if s.serial
-        }
-        live_by_bay: Dict[Tuple[str, str], DiscoveredHardwareSlot] = {
-            (s.compartment_id, s.bay_label): s for s in live_slots
-        }
+        # Build address and serial lookup maps for live hardware
+        live_by_address: Dict[str, DiscoveredHardwareSlot] = {}
+        live_by_serial: Dict[str, DiscoveredHardwareSlot] = {}
 
+        for s in live_slots:
+            if s.address:
+                live_by_address[normalize_address(s.address)] = s
+            if s.serial:
+                clean_sn = normalize_serial(s.serial)
+                if clean_sn:
+                    live_by_serial[clean_sn] = s
+
+        active_enclosure_wwns = {s.enclosure_wwn.upper() for s in live_slots if s.enclosure_wwn}
         active_enclosure_ids = {s.enclosure_id for s in live_slots if s.enclosure_id}
 
         for comp in saved_config.compartments:
             is_shelf_offline = False
+
+            # Check if an external JBOD shelf is powered off or unplugged
             if comp.is_external:
-                if comp.enclosure_wwn and comp.enclosure_wwn not in active_enclosure_ids:
+                comp_wwn = (comp.enclosure_wwn or "").upper()
+                if comp_wwn and comp_wwn not in active_enclosure_wwns:
                     is_shelf_offline = True
                 elif not any(s.compartment_id == comp.id for s in live_slots):
                     is_shelf_offline = True
@@ -85,27 +156,55 @@ class ChassisDriftAuditor:
 
             if is_shelf_offline:
                 summary.standby_shelves_count += 1
+                summary.standby_shelves.append(comp.name)
                 logger.info(f"Skipping drift audit for external shelf '{comp.name}' (Powered Off / Standby)")
+                summary.reports.append(
+                    SlotDriftReport(
+                        compartment_id=comp.id,
+                        compartment_name=comp.name,
+                        slot_id="All Bays",
+                        drift_type=DriftType.STANDBY_SHELF,
+                        details=f"External shelf '{comp.name}' is currently powered off or disconnected (Standby shelf, audit skipped)."
+                    )
+                )
                 continue
 
             for slot in comp.slots:
                 summary.total_slots_audited += 1
-                exp_sn = slot.serial.strip().upper() if slot.serial else ""
-                slot_key = (comp.id, slot.slot_id)
-                live_in_this_bay = live_by_bay.get(slot_key)
+                exp_sn = normalize_serial(slot.serial) if slot.serial else ""
+                slot_addr = slot.address.strip()
                 dev_tag = f"(/dev/{slot.device_path.replace('/dev/', '')})" if slot.device_path else ""
+
+                # Find live slot at this physical address
+                live_in_this_address: Optional[DiscoveredHardwareSlot] = live_by_address.get(normalize_address(slot_addr))
+                if not live_in_this_address and slot_addr:
+                    for l_addr, l_slot in live_by_address.items():
+                        if addresses_match(slot_addr, l_addr):
+                            live_in_this_address = l_slot
+                            break
 
                 # Case 1: Slot was saved with a drive serial
                 if exp_sn:
                     live_location_of_drive = live_by_serial.get(exp_sn)
+                    if not live_location_of_drive:
+                        for k, v in live_by_serial.items():
+                            if serials_match(exp_sn, k):
+                                live_location_of_drive = v
+                                break
 
                     if live_location_of_drive:
-                        if (live_location_of_drive.compartment_id == comp.id and
-                                live_location_of_drive.bay_label == slot.slot_id):
+                        # Drive is online: verify if physical hardware address matches
+                        is_same_address = addresses_match(live_location_of_drive.address, slot_addr) if slot_addr else (
+                            live_location_of_drive.compartment_id == comp.id and live_location_of_drive.slot_raw == get_hw_slot_from_slot(slot)
+                        )
+
+                        if is_same_address:
                             summary.aligned_count += 1
                         else:
                             summary.has_drift = True
                             summary.moved_count += 1
+                            curr_addr = live_location_of_drive.address or live_location_of_drive.bay_label
+                            prev_addr = slot_addr or slot.slot_id
                             summary.reports.append(
                                 SlotDriftReport(
                                     compartment_id=comp.id,
@@ -114,9 +213,11 @@ class ChassisDriftAuditor:
                                     drift_type=DriftType.MOVED,
                                     expected_serial=exp_sn,
                                     detected_serial=exp_sn,
+                                    address=slot_addr,
+                                    detected_address=live_location_of_drive.address,
                                     details=(
-                                        f"Drive S/N: {exp_sn} {dev_tag} moved from {slot.slot_id} "
-                                        f"to {live_location_of_drive.bay_label} in {live_location_of_drive.compartment_name}"
+                                        f"Drive S/N: {exp_sn} {dev_tag} physically moved from {prev_addr} "
+                                        f"to {curr_addr} in {live_location_of_drive.compartment_name}"
                                     )
                                 )
                             )
@@ -130,31 +231,37 @@ class ChassisDriftAuditor:
                                 slot_id=slot.slot_id,
                                 drift_type=DriftType.MISSING,
                                 expected_serial=exp_sn,
-                                details=f"Drive S/N: {exp_sn} {dev_tag} is missing from {slot.slot_id} (offline, failed, or pulled)"
+                                address=slot_addr,
+                                details=f"Drive S/N: {exp_sn} {dev_tag} is missing from {slot.slot_id} ({slot_addr or 'No address'}) (offline, failed, or pulled)"
                             )
                         )
 
-                    if live_in_this_bay and live_in_this_bay.serial and live_in_this_bay.serial.upper() != exp_sn:
-                        summary.has_drift = True
-                        summary.replaced_count += 1
-                        summary.reports.append(
-                            SlotDriftReport(
-                                compartment_id=comp.id,
-                                compartment_name=comp.name,
-                                slot_id=slot.slot_id,
-                                drift_type=DriftType.REPLACED,
-                                expected_serial=exp_sn,
-                                detected_serial=live_in_this_bay.serial,
-                                details=(
-                                    f"Slot {slot.slot_id} drive replaced: "
-                                    f"was S/N: {exp_sn}, now S/N: {live_in_this_bay.serial} (/dev/{live_in_this_bay.device_name})"
+                    # Check if a different drive is occupying this address
+                    if live_in_this_address and live_in_this_address.serial:
+                        live_sn_clean = normalize_serial(live_in_this_address.serial)
+                        if live_sn_clean and not serials_match(exp_sn, live_sn_clean):
+                            summary.has_drift = True
+                            summary.replaced_count += 1
+                            summary.reports.append(
+                                SlotDriftReport(
+                                    compartment_id=comp.id,
+                                    compartment_name=comp.name,
+                                    slot_id=slot.slot_id,
+                                    drift_type=DriftType.REPLACED,
+                                    expected_serial=exp_sn,
+                                    detected_serial=live_sn_clean,
+                                    address=slot_addr,
+                                    detected_address=live_in_this_address.address,
+                                    details=(
+                                        f"Slot {slot.slot_id} ({slot_addr}) drive replaced: "
+                                        f"was S/N: {exp_sn}, now S/N: {live_sn_clean} (/dev/{live_in_this_address.device_name})"
+                                    )
                                 )
                             )
-                        )
 
                 # Case 2: Slot was saved as empty
                 else:
-                    if live_in_this_bay and live_in_this_bay.serial:
+                    if live_in_this_address and live_in_this_address.serial:
                         summary.has_drift = True
                         summary.new_count += 1
                         summary.reports.append(
@@ -163,10 +270,12 @@ class ChassisDriftAuditor:
                                 compartment_name=comp.name,
                                 slot_id=slot.slot_id,
                                 drift_type=DriftType.NEW_UNASSIGNED,
-                                detected_serial=live_in_this_bay.serial,
+                                detected_serial=live_in_this_address.serial,
+                                address=slot_addr,
+                                detected_address=live_in_this_address.address,
                                 details=(
-                                    f"New drive S/N: {live_in_this_bay.serial} (/dev/{live_in_this_bay.device_name}) "
-                                    f"detected in previously empty {slot.slot_id}"
+                                    f"New drive S/N: {live_in_this_address.serial} (/dev/{live_in_this_address.device_name}) "
+                                    f"detected in previously unassigned {slot.slot_id} ({slot_addr})"
                                 )
                             )
                         )
@@ -181,36 +290,65 @@ class ChassisDriftAuditor:
         saved_config: ChassisConfig,
         live_slots: List[DiscoveredHardwareSlot]
     ) -> bool:
-        """Updates the saved configuration to match actual live hardware locations."""
-        live_by_bay = {
-            (s.compartment_id, s.bay_label): s for s in live_slots
+        """
+        Updates the saved configuration to match actual live hardware locations using physical addresses.
+        Preserves user-customized cosmetic bay names (slot_id).
+        """
+        live_by_address = {normalize_address(s.address): s for s in live_slots if s.address}
+        live_by_comp_and_idx: Dict[Tuple[str, int], DiscoveredHardwareSlot] = {
+            (s.compartment_id, s.slot_normalized): s for s in live_slots
         }
 
-        # Build fallback list of live slots per compartment ordered by slot_raw
-        live_by_comp: Dict[str, List[DiscoveredHardwareSlot]] = {}
-        for s in live_slots:
-            live_by_comp.setdefault(s.compartment_id, []).append(s)
-        for c_id in live_by_comp:
-            live_by_comp[c_id].sort(key=lambda x: x.slot_raw)
-
         for comp in saved_config.compartments:
-            comp_candidates = live_by_comp.get(comp.id, [])
+            if comp.is_external and not comp.is_powered_on:
+                continue
 
-            for slot_idx, slot in enumerate(comp.slots):
-                key = (comp.id, slot.slot_id)
-                live_slot = live_by_bay.get(key)
+            for slot_pos, slot in enumerate(comp.slots):
+                matched_live: Optional[DiscoveredHardwareSlot] = None
 
-                # Positional fallback if bay names differ (e.g. Rear Boot-L vs Rear Boot-0)
-                if not live_slot and slot_idx < len(comp_candidates):
-                    live_slot = comp_candidates[slot_idx]
+                # 1. Match by physical address
+                if slot.address:
+                    norm_addr = normalize_address(slot.address)
+                    matched_live = live_by_address.get(norm_addr)
+                    if not matched_live:
+                        for l_addr, l_slot in live_by_address.items():
+                            if addresses_match(slot.address, l_addr):
+                                matched_live = l_slot
+                                break
 
-                if live_slot:
-                    slot.serial = live_slot.serial
-                    slot.model = live_slot.model
-                    slot.device_path = live_slot.device_path
-                    slot.address = f"Enc:{live_slot.enclosure_id} Slot:{live_slot.slot_raw}"
-                    slot.slot_type = live_slot.slot_type
-                    slot.has_led = live_slot.has_led
-                    slot.illumination_mode = live_slot.illumination_mode
+                # 2. Fallback to hardware slot index within compartment
+                if not matched_live:
+                    hw_num = get_hw_slot_from_slot(slot, fallback=slot_pos)
+                    matched_live = live_by_comp_and_idx.get((comp.id, hw_num))
+
+                if matched_live:
+                    slot.serial = matched_live.serial
+                    slot.model = matched_live.model
+                    slot.device_path = matched_live.device_path
+                    slot.address = matched_live.address or slot.address
+                    slot.slot_type = matched_live.slot_type
+                    slot.has_led = matched_live.has_led
+                    slot.illumination_mode = matched_live.illumination_mode
+                    if matched_live.location_guide:
+                        slot.location_guide = matched_live.location_guide
 
         return True
+
+
+def get_hw_slot_from_slot(slot: BaySlot, fallback: int = 0) -> int:
+    """Extracts numeric hardware slot number from slot address or slot_id."""
+    if slot.address:
+        m_slot = re.search(r'Slot:(\d+)', slot.address, re.IGNORECASE)
+        if m_slot:
+            return int(m_slot.group(1))
+        m_port = re.search(r'Port:(\d+)', slot.address, re.IGNORECASE)
+        if m_port:
+            return int(m_port.group(1))
+        m_tgt = re.search(r'Target:(\d+)', slot.address, re.IGNORECASE)
+        if m_tgt:
+            return int(m_tgt.group(1))
+
+    m_id = re.search(r'\d+', slot.slot_id)
+    if m_id:
+        return int(m_id.group(0))
+    return fallback
