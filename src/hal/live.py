@@ -2,6 +2,7 @@
 src/hal/live.py
 Hardware Abstraction Layer implementation querying live Linux block devices,
 smartctl (SATA, SAS/SCSI, NVMe), and OpenZFS pool status.
+Updated with vendor-aware decoding for packed SMART attributes (POH and Command Timeouts).
 """
 
 import json
@@ -236,7 +237,7 @@ class HostSystemBackend(StorageHardwareBackend):
                     drive_type = "HDD" if is_rotational else "SSD"
                     interface_type = "SATA"
 
-                # Check if hardware LED exists for this drive (Determined, not assumed)
+                # Check if hardware LED exists for this drive
                 has_led = False
                 sys_dev = Path(f"/sys/block/{name}/device")
                 if sys_dev.exists():
@@ -317,6 +318,14 @@ class HostSystemBackend(StorageHardwareBackend):
                 helium_lvl: Optional[int] = None
                 cmd_timeouts = 0
 
+                # 1. First probe smartctl's vendor-normalized power_on_time hours
+                normalized_hours = smart_data.get("power_on_time", {}).get("hours")
+                if normalized_hours is not None:
+                    try:
+                        poh = int(normalized_hours)
+                    except (ValueError, TypeError):
+                        poh = 0
+
                 if interface_type == "SATA":
                     ata_table = smart_data.get("ata_smart_attributes", {}).get("table", [])
                     for attr in ata_table:
@@ -325,7 +334,14 @@ class HostSystemBackend(StorageHardwareBackend):
                         if attr_id == 5:
                             reallocated = raw_val
                         elif attr_id == 9:
-                            poh = raw_val
+                            # If power_on_time wasn't available, decode packed 48-bit POH
+                            if not poh:
+                                if raw_val > 1000000:
+                                    # Discard upper millisecond / test timestamp words
+                                    clean_poh = raw_val & 0xFFFFFFFF
+                                    poh = (clean_poh & 0xFFFF) if clean_poh > 1000000 else clean_poh
+                                else:
+                                    poh = raw_val
                         elif attr_id in (16, 22):
                             h_val = attr.get("value")
                             if h_val is not None:
@@ -333,7 +349,12 @@ class HostSystemBackend(StorageHardwareBackend):
                             elif raw_val > 0:
                                 helium_lvl = int(raw_val)
                         elif attr_id == 188:
-                            cmd_timeouts = raw_val
+                            # Seagate & enterprise drives pack three 16-bit integers into Attribute 188.
+                            # Bits [15:0] represent the actual total count of timeout events.
+                            if raw_val > 0xFFFF:
+                                cmd_timeouts = raw_val & 0xFFFF
+                            else:
+                                cmd_timeouts = raw_val
                         elif attr_id == 197:
                             pending = raw_val
                         elif attr_id == 198:
@@ -386,9 +407,6 @@ class HostSystemBackend(StorageHardwareBackend):
                         wear_rem = max(0, 100 - used_pct)
                         if not temp:
                             temp = nvme_log.get("temperature", 0)
-
-                if not poh:
-                    poh = smart_data.get("power_on_time", {}).get("hours", 0)
 
                 disks.append(
                     DiskTelemetry(

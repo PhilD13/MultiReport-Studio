@@ -1,8 +1,8 @@
 """
 src/core/chassis/catalog.py
 Loads, categorizes, and saves data-driven chassis presets from JSON templates.
-Supports Dell PowerEdge (R740xd series), Supermicro, 45Drives, and user custom templates.
-Updated to configure Supermicro CSE829 top-lid indicators and rear boot activity strobing.
+Supports Dell PowerEdge (R740xd series), Supermicro (SC847, SC836, CSE829, SC846, SC826),
+QNAP (REXP-1220U, TVS-1271U, TS-879U), 45Drives, generic rack-mount servers, and custom presets.
 """
 
 import os
@@ -146,7 +146,7 @@ class ChassisCatalog:
         generated: List[ChassisConfig] = []
 
         # =========================================================
-        # 1. SUPERMICRO PRESETS
+        # 1. SUPERMICRO PRESETS (Column-Major, Bottom-Left Origin)
         # =========================================================
 
         # Supermicro SC847 36-Bay 4U (Owen)
@@ -155,7 +155,7 @@ class ChassisCatalog:
                 slot_id=f"Slot {(c * 6) + r:02d}",
                 slot_type=SlotType.HOTSWAP_BAY,
                 has_led=True,
-                illumination_mode=IlluminationMode.SES_LOCATE,
+                illumination_mode=IlluminationMode.OOB_SES,
             )
             for r in reversed(range(6))
             for c in range(4)
@@ -165,7 +165,7 @@ class ChassisCatalog:
                 slot_id=f"Rear {(c * 3) + r:02d}",
                 slot_type=SlotType.HOTSWAP_BAY,
                 has_led=True,
-                illumination_mode=IlluminationMode.SES_LOCATE,
+                illumination_mode=IlluminationMode.OOB_SES,
             )
             for r in reversed(range(3))
             for c in range(4)
@@ -178,8 +178,8 @@ class ChassisCatalog:
             form_factor="4U",
             description="Supermicro SC847 4U: 24 Front (6x4) + 12 Rear (3x4), Column-Major numbering with in-band SES locate.",
             compartments=[
-                Compartment(id="front", name="Front Hot-Swap (24 Bays)", rows=6, cols=4, slots=front_36, illumination_mode=IlluminationMode.SES_LOCATE),
-                Compartment(id="rear", name="Rear Hot-Swap (12 Bays)", rows=3, cols=4, slots=rear_36, illumination_mode=IlluminationMode.SES_LOCATE),
+                Compartment(id="front", name="Front Hot-Swap (24 Bays)", rows=6, cols=4, slots=front_36, illumination_mode=IlluminationMode.OOB_SES),
+                Compartment(id="rear", name="Rear Hot-Swap (12 Bays)", rows=3, cols=4, slots=rear_36, illumination_mode=IlluminationMode.OOB_SES),
                 Compartment(
                     id="boot",
                     name="Internal Boot Storage",
@@ -187,13 +187,37 @@ class ChassisCatalog:
                     rows=1,
                     cols=2,
                     slots=[
-                        BaySlot(slot_id="OS Boot-L", slot_type=SlotType.SATADOM, has_led=False, illumination_mode=IlluminationMode.BLIND_INTERNAL, location_guide="Motherboard SATADOM Header 1"),
-                        BaySlot(slot_id="OS Boot-R", slot_type=SlotType.SATADOM, has_led=False, illumination_mode=IlluminationMode.BLIND_INTERNAL, location_guide="Motherboard SATADOM Header 2"),
+                        BaySlot(slot_id="OS Boot-L", slot_type=SlotType.SATADOM, has_led=False, illumination_mode=IlluminationMode.NONE, location_guide="Motherboard SATADOM Header 1"),
+                        BaySlot(slot_id="OS Boot-R", slot_type=SlotType.SATADOM, has_led=False, illumination_mode=IlluminationMode.NONE, location_guide="Motherboard SATADOM Header 2"),
                     ],
                 ),
             ],
         )
         generated.append(sc847)
+
+        # Supermicro SC836 16-Bay 3U (4x4 Column-Major)
+        front_16 = [
+            BaySlot(
+                slot_id=f"Slot {(c * 4) + r:02d}",
+                slot_type=SlotType.HOTSWAP_BAY,
+                has_led=True,
+                illumination_mode=IlluminationMode.OOB_SES,
+            )
+            for r in reversed(range(4))
+            for c in range(4)
+        ]
+        sc836 = ChassisConfig(
+            id="supermicro_sc836_16bay",
+            vendor="Supermicro",
+            model_name="SC836 16-Bay 3U",
+            name="Supermicro SC836 16-Bay 3U",
+            form_factor="3U",
+            description="Supermicro SC836 3U: 16 Front 3.5\" bays (4x4), Column-Major starting bottom-left at Slot 00 with SES locate.",
+            compartments=[
+                Compartment(id="front", name="Front Hot-Swap (16 Bays)", rows=4, cols=4, slots=front_16, illumination_mode=IlluminationMode.OOB_SES),
+            ],
+        )
+        generated.append(sc836)
 
         # Supermicro CSE829 12+4+2 2U (Neo)
         front_12 = [
@@ -201,7 +225,7 @@ class ChassisCatalog:
                 slot_id=f"Slot {(c * 3) + r:02d}",
                 slot_type=SlotType.HOTSWAP_BAY,
                 has_led=True,
-                illumination_mode=IlluminationMode.SES_LOCATE,
+                illumination_mode=IlluminationMode.OOB_SES,
             )
             for r in reversed(range(3))
             for c in range(4)
@@ -211,7 +235,7 @@ class ChassisCatalog:
                 slot_id=f"Inside {i:02d}",
                 slot_type=SlotType.INTERNAL_SLED,
                 has_led=True,
-                illumination_mode=IlluminationMode.SES_LOCATE,
+                illumination_mode=IlluminationMode.INBAND_PIN11,
                 location_guide=f"Chassis Zone: Mid-Chassis Internal Tray (Top-Lid Indicator Bezel) | Sled {i:02d} (Bracket {i+1} from Left)",
             )
             for i in range(4)
@@ -221,14 +245,14 @@ class ChassisCatalog:
                 slot_id="Rear Boot-L (SATA)",
                 slot_type=SlotType.HOTSWAP_BAY,
                 has_led=True,
-                illumination_mode=IlluminationMode.ACTIVITY_STROBE,
+                illumination_mode=IlluminationMode.INBAND_PIN11,
                 location_guide="Rear Boot Sled Bracket (Left Caddy) - Activity Strobe Enabled",
             ),
             BaySlot(
                 slot_id="Rear Boot-R (SATA)",
                 slot_type=SlotType.HOTSWAP_BAY,
                 has_led=True,
-                illumination_mode=IlluminationMode.ACTIVITY_STROBE,
+                illumination_mode=IlluminationMode.INBAND_PIN11,
                 location_guide="Rear Boot Sled Bracket (Right Caddy) - Activity Strobe Enabled",
             ),
         ]
@@ -240,15 +264,67 @@ class ChassisCatalog:
             form_factor="2U",
             description="Supermicro CSE829 2U: 12 Front (3x4) + 4 Mid-Chassis Internal Sleds (Top-Lid Indicators) + 2 Rear Boot Sleds.",
             compartments=[
-                Compartment(id="front", name="Front Hot-Swap (12 Bays)", rows=3, cols=4, slots=front_12, illumination_mode=IlluminationMode.SES_LOCATE),
-                Compartment(id="top", name="Inside Top Sleds (4 Bays)", is_internal=True, rows=1, cols=4, slots=top_4, illumination_mode=IlluminationMode.SES_LOCATE),
-                Compartment(id="rear", name="Rear Boot Sleds (Motherboard SATA)", rows=1, cols=2, slots=rear_2, illumination_mode=IlluminationMode.ACTIVITY_STROBE),
+                Compartment(id="front", name="Front Hot-Swap (12 Bays)", rows=3, cols=4, slots=front_12, illumination_mode=IlluminationMode.OOB_SES),
+                Compartment(id="top", name="Inside Top Sleds (4 Bays)", is_internal=True, rows=1, cols=4, slots=top_4, illumination_mode=IlluminationMode.INBAND_PIN11),
+                Compartment(id="rear", name="Rear Boot Sleds (Motherboard SATA)", rows=1, cols=2, slots=rear_2, illumination_mode=IlluminationMode.INBAND_PIN11),
             ],
         )
         generated.append(cse829)
 
         # =========================================================
-        # 2. DELL POWEREDGE R740XD PRESETS (Row-Major, Top-Left Origin)
+        # 2. QNAP PRESETS (Row-Major, Bottom-Left Origin, 1-Indexed)
+        # =========================================================
+
+        # QNAP 12-Bay 2U (REXP-1220U-RP / TVS-1271U-RP Series)
+        qnap_12 = [
+            BaySlot(
+                slot_id=f"Bay {(r * 4) + c + 1:02d}",
+                slot_type=SlotType.HOTSWAP_BAY,
+                has_led=True,
+                illumination_mode=IlluminationMode.OOB_SES,
+            )
+            for r in reversed(range(3))
+            for c in range(4)
+        ]
+        qnap_12bay = ChassisConfig(
+            id="qnap_12bay_2u",
+            vendor="QNAP",
+            model_name="QNAP 12-Bay 2U (REXP-1220U / TVS-1271U Series)",
+            name="QNAP 12-Bay 2U Rackmount",
+            form_factor="2U",
+            description="QNAP 2U 12-Bay: 12 Front 3.5\" bays (3x4), Row-Major starting bottom-left at Bay 01 (Top: 09..12, Mid: 05..08, Bottom: 01..04).",
+            compartments=[
+                Compartment(id="front", name="QNAP Front Hot-Swap (12 Bays)", rows=3, cols=4, slots=qnap_12, illumination_mode=IlluminationMode.OOB_SES)
+            ],
+        )
+        generated.append(qnap_12bay)
+
+        # QNAP 8-Bay 2U (TS-879U-RP Series)
+        qnap_8 = [
+            BaySlot(
+                slot_id=f"Bay {(r * 4) + c + 1:02d}",
+                slot_type=SlotType.HOTSWAP_BAY,
+                has_led=True,
+                illumination_mode=IlluminationMode.OOB_SES,
+            )
+            for r in reversed(range(2))
+            for c in range(4)
+        ]
+        qnap_8bay = ChassisConfig(
+            id="qnap_8bay_2u",
+            vendor="QNAP",
+            model_name="QNAP 8-Bay 2U (TS-879U Series)",
+            name="QNAP 8-Bay 2U Rackmount",
+            form_factor="2U",
+            description="QNAP 2U 8-Bay: 8 Front 3.5\" bays (2x4), Row-Major starting bottom-left at Bay 01 (Top: 05..08, Bottom: 01..04).",
+            compartments=[
+                Compartment(id="front", name="QNAP Front Hot-Swap (8 Bays)", rows=2, cols=4, slots=qnap_8, illumination_mode=IlluminationMode.OOB_SES)
+            ],
+        )
+        generated.append(qnap_8bay)
+
+        # =========================================================
+        # 3. DELL POWEREDGE R740XD PRESETS (Row-Major, Top-Left Origin)
         # =========================================================
         def build_dell_24sff(p_id: str, title: str, nvme_count: int) -> ChassisConfig:
             slots = []
@@ -257,7 +333,7 @@ class ChassisCatalog:
                 is_nvme = (i >= nvme_start)
                 s_id = f"Bay {i:02d} [NVMe]" if is_nvme else f"Bay {i:02d}"
                 s_type = SlotType.M2_NVME if is_nvme else SlotType.HOTSWAP_BAY
-                slots.append(BaySlot(slot_id=s_id, slot_type=s_type, has_led=True, illumination_mode=IlluminationMode.SES_LOCATE))
+                slots.append(BaySlot(slot_id=s_id, slot_type=s_type, has_led=True, illumination_mode=IlluminationMode.OOB_SES))
 
             return ChassisConfig(
                 id=p_id,
@@ -267,7 +343,7 @@ class ChassisCatalog:
                 form_factor="2U",
                 description=f"Dell PowerEdge R740xd 2U: 24 x 2.5\" Front bays ({24 - nvme_count} SAS/SATA + {nvme_count} NVMe).",
                 compartments=[
-                    Compartment(id="front", name="Front Hot-Swap Bays (24 SFF)", rows=2, cols=12, slots=slots, illumination_mode=IlluminationMode.SES_LOCATE)
+                    Compartment(id="front", name="Front Hot-Swap Bays (24 SFF)", rows=2, cols=12, slots=slots, illumination_mode=IlluminationMode.OOB_SES)
                 ],
             )
 
@@ -277,7 +353,7 @@ class ChassisCatalog:
         generated.append(build_dell_24sff("dell_r740xd_24sff_12nvme", "R740xd 24SFF (12 SAS/SATA + 12 NVMe)", 12))
 
         # Dell R740xd 12LFF (Front Only)
-        lff_12 = [BaySlot(slot_id=f"Bay {i:02d}", has_led=True, illumination_mode=IlluminationMode.SES_LOCATE) for i in range(12)]
+        lff_12 = [BaySlot(slot_id=f"Bay {i:02d}", has_led=True, illumination_mode=IlluminationMode.OOB_SES) for i in range(12)]
         generated.append(
             ChassisConfig(
                 id="dell_r740xd_12lff",
@@ -287,15 +363,15 @@ class ChassisCatalog:
                 form_factor="2U",
                 description="Dell PowerEdge R740xd 2U: 12 x 3.5\" Front Bays (3 rows x 4 columns).",
                 compartments=[
-                    Compartment(id="front", name="Front Hot-Swap Bays (12 LFF)", rows=3, cols=4, slots=lff_12, illumination_mode=IlluminationMode.SES_LOCATE)
+                    Compartment(id="front", name="Front Hot-Swap Bays (12 LFF)", rows=3, cols=4, slots=lff_12, illumination_mode=IlluminationMode.OOB_SES)
                 ],
             )
         )
 
         # Dell R740xd 12LFF Front + 2LFF Rear FlexBay
         r740xd_rear = [
-            BaySlot(slot_id="Rear Bay 12", has_led=True, illumination_mode=IlluminationMode.SES_LOCATE),
-            BaySlot(slot_id="Rear Bay 13", has_led=True, illumination_mode=IlluminationMode.SES_LOCATE)
+            BaySlot(slot_id="Rear Bay 12", has_led=True, illumination_mode=IlluminationMode.OOB_SES),
+            BaySlot(slot_id="Rear Bay 13", has_led=True, illumination_mode=IlluminationMode.OOB_SES)
         ]
         generated.append(
             ChassisConfig(
@@ -306,19 +382,19 @@ class ChassisCatalog:
                 form_factor="2U",
                 description="Dell PowerEdge R740xd 2U: 12 Front 3.5\" + 2 Rear FlexBay 3.5\".",
                 compartments=[
-                    Compartment(id="front", name="Front Hot-Swap (12 LFF)", rows=3, cols=4, slots=lff_12, illumination_mode=IlluminationMode.SES_LOCATE),
-                    Compartment(id="rear", name="Rear FlexBay (2 LFF)", rows=1, cols=2, slots=r740xd_rear, illumination_mode=IlluminationMode.SES_LOCATE),
+                    Compartment(id="front", name="Front Hot-Swap (12 LFF)", rows=3, cols=4, slots=lff_12, illumination_mode=IlluminationMode.OOB_SES),
+                    Compartment(id="rear", name="Rear FlexBay (2 LFF)", rows=1, cols=2, slots=r740xd_rear, illumination_mode=IlluminationMode.OOB_SES),
                 ],
             )
         )
 
         # =========================================================
-        # 3. 45DRIVES & GENERIC PRESETS
+        # 4. 45DRIVES & GENERIC PRESETS
         # =========================================================
-        s45_bays = [BaySlot(slot_id=f"Slot {i:02d}", has_led=False, illumination_mode=IlluminationMode.TOP_LOAD_DRAWER, location_guide=f"Row {(i-1)//15 + 1}, Col {(i-1)%15 + 1}") for i in range(1, 46)]
+        s45_bays = [BaySlot(slot_id=f"Slot {i:02d}", has_led=False, illumination_mode=IlluminationMode.NONE, location_guide=f"Row {(i-1)//15 + 1}, Col {(i-1)%15 + 1}") for i in range(1, 46)]
         s45_boot = [
-            BaySlot(slot_id="OS Boot 1", slot_type=SlotType.M2_NVME, has_led=False, illumination_mode=IlluminationMode.BLIND_INTERNAL, location_guide="Motherboard M.2 Slot 1"),
-            BaySlot(slot_id="OS Boot 2", slot_type=SlotType.M2_NVME, has_led=False, illumination_mode=IlluminationMode.BLIND_INTERNAL, location_guide="Motherboard M.2 Slot 2"),
+            BaySlot(slot_id="OS Boot 1", slot_type=SlotType.M2_NVME, has_led=False, illumination_mode=IlluminationMode.NONE, location_guide="Motherboard M.2 Slot 1"),
+            BaySlot(slot_id="OS Boot 2", slot_type=SlotType.M2_NVME, has_led=False, illumination_mode=IlluminationMode.NONE, location_guide="Motherboard M.2 Slot 2"),
         ]
         generated.append(
             ChassisConfig(
@@ -329,8 +405,56 @@ class ChassisCatalog:
                 form_factor="4U Top-Loader",
                 description="45Drives Storinator S45: 45 Top-Loading 3.5\" bays (3 rows x 15 columns).",
                 compartments=[
-                    Compartment(id="top_bays", name="Top-Loading Hot-Swap (45 Bays)", rows=3, cols=15, slots=s45_bays, illumination_mode=IlluminationMode.TOP_LOAD_DRAWER),
-                    Compartment(id="boot", name="Internal Boot Storage", is_internal=True, rows=1, cols=2, slots=s45_boot, illumination_mode=IlluminationMode.BLIND_INTERNAL),
+                    Compartment(id="top_bays", name="Top-Loading Hot-Swap (45 Bays)", rows=3, cols=15, slots=s45_bays, illumination_mode=IlluminationMode.NONE),
+                    Compartment(id="boot", name="Internal Boot Storage", is_internal=True, rows=1, cols=2, slots=s45_boot, illumination_mode=IlluminationMode.NONE),
+                ],
+            )
+        )
+
+        # Generic 24-Bay 4U
+        gen_24 = [BaySlot(slot_id=f"Slot {i:02d}", has_led=True, illumination_mode=IlluminationMode.OOB_SES) for i in range(24)]
+        generated.append(
+            ChassisConfig(
+                id="generic_24bay_4u",
+                vendor="Generic",
+                model_name="Standard 24-Bay 4U (Front Only)",
+                name="Standard 24-Bay 4U",
+                form_factor="4U",
+                description="Generic 24-Bay 4U: 24 Front 3.5\" hot-swap bays (6 rows x 4 columns).",
+                compartments=[
+                    Compartment(id="front", name="Front Hot-Swap (24 Bays)", rows=6, cols=4, slots=gen_24, illumination_mode=IlluminationMode.OOB_SES)
+                ],
+            )
+        )
+
+        # Generic 16-Bay 3U
+        gen_16 = [BaySlot(slot_id=f"Slot {i:02d}", has_led=True, illumination_mode=IlluminationMode.OOB_SES) for i in range(16)]
+        generated.append(
+            ChassisConfig(
+                id="generic_16bay_3u",
+                vendor="Generic",
+                model_name="Standard 16-Bay 3U",
+                name="Standard 16-Bay 3U",
+                form_factor="3U",
+                description="Generic 16-Bay 3U: 16 Front 3.5\" hot-swap bays (4 rows x 4 columns).",
+                compartments=[
+                    Compartment(id="front", name="Front Hot-Swap (16 Bays)", rows=4, cols=4, slots=gen_16, illumination_mode=IlluminationMode.OOB_SES)
+                ],
+            )
+        )
+
+        # Generic 8-Bay 2U
+        gen_8 = [BaySlot(slot_id=f"Slot {i:02d}", has_led=True, illumination_mode=IlluminationMode.OOB_SES) for i in range(8)]
+        generated.append(
+            ChassisConfig(
+                id="generic_8bay_2u",
+                vendor="Generic",
+                model_name="Standard 8-Bay 2U",
+                name="Standard 8-Bay 2U",
+                form_factor="2U",
+                description="Generic 8-Bay 2U: 8 Front 3.5\" hot-swap bays (2 rows x 4 columns).",
+                compartments=[
+                    Compartment(id="front", name="Front Hot-Swap (8 Bays)", rows=2, cols=4, slots=gen_8, illumination_mode=IlluminationMode.OOB_SES)
                 ],
             )
         )

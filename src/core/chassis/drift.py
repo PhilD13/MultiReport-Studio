@@ -1,7 +1,8 @@
 """
 src/core/chassis/drift.py
 Audits physical controller slots against saved layouts using immutable hardware addresses
-and drive serial numbers. Completely decoupled from cosmetic bay labels.
+and drive serial numbers. Includes live-drive sanity checks for external expansion shelves
+and 0-indexed sequential caddy resolution for motherboard boot drives.
 """
 
 import sys
@@ -63,10 +64,19 @@ def normalize_address(addr: str) -> str:
     return re.sub(r'\s+', ' ', addr.strip().upper())
 
 
+def normalize_wwn(wwn: str) -> str:
+    """Normalizes WWN strings by stripping 0x prefixes, colons, hyphens, and whitespace."""
+    if not wwn:
+        return ""
+    clean = re.sub(r'^(0x|0X)', '', str(wwn).strip())
+    clean = re.sub(r'[^0-9a-fA-F]', '', clean).upper()
+    return clean
+
+
 def addresses_match(addr1: str, addr2: str) -> bool:
     """
     Determines whether two hardware addresses point to the exact same electrical location.
-    Handles exact matches, WWN equivalences, and enclosure ID fallbacks.
+    Handles exact matches, normalized WWN equivalences, and enclosure ID fallbacks.
     """
     n1 = normalize_address(addr1)
     n2 = normalize_address(addr2)
@@ -86,8 +96,9 @@ def addresses_match(addr1: str, addr2: str) -> bool:
             if m1_enc and m2_enc:
                 e1 = m1_enc.group(1)
                 e2 = m2_enc.group(1)
-                # True if WWNs or Enclosure IDs match or one contains the other
-                if e1 == e2 or e1 in e2 or e2 in e1:
+                w1 = normalize_wwn(e1)
+                w2 = normalize_wwn(e2)
+                if (w1 and w2 and w1 == w2) or e1 == e2 or e1 in e2 or e2 in e1:
                     return True
 
     # 2. Compare AHCI SATA Port Addresses: AHCI:<BDF> Port:<NUM>
@@ -138,19 +149,27 @@ class ChassisDriftAuditor:
                 if clean_sn:
                     live_by_serial[clean_sn] = s
 
-        active_enclosure_wwns = {s.enclosure_wwn.upper() for s in live_slots if s.enclosure_wwn}
-        active_enclosure_ids = {s.enclosure_id for s in live_slots if s.enclosure_id}
+        active_enclosure_wwns = {normalize_wwn(s.enclosure_wwn) for s in live_slots if s.enclosure_wwn}
 
         for comp in saved_config.compartments:
             is_shelf_offline = False
 
-            # Check if an external JBOD shelf is powered off or unplugged
             if comp.is_external:
-                comp_wwn = (comp.enclosure_wwn or "").upper()
-                if comp_wwn and comp_wwn not in active_enclosure_wwns:
-                    is_shelf_offline = True
-                elif not any(s.compartment_id == comp.id for s in live_slots):
-                    is_shelf_offline = True
+                comp_wwn = normalize_wwn(comp.enclosure_wwn)
+
+                # Ground Truth Check: Are any of this shelf's saved drives actively reporting on the bus?
+                has_live_drives = any(
+                    s.serial and normalize_serial(s.serial) in live_by_serial
+                    for s in comp.slots
+                )
+
+                if has_live_drives:
+                    # If drives in this shelf are actively online, the shelf is definitively ONLINE
+                    is_shelf_offline = False
+                elif comp_wwn:
+                    is_shelf_offline = (comp_wwn not in active_enclosure_wwns)
+                else:
+                    is_shelf_offline = not any(s.compartment_id == comp.id for s in live_slots)
 
             comp.is_powered_on = not is_shelf_offline
 
@@ -175,7 +194,6 @@ class ChassisDriftAuditor:
                 slot_addr = slot.address.strip()
                 dev_tag = f"(/dev/{slot.device_path.replace('/dev/', '')})" if slot.device_path else ""
 
-                # Find live slot at this physical address
                 live_in_this_address: Optional[DiscoveredHardwareSlot] = live_by_address.get(normalize_address(slot_addr))
                 if not live_in_this_address and slot_addr:
                     for l_addr, l_slot in live_by_address.items():
@@ -193,7 +211,6 @@ class ChassisDriftAuditor:
                                 break
 
                     if live_location_of_drive:
-                        # Drive is online: verify if physical hardware address matches
                         is_same_address = addresses_match(live_location_of_drive.address, slot_addr) if slot_addr else (
                             live_location_of_drive.compartment_id == comp.id and live_location_of_drive.slot_raw == get_hw_slot_from_slot(slot)
                         )
@@ -292,7 +309,7 @@ class ChassisDriftAuditor:
     ) -> bool:
         """
         Updates the saved configuration to match actual live hardware locations using physical addresses.
-        Preserves user-customized cosmetic bay names (slot_id).
+        Maps motherboard SATA boot drives by sequential 0-indexed position within the compartment.
         """
         live_by_address = {normalize_address(s.address): s for s in live_slots if s.address}
         live_by_comp_and_idx: Dict[Tuple[str, int], DiscoveredHardwareSlot] = {
@@ -316,7 +333,11 @@ class ChassisDriftAuditor:
                                 matched_live = l_slot
                                 break
 
-                # 2. Fallback to hardware slot index within compartment
+                # 2. Sequential fallback within compartment (resolves Neo rear boot caddies 0 and 1)
+                if not matched_live:
+                    matched_live = live_by_comp_and_idx.get((comp.id, slot_pos))
+
+                # 3. Numeric slot index fallback
                 if not matched_live:
                     hw_num = get_hw_slot_from_slot(slot, fallback=slot_pos)
                     matched_live = live_by_comp_and_idx.get((comp.id, hw_num))

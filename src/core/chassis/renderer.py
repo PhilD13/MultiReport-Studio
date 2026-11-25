@@ -1,3 +1,9 @@
+"""
+src/core/chassis/renderer.py
+Renders enterprise chassis layouts into inline-styled email tables or locked-geometry UI grids.
+Updated to support graceful collapsed rendering and clean offline/standby labels.
+"""
+
 import sys
 from pathlib import Path
 from typing import Optional, Callable
@@ -20,6 +26,7 @@ class ChassisRenderer:
     COLOR_HEADER_BG = "#0f172a"
     COLOR_COMPARTMENT_BG = "#1e1b4b"
     COLOR_INTERNAL_BG = "#312e81"
+    COLOR_EXTERNAL_BG = "#1e293b"
     COLOR_HC_HEADER = "#334155"
     COLOR_EMPTY_BAY = "#f8fafc"
     COLOR_BORDER = "#cbd5e1"
@@ -42,8 +49,8 @@ class ChassisRenderer:
 
     @classmethod
     def render_email_table(cls, config: ChassisConfig, high_contrast: bool = False) -> str:
-        """Generates an email-safe table strictly adhering to physical column counts."""
-        max_cols = max((c.cols for c in config.compartments), default=4)
+        """Generates an email-safe table strictly adhering to physical column counts and shelf power states."""
+        max_cols = max((c.cols for c in config.compartments if not (c.is_external and not c.is_powered_on)), default=4)
         rack_tag = f" — {escape(config.rack_location)}" if config.rack_location else ""
         header_title = f"{escape(config.name)}{rack_tag}"
 
@@ -53,14 +60,36 @@ class ChassisRenderer:
         ]
 
         for comp in config.compartments:
-            comp_bg = cls.COLOR_HC_HEADER if high_contrast else (cls.COLOR_INTERNAL_BG if comp.is_internal else cls.COLOR_COMPARTMENT_BG)
-            type_tag = "[INTERNAL LID / MOTHERBOARD]" if comp.is_internal else "[HOT-SWAP]"
+            is_standby = comp.is_external and not comp.is_powered_on
+
+            comp_bg = cls.COLOR_HC_HEADER if high_contrast else (
+                cls.COLOR_EXTERNAL_BG if comp.is_external else (cls.COLOR_INTERNAL_BG if comp.is_internal else cls.COLOR_COMPARTMENT_BG)
+            )
+
+            if comp.is_external:
+                type_tag = "[STANDBY SHELF]" if is_standby else "[EXTERNAL JBOD SHELF]"
+            elif comp.is_internal:
+                type_tag = "[INTERNAL LID / MOTHERBOARD]"
+            else:
+                type_tag = "[HOT-SWAP]"
+
             rack_unit_tag = f" ({escape(comp.rack_unit)})" if comp.rack_unit else ""
             comp_title = f"{escape(comp.name)}{rack_unit_tag} — {type_tag}"
 
             html.append(
                 f'  <tr><td colspan="{max_cols}" style="background-color: {comp_bg}; color: #ffffff; padding: 6px 10px; font-weight: bold; font-size: 12px; border: 1px solid #334155; text-align: left;">{comp_title}</td></tr>'
             )
+
+            # If external shelf is in standby, render a collapsed info row instead of a wall of empty boxes
+            if is_standby:
+                wwn_tag = f" (WWN: {escape(comp.enclosure_wwn)})" if comp.enclosure_wwn else ""
+                html.append(
+                    f'  <tr><td colspan="{max_cols}" style="background-color: #f8fafc; color: #64748b; padding: 12px 10px; font-size: 11px; border: 1px dashed {cls.COLOR_BORDER}; text-align: center; font-style: italic;">'
+                    f'    📦 External expansion shelf is currently powered off / disconnected{wwn_tag}. Audit skipped.'
+                    f'  </td></tr>'
+                )
+                html.append(f'  <tr><td colspan="{max_cols}" style="height: 10px; padding: 0; border: none;"></td></tr>')
+                continue
 
             total_slots = len(comp.slots)
             slot_idx = 0
@@ -75,8 +104,8 @@ class ChassisRenderer:
                         if slot.is_occupied:
                             led_color = cls.LED_COLORS.get(slot.led_color.lower(), cls.LED_COLORS["green"])
                             temp_str = f"{slot.temp}°C" if slot.temp is not None else "—"
-                            dev_str = f"/dev/{slot.device_path.replace('/dev/', '')}" if slot.device_path else "—"
-                            pool_str = slot.pool or "No Pool"
+                            dev_str = f"/dev/{slot.device_path.replace('/dev/', '')}" if slot.device_path else ("Offline (Standby)" if slot.serial else "—")
+                            pool_str = slot.pool or ("Offline" if slot.serial and not slot.device_path else "No Pool")
 
                             slot_badge_html = ""
                             if slot.slot_type in cls.SLOT_TYPE_BADGES:
@@ -101,7 +130,6 @@ class ChassisRenderer:
                                 f'    <td style="border: 1px dashed {cls.COLOR_BORDER}; background-color: {cls.COLOR_EMPTY_BAY}; padding: 6px; width: 140px; color: #94a3b8; vertical-align: middle;">'
                                 f'      <div>{escape(slot.slot_id)}</div>'
                                 f'      <div style="font-size: 10px; font-style: italic;">Available</div>'
-                                f'    </td>'
                             )
                     else:
                         html.append('    <td style="border: none; background-color: transparent;"></td>')
@@ -118,7 +146,7 @@ class ChassisRenderer:
         config: ChassisConfig,
         on_bay_click: Optional[Callable[[BaySlot], None]] = None
     ):
-        """Renders the chassis in NiceGUI with strict physical grid geometry and horizontal scroll."""
+        """Renders the chassis in NiceGUI with strict physical grid geometry and standby shelf support."""
         from nicegui import ui
 
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
@@ -137,20 +165,53 @@ class ChassisRenderer:
                 ).props("text-color=white text-xs")
 
             for comp in config.compartments:
+                is_standby = comp.is_external and not comp.is_powered_on
+
                 with ui.column().classes("w-full mb-4 gap-2"):
                     # Compartment Header
-                    bar_bg = "bg-indigo-900" if not comp.is_internal else "bg-slate-800"
+                    if is_standby:
+                        bar_bg = "bg-slate-700"
+                    elif comp.is_external:
+                        bar_bg = "bg-slate-900"
+                    elif comp.is_internal:
+                        bar_bg = "bg-indigo-950"
+                    else:
+                        bar_bg = "bg-indigo-900"
+
                     with ui.row().classes(f"w-full {bar_bg} text-white font-bold px-3 py-2 rounded text-xs items-center justify-between shadow-xs"):
                         with ui.row().classes("items-center gap-2"):
-                            icon_name = "dns" if not comp.is_internal else "memory"
+                            icon_name = "power_off" if is_standby else ("dns" if not comp.is_internal else "memory")
                             ui.icon(icon_name, size="1.2rem")
                             ui.label(comp.name).classes("tracking-wide font-bold")
                             if comp.rack_unit:
                                 ui.badge(comp.rack_unit, color="indigo-7").props("text-color=white text-xs")
 
-                        status_tag = "INTERNAL STORAGE (LID REQUIRED)" if comp.is_internal else "HOT-SWAP"
-                        tag_color = "amber-9" if comp.is_internal else "blue-6"
+                        if is_standby:
+                            status_tag = "STANDBY SHELF (POWERED OFF)"
+                            tag_color = "slate"
+                        elif comp.is_external:
+                            status_tag = "EXTERNAL JBOD SHELF"
+                            tag_color = "purple-8"
+                        elif comp.is_internal:
+                            status_tag = "INTERNAL STORAGE (LID REQUIRED)"
+                            tag_color = "amber-9"
+                        else:
+                            status_tag = "HOT-SWAP"
+                            tag_color = "blue-6"
+
                         ui.badge(status_tag, color=tag_color).props("text-color=white text-xs")
+
+                    # If external shelf is in standby, render a collapsed info card on Dashboard
+                    if is_standby:
+                        with ui.card().classes("w-full p-3 bg-slate-50 border border-dashed border-slate-300 rounded text-center my-1"):
+                            with ui.row().classes("justify-between items-center w-full"):
+                                with ui.row().classes("items-center gap-2 text-slate-500 text-xs"):
+                                    ui.icon("power_off", size="1.2rem").classes("text-slate-400")
+                                    ui.label(f"Expansion shelf '{comp.name}' is currently powered off / in standby.")
+                                    if comp.enclosure_wwn:
+                                        ui.label(f"(WWN: {comp.enclosure_wwn})").classes("font-mono text-[10px]")
+                                ui.badge("Offline", color="slate").props("text-color=white text-[10px]")
+                        continue
 
                     # Strictly Locked Physical Grid Geometry (overflow-x-auto prevents wrapping)
                     with ui.column().classes("w-full overflow-x-auto pb-2"):
@@ -161,7 +222,8 @@ class ChassisRenderer:
                                 if slot.is_occupied:
                                     led_col = cls.LED_COLORS.get(slot.led_color.lower(), cls.LED_COLORS["green"])
                                     temp_disp = f"{slot.temp}°C" if slot.temp is not None else "—"
-                                    dev_disp = f"/dev/{slot.device_path.replace('/dev/', '')}" if slot.device_path else "—"
+                                    dev_disp = f"/dev/{slot.device_path.replace('/dev/', '')}" if slot.device_path else ("Offline (Standby)" if slot.serial else "—")
+                                    pool_disp = slot.pool or ("Offline" if slot.serial and not slot.device_path else "No Pool")
 
                                     card_cls = "w-[175px] p-2 bg-slate-50 border border-slate-200 rounded shadow-xs hover:border-blue-500 cursor-pointer transition-all"
                                     with ui.card().classes(card_cls) as bay_card:
@@ -177,7 +239,7 @@ class ChassisRenderer:
                                             ui.label(temp_disp).classes("text-xs font-semibold text-slate-600")
 
                                         with ui.row().classes("justify-between items-center w-full text-[11px] text-slate-500 mt-1"):
-                                            ui.label(slot.pool or "No Pool").classes("font-semibold text-slate-800 truncate")
+                                            ui.label(pool_disp).classes("font-semibold text-slate-800 truncate")
                                             ui.label(slot.capacity or "").classes("text-slate-500")
 
                                         if slot.slot_type in cls.SLOT_TYPE_BADGES:

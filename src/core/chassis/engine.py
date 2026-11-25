@@ -2,7 +2,7 @@
 src/core/chassis/engine.py
 Manages chassis layout persistence, telemetry enrichment, caddy LED control,
 distinctive in-band Pin 11 activity strobing, and geometric grid transforms.
-Illumination and drift tracking are strictly physical address-driven.
+Includes real-time hardware WWN power-state auditing for external expansion shelves.
 """
 
 import os
@@ -13,7 +13,7 @@ import re
 import asyncio
 import logging
 from pathlib import Path
-from typing import List, Optional, Dict, Any, Tuple
+from typing import List, Optional, Dict, Any, Tuple, Set
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -66,7 +66,7 @@ class ChassisEngine:
         if disk_count <= 8:
             return "Standard 8-Bay 2U"
         elif disk_count <= 16:
-            return "Standard 16-Bay 3U"
+            return "Supermicro SC836 16-Bay 3U"
         elif disk_count <= 24:
             return "Standard 24-Bay 4U (Front Only)"
         elif disk_count <= 36:
@@ -272,6 +272,10 @@ class ChassisEngine:
         pools: List[PoolTelemetry],
         custom_drives: Optional[Dict[str, Any]] = None,
     ):
+        """
+        Enriches chassis slots with live disk health, temperature, and pool data.
+        Performs continuous real-time hardware auditing of external expansion shelf power states.
+        """
         disk_by_serial: Dict[str, DiskTelemetry] = {}
         for d in disks:
             if d.serial:
@@ -281,17 +285,52 @@ class ChassisEngine:
 
         disk_by_dev = {d.name.strip(): d for d in disks if d.name}
 
+        # Query live sysfs enclosure WWNs and IDs (<0.5ms)
+        active_enclosure_wwns: Set[str] = set()
+        active_enclosure_ids: Set[str] = set()
+        enc_root = Path("/sys/class/enclosure")
+        if enc_root.exists():
+            for enc_dir in enc_root.iterdir():
+                if enc_dir.is_dir():
+                    active_enclosure_ids.add(enc_dir.name)
+                    wwn_file = enc_dir / "id"
+                    if wwn_file.exists():
+                        try:
+                            w_val = wwn_file.read_text().strip().upper()
+                            if w_val and w_val != "0X0000000000000000":
+                                active_enclosure_wwns.add(w_val)
+                                clean_wwn = re.sub(r'^0X', '', w_val)
+                                active_enclosure_wwns.add(clean_wwn)
+                        except Exception:
+                            pass
+
         for comp in self.config.compartments:
-            # Synchronize compartment illumination mode with topology groups configuration
             grp_key = comp.topology_group_id or comp.id
             if grp_key in self.config.topology_groups:
                 comp.illumination_mode = IlluminationMode(self.config.topology_groups[grp_key])
 
-            # Standby external shelves: show grey idle caddies
-            if comp.is_external and not comp.is_powered_on:
-                for slot in comp.slots:
-                    slot.led_color = "grey"
-                continue
+            # Audit external expansion shelf power state in real time
+            if comp.is_external:
+                comp_wwn = (comp.enclosure_wwn or "").strip().upper()
+                clean_comp_wwn = re.sub(r'^0X', '', comp_wwn)
+                is_online = False
+
+                # 1. Primary check: Is backplane WWN present in sysfs?
+                if comp_wwn and (comp_wwn in active_enclosure_wwns or clean_comp_wwn in active_enclosure_wwns):
+                    is_online = True
+                # 2. Secondary check: Are any of this shelf's populated drive serials alive?
+                elif any(s.serial and normalize_serial(s.serial) in disk_by_serial for s in comp.slots):
+                    is_online = True
+
+                comp.is_powered_on = is_online
+
+                # If external shelf is in standby: clear ghost device paths and set idle LEDs
+                if not is_online:
+                    for slot in comp.slots:
+                        slot.device_path = ""
+                        slot.temp = None
+                        slot.led_color = "grey"
+                    continue
 
             for slot in comp.slots:
                 matched: Optional[DiskTelemetry] = None
@@ -305,8 +344,8 @@ class ChassisEngine:
                                 matched = v
                                 break
 
-                # Secondary match by device path (/dev/sdq, /dev/sdr)
-                if not matched and slot.device_path:
+                # Secondary match by device path only if serial is empty
+                if not matched and not slot.serial and slot.device_path:
                     dev_clean = slot.device_path.replace("/dev/", "").strip()
                     if dev_clean in disk_by_dev:
                         matched = disk_by_dev[dev_clean]
@@ -319,7 +358,6 @@ class ChassisEngine:
                     if matched.pool:
                         slot.pool = matched.pool
 
-                    # Apply illumination mode purely by topology group or compartment setting
                     slot_grp = slot.topology_group_id or grp_key
                     if slot_grp in self.config.topology_groups:
                         slot.illumination_mode = IlluminationMode(self.config.topology_groups[slot_grp])
@@ -348,5 +386,10 @@ class ChassisEngine:
                     else:
                         slot.led_color = "green"
                 else:
-                    if not slot.serial and not slot.device_path:
-                        slot.led_color = "grey"
+                    # Drive is unpopulated or missing: purge ghost device path
+                    if not slot.serial:
+                        slot.device_path = ""
+                        slot.temp = None
+                        slot.capacity = ""
+                        slot.pool = ""
+                    slot.led_color = "grey"
