@@ -1,7 +1,8 @@
 """
 src/ui/views/diagnostics_wizard.py
 Disk diagnostics, thermal telemetry charts, protocol-aware failure triage matrix,
-caddy LED quick-blinking, and ZFS fault isolation wizard.
+standardized Identify column (Lightbulb for SES vs. Lightning Bolt for Pin 11 strobe),
+and ZFS fault isolation wizard.
 """
 
 import os
@@ -35,7 +36,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
         "smart_test_type": "short",
     }
 
-    active_blink_dev = {"name": None, "countdown": 0}
+    active_blink_dev = {"name": None, "countdown": 0, "mode": "oob_ses"}
 
     with ui.column().classes("w-full gap-4"):
 
@@ -199,24 +200,42 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             with ui.row().classes("w-24 justify-center"):
                                 ui.badge(status_label, color=status_color).props("text-color=white text-[10px]")
 
-                            # Only show quick-blink button if hardware locate LED is determined to exist
-                            has_drive_led = getattr(d, "has_led", False)
+                            # Discriminate between OOB SES Lightbulb vs. In-Band Pin 11 Lightning Bolt
+                            illum_mode = getattr(d, "illumination_mode", "oob_ses" if getattr(d, "has_led", False) else "none")
 
                             with ui.row().classes("w-14 justify-center"):
-                                if has_drive_led:
-                                    def blink_matrix_drive(disk_name=d.name):
-                                        is_active = active_blink_dev["name"] == disk_name
+                                if illum_mode == "oob_ses":
+                                    def blink_matrix_ses(disk_name=d.name):
+                                        is_active = (active_blink_dev["name"] == disk_name and active_blink_dev["mode"] == "oob_ses")
                                         active_blink_dev["name"] = None if is_active else disk_name
                                         active_blink_dev["countdown"] = 0 if is_active else 60
+                                        active_blink_dev["mode"] = "oob_ses"
                                         ok, msg = ChassisLocator.set_slot_led("", 0, not is_active, disk_name)
-                                        ui.notify(f"{'Stopped' if is_active else 'Started'} blinking caddy LED for /dev/{disk_name}", type="info" if not is_active else "positive")
+                                        ui.notify(f"{'Stopped' if is_active else 'Started'} locate beacon for /dev/{disk_name}", type="info" if not is_active else "positive")
 
-                                    is_blinking = active_blink_dev["name"] == d.name
-                                    ui.button(icon="lightbulb", on_click=lambda _, name=d.name: blink_matrix_drive(name)).props(
-                                        f"dense flat round text-xs color={'amber-9' if is_blinking else 'slate'}"
-                                    ).tooltip("Blink physical drive caddy LED (60s)")
+                                    is_blinking = (active_blink_dev["name"] == d.name and active_blink_dev["mode"] == "oob_ses")
+                                    btn_color = "amber-9" if is_blinking else "slate"
+                                    ui.button(icon="lightbulb", on_click=lambda _, name=d.name: blink_matrix_ses(name)).props(
+                                        f"dense flat round text-xs color={btn_color}"
+                                    ).tooltip("Blink physical drive locate beacon (60s)")
+
+                                elif illum_mode == "inband_pin11":
+                                    def strobe_matrix_pin11(disk_name=d.name):
+                                        is_active = (active_blink_dev["name"] == disk_name and active_blink_dev["mode"] == "inband_pin11")
+                                        active_blink_dev["name"] = None if is_active else disk_name
+                                        active_blink_dev["countdown"] = 0 if is_active else 30
+                                        active_blink_dev["mode"] = "inband_pin11"
+                                        ok, msg = ChassisLocator.execute_activity_strobe(disk_name, not is_active, 30)
+                                        ui.notify(f"{'Stopped' if is_active else 'Started'} Pin 11 pulse on /dev/{disk_name}", type="info" if not is_active else "positive")
+
+                                    is_strobing = (active_blink_dev["name"] == d.name and active_blink_dev["mode"] == "inband_pin11")
+                                    btn_color = "amber-9" if is_strobing else "teal-7"
+                                    ui.button(icon="flash_on", on_click=lambda _, name=d.name: strobe_matrix_pin11(name)).props(
+                                        f"dense flat round text-xs color={btn_color}"
+                                    ).tooltip("Strobe Pin 11 activity heartbeat pulse (30s)")
+
                                 else:
-                                    ui.label("—").classes("text-slate-300 italic text-center w-full").tooltip("Passive caddy / direct cable (No physical LED)")
+                                    ui.label("—").classes("text-slate-300 italic text-center w-full").tooltip("Blind internal / M.2 header (No physical LED)")
 
             render_matrix()
             ui.timer(5.0, render_matrix.refresh)
@@ -225,7 +244,11 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                 if active_blink_dev["name"] and active_blink_dev["countdown"] > 0:
                     active_blink_dev["countdown"] -= 1
                     if active_blink_dev["countdown"] <= 0:
-                        ChassisLocator.set_slot_led("", 0, False, active_blink_dev["name"])
+                        dev = active_blink_dev["name"]
+                        if active_blink_dev["mode"] == "inband_pin11":
+                            ChassisLocator.execute_activity_strobe(dev, False)
+                        else:
+                            ChassisLocator.set_slot_led("", 0, False, dev)
                         active_blink_dev["name"] = None
 
             ui.timer(1.0, tick_matrix_timer)

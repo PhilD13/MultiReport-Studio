@@ -1,7 +1,7 @@
 """
 src/core/reporting/collector.py
 Aggregates live storage, SMART, chassis, OpenZFS telemetry, and micro-badges into a report snapshot.
-Auto-annotates GPT partuuids in vdev trees with /dev/sdX and serial numbers.
+Auto-annotates GPT partuuids in vdev trees and evaluates custom drive baseline offsets.
 """
 
 import os
@@ -128,7 +128,6 @@ class ReportDataCollector:
             try:
                 uuid_key = link.name.lower()
                 target_node = link.resolve().name
-                # Strip partition suffix to get base block device name (e.g. sde2 -> sde)
                 base_disk = re.sub(r'p?\d+$', '', target_node)
                 d = disk_by_name.get(base_disk)
                 sn_tag = f" - {d.serial}" if d and d.serial else ""
@@ -157,13 +156,11 @@ class ReportDataCollector:
             current_lines = []
 
             for line in text.splitlines():
-                # In-flight annotation of UUID lines with /dev/sdX and Serial
                 m_uuid = UUID_PATTERN.search(line)
                 if m_uuid:
                     raw_uuid = m_uuid.group(1).lower()
                     if raw_uuid in uuid_map:
                         annotated_tag = f" [{uuid_map[raw_uuid]}]"
-                        # Insert annotation right after the UUID string
                         line = line[:m_uuid.end(1)] + annotated_tag + line[m_uuid.end(1):]
 
                 if line.strip().startswith("pool:"):
@@ -197,7 +194,6 @@ class ReportDataCollector:
             if current_pool and current_lines:
                 raw_trees[current_pool] = "\n".join(current_lines)
 
-            # Query ashift values
             ashift_proc = await asyncio.create_subprocess_exec(
                 "zpool", "get", "-Hp", "ashift",
                 stdout=asyncio.subprocess.PIPE,
@@ -299,9 +295,11 @@ class ReportDataCollector:
             is_smr = not is_flash and smr_res.is_smr
             tech_str = "FLASH" if is_flash else ("SMR (RISK)" if is_smr else "CMR")
 
-            offset = 0
+            realloc_offset = 0
+            to_offset = 0
             if d.serial in config.custom_drives:
-                offset = config.custom_drives[d.serial].reallocated_sectors_offset
+                realloc_offset = config.custom_drives[d.serial].reallocated_sectors_offset
+                to_offset = getattr(config.custom_drives[d.serial], "command_timeouts_offset", 0)
 
             smart_alert = AlertLevel.OK if d.smart_status == "PASSED" else AlertLevel.CRIT
 
@@ -312,7 +310,7 @@ class ReportDataCollector:
             else:
                 temp_metric = self.evaluator.evaluate_hdd_temp(d.temperature_c)
 
-            realloc_m = self.evaluator.evaluate_reallocated_sectors(d.reallocated_sectors, offset)
+            realloc_m = self.evaluator.evaluate_reallocated_sectors(d.reallocated_sectors, realloc_offset)
             pending_m = self.evaluator.evaluate_pending_sectors(d.current_pending_sectors)
             uncorr_m = self.evaluator.evaluate_uncorrectable(d.offline_uncorrectable)
             udma_m = self.evaluator.evaluate_udma_crc(d.udma_crc_errors)
@@ -330,8 +328,8 @@ class ReportDataCollector:
             p_match = next((p for p in pool_items if p.name == d.pool), None)
             d_ashift_mismatch = bool(p_match and p_match.ashift_mismatch and getattr(d, "physical_sector_size", 512) == 4096)
 
-            # Build Exception-Driven Micro-Badges
-            badges = self.evaluator.build_micro_badges(d, is_smr, d_ashift_mismatch)
+            # Build Exception-Driven Micro-Badges with Custom Overrides
+            badges = self.evaluator.build_micro_badges(d, is_smr, d_ashift_mismatch, config.custom_drives)
 
             # Helium MetricValue
             helium_val = getattr(d, "helium_level", None)
@@ -404,6 +402,7 @@ class ReportDataCollector:
                     f"Current Pending Sectors: {d.current_pending_sectors}\n"
                     f"Offline Uncorrectable: {d.offline_uncorrectable}\n"
                     f"UltraDMA CRC Errors: {d.udma_crc_errors}\n"
+                    f"Command Timeouts (188): {getattr(d, 'command_timeouts', 0)}\n"
                     f"Power-On Hours: {d.power_on_hours} hrs\n"
                 )
                 flagged_smart_appendix[f"/dev/{d.name} ({d.serial})"] = excerpt
@@ -455,6 +454,12 @@ class ReportDataCollector:
             except Exception:
                 pass
 
+        # Standby External Enclosures in Checklist
+        for comp in self.chassis_engine.config.compartments:
+            if comp.is_external and not comp.is_powered_on:
+                wwn_str = f" (WWN: {comp.enclosure_wwn})" if comp.enclosure_wwn else ""
+                checklist.append(f"[ℹ️] External Enclosure '{comp.name}'{wwn_str}: Powered Off / Standby (Audit skipped).")
+
         if not raw_zpool_trees:
             for item in pool_items:
                 raw_zpool_trees[item.name] = (
@@ -475,7 +480,7 @@ class ReportDataCollector:
         # -------------------------------------------------------------
         # 4. CHASSIS VISUALIZATION & METADATA
         # -------------------------------------------------------------
-        self.chassis_engine.enrich_with_telemetry(disks, pools)
+        self.chassis_engine.enrich_with_telemetry(disks, pools, config.custom_drives)
         chassis_html = ChassisRenderer.render_email_table(self.chassis_engine.config)
 
         hostname = config.system.host_display_name or socket.gethostname()

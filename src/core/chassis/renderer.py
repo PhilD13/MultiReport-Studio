@@ -1,7 +1,7 @@
 """
 src/core/chassis/renderer.py
 Renders enterprise chassis layouts into inline-styled email tables or locked-geometry UI grids.
-Updated to support graceful collapsed rendering and clean offline/standby labels.
+Updated to 210px grid column dimensions for complete address and serial number visibility.
 """
 
 import sys
@@ -80,7 +80,6 @@ class ChassisRenderer:
                 f'  <tr><td colspan="{max_cols}" style="background-color: {comp_bg}; color: #ffffff; padding: 6px 10px; font-weight: bold; font-size: 12px; border: 1px solid #334155; text-align: left;">{comp_title}</td></tr>'
             )
 
-            # If external shelf is in standby, render a collapsed info row instead of a wall of empty boxes
             if is_standby:
                 wwn_tag = f" (WWN: {escape(comp.enclosure_wwn)})" if comp.enclosure_wwn else ""
                 html.append(
@@ -146,11 +145,10 @@ class ChassisRenderer:
         config: ChassisConfig,
         on_bay_click: Optional[Callable[[BaySlot], None]] = None
     ):
-        """Renders the chassis in NiceGUI with strict physical grid geometry and standby shelf support."""
+        """Renders the chassis in NiceGUI with strict physical grid geometry (210px) and standby shelf support."""
         from nicegui import ui
 
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
-            # Header
             with ui.row().classes("justify-between items-center w-full mb-4 flex-wrap gap-2"):
                 with ui.row().classes("items-center gap-3"):
                     ui.icon("inventory_2", size="1.8rem").classes("text-slate-800")
@@ -168,7 +166,6 @@ class ChassisRenderer:
                 is_standby = comp.is_external and not comp.is_powered_on
 
                 with ui.column().classes("w-full mb-4 gap-2"):
-                    # Compartment Header
                     if is_standby:
                         bar_bg = "bg-slate-700"
                     elif comp.is_external:
@@ -201,7 +198,6 @@ class ChassisRenderer:
 
                         ui.badge(status_tag, color=tag_color).props("text-color=white text-xs")
 
-                    # If external shelf is in standby, render a collapsed info card on Dashboard
                     if is_standby:
                         with ui.card().classes("w-full p-3 bg-slate-50 border border-dashed border-slate-300 rounded text-center my-1"):
                             with ui.row().classes("justify-between items-center w-full"):
@@ -213,10 +209,10 @@ class ChassisRenderer:
                                 ui.badge("Offline", color="slate").props("text-color=white text-[10px]")
                         continue
 
-                    # Strictly Locked Physical Grid Geometry (overflow-x-auto prevents wrapping)
+                    # Strictly Locked Physical Grid Geometry (210px per column prevents text truncation)
                     with ui.column().classes("w-full overflow-x-auto pb-2"):
                         with ui.element("div").style(
-                            f"display: grid; grid-template-columns: repeat({comp.cols}, 175px); gap: 8px; justify-content: center; min-width: fit-content; margin: 0 auto;"
+                            f"display: grid; grid-template-columns: repeat({comp.cols}, 210px); gap: 8px; justify-content: center; min-width: fit-content; margin: 0 auto;"
                         ):
                             for slot in comp.slots:
                                 if slot.is_occupied:
@@ -225,7 +221,7 @@ class ChassisRenderer:
                                     dev_disp = f"/dev/{slot.device_path.replace('/dev/', '')}" if slot.device_path else ("Offline (Standby)" if slot.serial else "—")
                                     pool_disp = slot.pool or ("Offline" if slot.serial and not slot.device_path else "No Pool")
 
-                                    card_cls = "w-[175px] p-2 bg-slate-50 border border-slate-200 rounded shadow-xs hover:border-blue-500 cursor-pointer transition-all"
+                                    card_cls = "w-[210px] p-2 bg-slate-50 border border-slate-200 rounded shadow-xs hover:border-blue-500 cursor-pointer transition-all"
                                     with ui.card().classes(card_cls) as bay_card:
                                         if on_bay_click:
                                             bay_card.on("click", lambda _, s=slot: on_bay_click(s))
@@ -246,6 +242,6 @@ class ChassisRenderer:
                                             b_text, b_col = cls.SLOT_TYPE_BADGES[slot.slot_type]
                                             ui.badge(b_text, color="indigo-9").classes("w-full text-center text-[10px] mt-1").props("text-color=white")
                                 else:
-                                    with ui.card().classes("w-[175px] p-2 bg-slate-100 border border-dashed border-slate-300 rounded text-xs text-center text-slate-400 justify-center min-h-[82px]"):
+                                    with ui.card().classes("w-[210px] p-2 bg-slate-100 border border-dashed border-slate-300 rounded text-xs text-center text-slate-400 justify-center min-h-[82px]"):
                                         ui.label(slot.slot_id).classes("font-semibold text-slate-400")
                                         ui.label("Available").classes("text-[10px] italic")

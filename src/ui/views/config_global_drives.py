@@ -1,6 +1,7 @@
 """
 src/ui/views/config_global_drives.py
-Global drive thresholds, alarm setpoints, and SCT ERC / TLER auto-enforce orchestration.
+Global drive thresholds, alarm setpoints, SCT ERC / TLER auto-enforce orchestration,
+and optimized w-18 (72px) input dimensions to fit 3 digits plus Quasar stepper arrows.
 """
 
 import asyncio
@@ -183,7 +184,7 @@ def render_global_drives_view(
                 ).props("dense flat color=indigo text-xs")
 
         # =========================================================
-        # THRESHOLD TABLES (HDD, SSD, NVME)
+        # THRESHOLD TABLES (HDD, SSD, NVME) - OPTIMIZED (w-18 / 72px)
         # =========================================================
         with ui.grid().classes("w-full grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 items-start"):
 
@@ -197,22 +198,22 @@ def render_global_drives_view(
                 with ui.row().classes("w-full items-center justify-between bg-slate-100 p-2 font-bold text-xs text-slate-700 border-b"):
                     ui.label("Title").classes("flex-1")
                     with ui.row().classes("items-center gap-2 shrink-0"):
-                        ui.label("Warn").classes("w-20 text-center")
-                        ui.label("Crit").classes("w-20 text-center")
+                        ui.label("Warn").classes("w-18 text-center")
+                        ui.label("Crit").classes("w-18 text-center")
 
                 def hdd_row(title: str, attr_warn=None, attr_crit=None):
                     with ui.row().classes("w-full items-center justify-between py-1 border-b border-slate-100 text-xs"):
                         ui.label(title).classes("flex-1 text-slate-700 font-medium truncate")
                         with ui.row().classes("items-center gap-2 shrink-0"):
                             if attr_warn:
-                                ui.number().bind_value(gd.hdd, attr_warn).classes("w-20").props("dense outlined input-class=text-center text-xs")
+                                ui.number().bind_value(gd.hdd, attr_warn).classes("w-18").props("dense outlined input-class=text-center text-xs")
                             else:
-                                ui.label("—").classes("w-20 text-center text-slate-400")
+                                ui.label("—").classes("w-18 text-center text-slate-400")
 
                             if attr_crit:
-                                ui.number().bind_value(gd.hdd, attr_crit).classes("w-20").props("dense outlined input-class=text-center text-xs")
+                                ui.number().bind_value(gd.hdd, attr_crit).classes("w-18").props("dense outlined input-class=text-center text-xs")
                             else:
-                                ui.label("—").classes("w-20 text-center text-slate-400")
+                                ui.label("—").classes("w-18 text-center text-slate-400")
 
                 hdd_row("Device ID")
                 hdd_row("Serial Number")
@@ -233,6 +234,7 @@ def render_global_drives_view(
                 hdd_row("Curr Pend Sect", "pending_sect_warn", "pending_sect_crit")
                 hdd_row("Offl Unc Sect", "offline_unc_warn", "offline_unc_crit")
                 hdd_row("UDMA CRC Error", "udma_crc_warn", "udma_crc_crit")
+                hdd_row("Command Timeouts", "cmd_timeout_warn", "cmd_timeout_crit")
                 hdd_row("Read Error Rate", "raw_read_warn", "raw_read_crit")
                 hdd_row("Seek Error Rate", "seek_errors_warn", "seek_errors_crit")
                 hdd_row("Multi Zone Error", "multizone_warn", "multizone_crit")
@@ -251,22 +253,22 @@ def render_global_drives_view(
                 with ui.row().classes("w-full items-center justify-between bg-slate-100 p-2 font-bold text-xs text-slate-700 border-b"):
                     ui.label("Title").classes("flex-1")
                     with ui.row().classes("items-center gap-2 shrink-0"):
-                        ui.label("Warn").classes("w-20 text-center")
-                        ui.label("Crit").classes("w-20 text-center")
+                        ui.label("Warn").classes("w-18 text-center")
+                        ui.label("Crit").classes("w-18 text-center")
 
                 def ssd_row(title: str, attr_warn=None, attr_crit=None):
                     with ui.row().classes("w-full items-center justify-between py-1 border-b border-slate-100 text-xs"):
                         ui.label(title).classes("flex-1 text-slate-700 font-medium truncate")
                         with ui.row().classes("items-center gap-2 shrink-0"):
                             if attr_warn:
-                                ui.number().bind_value(gd.ssd, attr_warn).classes("w-20").props("dense outlined input-class=text-center text-xs")
+                                ui.number().bind_value(gd.ssd, attr_warn).classes("w-18").props("dense outlined input-class=text-center text-xs")
                             else:
-                                ui.label("—").classes("w-20 text-center text-slate-400")
+                                ui.label("—").classes("w-18 text-center text-slate-400")
 
                             if attr_crit:
-                                ui.number().bind_value(gd.ssd, attr_crit).classes("w-20").props("dense outlined input-class=text-center text-xs")
+                                ui.number().bind_value(gd.ssd, attr_crit).classes("w-18").props("dense outlined input-class=text-center text-xs")
                             else:
-                                ui.label("—").classes("w-20 text-center text-slate-400")
+                                ui.label("—").classes("w-18 text-center text-slate-400")
 
                 ssd_row("Device ID")
                 ssd_row("Serial Number")
@@ -299,22 +301,22 @@ def render_global_drives_view(
                 with ui.row().classes("w-full items-center justify-between bg-slate-100 p-2 font-bold text-xs text-slate-700 border-b"):
                     ui.label("Title").classes("flex-1")
                     with ui.row().classes("items-center gap-2 shrink-0"):
-                        ui.label("Warn").classes("w-20 text-center")
-                        ui.label("Crit").classes("w-20 text-center")
+                        ui.label("Warn").classes("w-18 text-center")
+                        ui.label("Crit").classes("w-18 text-center")
 
                 def nvme_row(title: str, attr_warn=None, attr_crit=None):
                     with ui.row().classes("w-full items-center justify-between py-1 border-b border-slate-100 text-xs"):
                         ui.label(title).classes("flex-1 text-slate-700 font-medium truncate")
                         with ui.row().classes("items-center gap-2 shrink-0"):
                             if attr_warn:
-                                ui.number().bind_value(gd.nvme, attr_warn).classes("w-20").props("dense outlined input-class=text-center text-xs")
+                                ui.number().bind_value(gd.nvme, attr_warn).classes("w-18").props("dense outlined input-class=text-center text-xs")
                             else:
-                                ui.label("—").classes("w-20 text-center text-slate-400")
+                                ui.label("—").classes("w-18 text-center text-slate-400")
 
                             if attr_crit:
-                                ui.number().bind_value(gd.nvme, attr_crit).classes("w-20").props("dense outlined input-class=text-center text-xs")
+                                ui.number().bind_value(gd.nvme, attr_crit).classes("w-18").props("dense outlined input-class=text-center text-xs")
                             else:
-                                ui.label("—").classes("w-20 text-center text-slate-400")
+                                ui.label("—").classes("w-18 text-center text-slate-400")
 
                 nvme_row("Device ID")
                 nvme_row("Serial Number")

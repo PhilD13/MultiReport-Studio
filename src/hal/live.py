@@ -2,7 +2,8 @@
 src/hal/live.py
 Hardware Abstraction Layer implementation querying live Linux block devices,
 smartctl (SATA, SAS/SCSI, NVMe), and OpenZFS pool status.
-Updated with vendor-aware decoding for packed SMART attributes (POH and Command Timeouts).
+Updated with vendor-aware decoding for packed SMART attributes (POH and Command Timeouts)
+and automated detection of per-drive illumination modes (SES locate vs. Pin 11 strobe).
 """
 
 import json
@@ -237,13 +238,16 @@ class HostSystemBackend(StorageHardwareBackend):
                     drive_type = "HDD" if is_rotational else "SSD"
                     interface_type = "SATA"
 
-                # Check if hardware LED exists for this drive
+                # Check if hardware locate LED exists in SES enclosure
                 has_led = False
+                illum_mode = "none"
+
                 sys_dev = Path(f"/sys/block/{name}/device")
                 if sys_dev.exists():
                     for p in sys_dev.glob("enclosure_device:*"):
                         if (p / "locate").exists():
                             has_led = True
+                            illum_mode = "oob_ses"
                             break
 
                 if not has_led and enc_root.exists():
@@ -255,13 +259,23 @@ class HostSystemBackend(StorageHardwareBackend):
                             if dev_sym.exists():
                                 try:
                                     if name in str(dev_sym.resolve()):
-                                        if (slot_dir / "locate").exists():
+                                        if (slot_dir / "locate").exists() or "SAS" in enc_dir.name:
                                             has_led = True
+                                            illum_mode = "oob_ses"
                                             break
                                 except Exception:
                                     pass
                         if has_led:
                             break
+
+                # For direct SATA/SAS drives without SES locate, use Pin 11 activity strobe
+                if not has_led:
+                    if drive_type != "NVME" and "DOM" not in model.upper() and "SATADOM" not in model.upper():
+                        has_led = True
+                        illum_mode = "inband_pin11"
+                    else:
+                        has_led = False
+                        illum_mode = "none"
 
                 # TLER Probing
                 tler_disp = "N/A"
@@ -334,10 +348,8 @@ class HostSystemBackend(StorageHardwareBackend):
                         if attr_id == 5:
                             reallocated = raw_val
                         elif attr_id == 9:
-                            # If power_on_time wasn't available, decode packed 48-bit POH
                             if not poh:
                                 if raw_val > 1000000:
-                                    # Discard upper millisecond / test timestamp words
                                     clean_poh = raw_val & 0xFFFFFFFF
                                     poh = (clean_poh & 0xFFFF) if clean_poh > 1000000 else clean_poh
                                 else:
@@ -349,8 +361,6 @@ class HostSystemBackend(StorageHardwareBackend):
                             elif raw_val > 0:
                                 helium_lvl = int(raw_val)
                         elif attr_id == 188:
-                            # Seagate & enterprise drives pack three 16-bit integers into Attribute 188.
-                            # Bits [15:0] represent the actual total count of timeout events.
                             if raw_val > 0xFFFF:
                                 cmd_timeouts = raw_val & 0xFFFF
                             else:
@@ -441,6 +451,7 @@ class HostSystemBackend(StorageHardwareBackend):
                         helium_level=helium_lvl,
                         command_timeouts=cmd_timeouts,
                         has_led=has_led,
+                        illumination_mode=illum_mode,
                     )
                 )
         except Exception as e:

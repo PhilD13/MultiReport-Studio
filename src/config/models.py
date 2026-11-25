@@ -1,6 +1,7 @@
 """
 src/config/models.py
-Pydantic data models for configuration schemas, thresholds, and notifications.
+Pydantic data models for configuration schemas, thresholds, notifications,
+and per-drive defect/timeout baseline overrides.
 """
 
 from typing import Dict, List, Optional
@@ -77,6 +78,8 @@ class HDDGlobalSettings(BaseModel):
     offline_unc_crit: int = 10
     udma_crc_warn: int = 1
     udma_crc_crit: int = 10
+    cmd_timeout_warn: int = 5
+    cmd_timeout_crit: int = 10
     raw_read_warn: int = 5
     raw_read_crit: int = 100
     seek_errors_warn: int = 5
@@ -129,6 +132,7 @@ class GlobalDriveSettings(BaseModel):
 
 class CustomDriveOverride(BaseModel):
     reallocated_sectors_offset: int = 0
+    command_timeouts_offset: int = 0
 
 
 class SmartSelftestConfig(BaseModel):

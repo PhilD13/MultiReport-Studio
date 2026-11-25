@@ -46,6 +46,7 @@ class DiskTelemetry(BaseModel):
     helium_level: Optional[int] = None
     command_timeouts: int = 0
     has_led: bool = False
+    illumination_mode: str = "oob_ses"  # "oob_ses", "inband_pin11", or "none"
 
 
 class VdevNode(BaseModel):

@@ -1,6 +1,6 @@
 """
 src/ui/views/config_hub.py
-Unified Configuration Hub with reliable reactive sidebar highlighting,
+Unified Configuration Hub with slimmed, space-efficient sidebar navigation (w-64),
 consolidated Server & Email setup, and streamlined Quick-Start.
 """
 
@@ -38,23 +38,23 @@ def render_config_hub_view(
             pass
 
     nav_items = [
-        ("wizard", "🚀 Quick-Start Setup Wizard", "Fast initial system configuration"),
-        ("server", "🖥️ Server & Email Setup", "Identity, TrueNAS mail sync & SMTP"),
-        ("chassis", "🗄️ Chassis & Bay Layout", "Physical backplanes & drive bays"),
-        ("zpool", "🏊 Zpool / ZFS Thresholds", "Pool capacity, scrub age & alarms"),
-        ("drives", "💽 Global Drive Thresholds", "HDD, SSD, NVMe limits & TLER rules"),
+        ("wizard", "🚀 Quick-Start Setup", "Initial server configuration"),
+        ("server", "🖥️ Server & Email Setup", "Identity, TrueNAS mail & SMTP"),
+        ("chassis", "🗄️ Chassis & Bay Layout", "Physical backplanes & bays"),
+        ("zpool", "🏊 Zpool / ZFS Thresholds", "Pool capacity & scrub alarms"),
+        ("drives", "💽 Global Drive Thresholds", "HDD, SSD, NVMe & TLER limits"),
         ("custom", "🔧 Custom Drive Overrides", "Per-drive offsets & baselines"),
-        ("schedule", "⏱️ S.M.A.R.T. & Multi-Report", "Testing cadence & report triggers"),
-        ("sysinfo", "ℹ️ System Information", "OS, Kernel, OpenZFS & config backup"),
+        ("schedule", "⏱️ S.M.A.R.T. & Multi-Report", "Testing cadence & schedules"),
+        ("sysinfo", "ℹ️ System Information", "OS, Kernel, ZFS & DB backup"),
     ]
 
     with ui.row().classes("w-full items-start gap-4 flex-nowrap"):
 
-        # LEFT COLUMN: SIDEBAR
-        with ui.card().classes("w-full md:w-80 lg:w-96 p-3 bg-white border border-slate-300 shadow-sm shrink-0"):
+        # LEFT COLUMN: SLIMMED SPACE-EFFICIENT SIDEBAR (w-64)
+        with ui.card().classes("w-full md:w-64 lg:w-64 p-3 bg-white border border-slate-300 shadow-sm shrink-0"):
             with ui.row().classes("items-center gap-2 mb-3 pb-2 border-b w-full"):
-                ui.icon("settings", size="1.5rem").classes("text-slate-800")
-                ui.label("Configuration Hub").classes("font-bold text-base text-slate-800")
+                ui.icon("settings", size="1.4rem").classes("text-slate-800")
+                ui.label("Configuration").classes("font-bold text-sm text-slate-800")
 
             sidebar_container = ui.column().classes("w-full gap-1")
 
@@ -64,7 +64,7 @@ def render_config_hub_view(
                 with sidebar_container:
                     for key, title, desc in nav_items:
                         is_active = active_nav["section"] == key
-                        row_cls = "w-full items-center justify-between px-3 py-2.5 rounded-lg cursor-pointer transition-all "
+                        row_cls = "w-full items-center justify-between px-2.5 py-2 rounded-lg cursor-pointer transition-all "
                         if is_active:
                             row_cls += "bg-blue-50 border-l-4 border-blue-600 shadow-xs"
                         else:
@@ -78,14 +78,14 @@ def render_config_hub_view(
                             return on_click
 
                         with ui.row().classes(row_cls).on("click", make_click()):
-                            with ui.column().classes("gap-0"):
+                            with ui.column().classes("gap-0 min-w-0 pr-1 flex-1"):
                                 title_col = "text-blue-900 font-bold" if is_active else "text-slate-800 font-semibold"
-                                ui.label(title).classes(f"text-xs {title_col}")
+                                ui.label(title).classes(f"text-xs {title_col} leading-snug truncate")
                                 desc_col = "text-blue-700" if is_active else "text-slate-400"
-                                ui.label(desc).classes(f"text-[10px] {desc_col}")
+                                ui.label(desc).classes(f"text-[10px] {desc_col} leading-tight truncate")
 
                             if is_active:
-                                ui.icon("chevron_right", size="1.1rem").classes("text-blue-600")
+                                ui.icon("chevron_right", size="1rem").classes("text-blue-600 shrink-0")
 
             render_sidebar()
 
@@ -97,9 +97,9 @@ def render_config_hub_view(
                     is_dirty["modified"] = False
                     ui.notify("All configuration files saved and synchronized!", type="positive")
 
-                ui.button("Save All Settings", icon="save", on_click=save_all).classes("w-full").props("color=primary dense")
+                ui.button("Save All Settings", icon="save", on_click=save_all).classes("w-full").props("color=primary dense text-xs")
 
-        # RIGHT COLUMN: CANVAS
+        # RIGHT COLUMN: EXPANDED CANVAS
         canvas_container = ui.column().classes("flex-1 min-w-0")
 
         @ui.refreshable

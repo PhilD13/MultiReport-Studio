@@ -1,10 +1,12 @@
 """
 src/core/reporting/evaluator.py
-Evaluates raw hardware metrics against MasterConfig thresholds and generates micro-badges.
+Evaluates raw hardware metrics against MasterConfig thresholds,
+supports per-drive offsets for reallocated sectors and command timeouts,
+and generates exception micro-badges.
 """
 
 import logging
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 
 from src.core.reporting.models import AlertLevel, MetricValue, MicroBadge
 from src.config.models import MasterConfig
@@ -86,16 +88,32 @@ class ThresholdEvaluator:
         if val == 0:
             return MetricValue.create(val=0, display="0", status=AlertLevel.OK)
 
+        if offset >= val:
+            display = f"{val} [Ack]"
+            return MetricValue.create(val=0, display=display, status=AlertLevel.OVERRIDE)
+
         if net_increase > (g.sectors_warn or 0):
             display = f"{val} (+{net_increase})" if offset > 0 else str(val)
             return MetricValue.create(val=net_increase, display=display, status=AlertLevel.CRIT)
+
+        status = self.eval_threshold(net_increase, g.sectors_warn or 1, g.sectors_crit or 10)
+        return MetricValue.create(val=net_increase, display=f"{val} (+{net_increase})" if offset > 0 else str(val), status=status)
+
+    def evaluate_command_timeouts(self, val: int, offset: int = 0) -> MetricValue:
+        """Evaluates Command Timeout (188) against global setpoints and per-drive offset."""
+        g = self.config.global_drive_settings.hdd
+        net_increase = max(0, val - offset)
+
+        if val == 0:
+            return MetricValue.create(val=0, display="0", status=AlertLevel.OK)
 
         if offset >= val:
             display = f"{val} [Ack]"
             return MetricValue.create(val=0, display=display, status=AlertLevel.OVERRIDE)
 
-        status = self.eval_threshold(net_increase, g.sectors_warn or 1, g.sectors_crit or 10)
-        return MetricValue.create(val=net_increase, display=f"{val} ({net_increase})", status=status)
+        status = self.eval_threshold(net_increase, g.cmd_timeout_warn, g.cmd_timeout_crit)
+        display = f"{val} (+{net_increase})" if offset > 0 else str(val)
+        return MetricValue.create(val=net_increase, display=display, status=status)
 
     def evaluate_pending_sectors(self, val: int) -> MetricValue:
         g = self.config.global_drive_settings.hdd
@@ -120,7 +138,6 @@ class ThresholdEvaluator:
         return MetricValue.create(val=remaining_pct, display=f"{remaining_pct}%", status=status)
 
     def evaluate_tler(self, tler_status: str, is_standby: bool) -> MetricValue:
-        """Evaluates TLER / ERC status against policy rules."""
         if is_standby:
             return MetricValue.create(val=0, display="STANDBY", status=AlertLevel.OK)
 
@@ -135,7 +152,13 @@ class ThresholdEvaluator:
 
         return MetricValue.create(val=-1.0, display=tler_status, status=AlertLevel.OK)
 
-    def build_micro_badges(self, disk: DiskTelemetry, is_smr: bool, pool_ashift_mismatch: bool) -> List[MicroBadge]:
+    def build_micro_badges(
+        self,
+        disk: DiskTelemetry,
+        is_smr: bool,
+        pool_ashift_mismatch: bool,
+        custom_drives: Optional[Dict[str, Any]] = None,
+    ) -> List[MicroBadge]:
         """Constructs exception-driven micro-badges for dynamic inline pill rendering."""
         badges: List[MicroBadge] = []
 
@@ -158,10 +181,24 @@ class ThresholdEvaluator:
             sev = "crit" if he_lvl < 80 else "warn"
             badges.append(MicroBadge(text=f"Helium: {he_lvl}%", severity=sev, tooltip="Hermetic seal integrity is dropping"))
 
-        # 5. Command Timeout Alert (Attribute 188)
+        # 5. Command Timeout Alert (Attribute 188) with Threshold & Offset Evaluation
         cmd_timeouts = getattr(disk, "command_timeouts", 0)
-        if cmd_timeouts > 0:
-            badges.append(MicroBadge(text=f"Timeouts: {cmd_timeouts}", severity="warn", tooltip="Drive command timeout events detected"))
+        to_offset = 0
+        if custom_drives and disk.serial in custom_drives:
+            override_obj = custom_drives[disk.serial]
+            to_offset = getattr(override_obj, "command_timeouts_offset", 0)
+
+        net_timeouts = max(0, cmd_timeouts - to_offset)
+        warn_limit = getattr(self.config.global_drive_settings.hdd, "cmd_timeout_warn", 5) or 1
+        crit_limit = getattr(self.config.global_drive_settings.hdd, "cmd_timeout_crit", 10) or 5
+
+        if cmd_timeouts > 0 and to_offset >= cmd_timeouts:
+            # Baseline acknowledged: suppress warning badge
+            pass
+        elif net_timeouts >= warn_limit:
+            sev = "crit" if net_timeouts >= crit_limit else "warn"
+            txt = f"Timeouts: {cmd_timeouts} (+{net_timeouts})" if to_offset > 0 else f"Timeouts: {cmd_timeouts}"
+            badges.append(MicroBadge(text=txt, severity=sev, tooltip=f"Command timeout events ({net_timeouts} net) exceed warning setpoint ({warn_limit})"))
 
         # 6. SAS PHY Errors (Log Page 0x18)
         phy_errs = getattr(disk, "scsi_phy_errors", 0)

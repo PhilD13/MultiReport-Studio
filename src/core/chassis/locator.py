@@ -3,7 +3,7 @@ src/core/chassis/locator.py
 Enterprise Hardware & Backplane Scanner matching map_disks.py logic.
 Scans SCSI Enclosure Services (SES), cascaded SAS2/SAS3 expanders,
 internal sleds, direct motherboard storage, and manages physical bay LED blinking.
-Updated to normalize SATA boot caddy sequencing and parse LSI enclosure WWNs.
+Updated with multi-tier SCSI generic node (/dev/sgX) resolution for QNAP and SAS expanders.
 """
 
 import os
@@ -145,7 +145,7 @@ class DiscoveredHardwareSlot:
     illumination_mode: IlluminationMode = IlluminationMode.OOB_SES
     topology_group_id: str = ""
     location_guide: str = ""
-    address: str = ""  # Canonical, immutable hardware address (e.g. Enc:WWN-... Slot:00)
+    address: str = ""
 
 
 @dataclass
@@ -278,7 +278,13 @@ class ChassisLocator:
 
     @classmethod
     def set_slot_led(cls, enclosure_id: str, slot_num: int, state: bool, device_name: str = "") -> Tuple[bool, str]:
-        """Controls physical drive caddy identify/locate LED with strict enclosure isolation."""
+        """
+        Controls physical drive caddy identify/locate LED.
+        Resolves SCSI generic node (/dev/sgX) using 3 deterministic tiers:
+        1. Direct sysfs enclosure link
+        2. Host-number correlation via lsscsi -g (e.g. QNAP on host 14 -> /dev/sg21)
+        3. Enclosure WWN mapping
+        """
         val_str = "1" if state else "0"
         action_name = "ON" if state else "OFF"
 
@@ -294,10 +300,20 @@ class ChassisLocator:
         target_enc_id = clean_enc
         target_slot_dir: Optional[Path] = None
         target_slot_num = slot_num
+        dev_host_num = -1
 
+        # 1. Determine SCSI host number and direct enclosure symlink from device block node
         if device_name:
             sys_dev = Path(f"/sys/block/{device_name}/device")
             if sys_dev.exists():
+                try:
+                    resolved_path = str(sys_dev.resolve())
+                    h_m = re.search(r'/([0-9]+):[0-9]+:[0-9]+:[0-9]+', resolved_path)
+                    if h_m:
+                        dev_host_num = int(h_m.group(1))
+                except Exception:
+                    pass
+
                 for enc_link in sys_dev.glob("enclosure_device:*"):
                     try:
                         target_slot_dir = enc_link.resolve()
@@ -309,6 +325,7 @@ class ChassisLocator:
                     except Exception:
                         pass
 
+        # 2. Match by Enclosure WWN or sysfs enclosure directory name
         if not target_slot_dir and target_enc_id and target_enc_id not in ("internal", "onboard_direct"):
             enc_root = Path("/sys/class/enclosure")
             if enc_root.exists():
@@ -336,6 +353,7 @@ class ChassisLocator:
                     if target_slot_dir:
                         break
 
+        # 3. Match by block device back-reference in enclosure slots
         if not target_slot_dir and device_name:
             sys_dev = Path(f"/sys/block/{device_name}/device")
             enc_root = Path("/sys/class/enclosure")
@@ -360,9 +378,7 @@ class ChassisLocator:
                     if target_slot_dir:
                         break
 
-        if not target_slot_dir and not target_enc_id:
-            return False, f"No physical enclosure hardware found managing drive /dev/{device_name or 'unknown'}."
-
+        # Try sysfs locate write if sysfs slot directory is found
         if target_slot_dir:
             locate_file = target_slot_dir / "locate"
             if locate_file.exists():
@@ -382,11 +398,14 @@ class ChassisLocator:
                             return True, f"Caddy LED turned {action_name} for Slot {target_slot_num:02d} (sudo sysfs)"
                     logger.debug(f"Sysfs locate write to {locate_file} failed ({e}), attempting sg_ses fallback")
 
+        # 4. Resolve SCSI Generic Node (/dev/sgX) for sg_ses
         sg_bin = cls.find_tool("sg_ses")
         if not sg_bin:
             return False, "sg_ses tool not installed in container. Rebuild container with sg3-utils to enable LED control."
 
         sg_node = ""
+
+        # A. Resolve via parent enclosure sysfs device
         if target_slot_dir:
             sg_link = target_slot_dir.parent / "device" / "scsi_generic"
             if sg_link.exists():
@@ -395,15 +414,37 @@ class ChassisLocator:
                         sg_node = f"/dev/{f.name}"
                         break
 
-        if not sg_node and target_enc_id and shutil.which("lsscsi"):
+        # B. Resolve via SCSI host number correlation in lsscsi -g (Resolves QNAP /dev/sg21 on host 14)
+        if not sg_node and (dev_host_num >= 0 or target_enc_id) and shutil.which("lsscsi"):
+            rc, out = subprocess.getstatusoutput("lsscsi -g")
+            if rc == 0:
+                host_str = f"[{dev_host_num}:" if dev_host_num >= 0 else ""
+                for line in out.splitlines():
+                    if "enclosu" in line.lower() or "enclosure" in line.lower():
+                        # Direct SCSI host match (e.g. [14:0:9:0] matches [14:)
+                        if host_str and host_str in line:
+                            m = re.search(r'(/dev/sg[0-9]+)', line)
+                            if m:
+                                sg_node = m.group(1)
+                                break
+                        # Enclosure ID match (e.g. 14:0:9:0)
+                        elif target_enc_id and f"[{target_enc_id}]" in line:
+                            m = re.search(r'(/dev/sg[0-9]+)', line)
+                            if m:
+                                sg_node = m.group(1)
+                                break
+
+        # C. Resolve via QNAP or SAS expander model search in lsscsi -g
+        if not sg_node and shutil.which("lsscsi"):
             rc, out = subprocess.getstatusoutput("lsscsi -g")
             if rc == 0:
                 for line in out.splitlines():
-                    if f"[{target_enc_id}]" in line or (target_enc_id in line and "enclosu" in line):
-                        m = re.search(r'(/dev/sg[0-9]+)', line)
-                        if m:
-                            sg_node = m.group(1)
-                            break
+                    if "enclosu" in line.lower():
+                        if any(k in line.upper() for k in ("QNAP", "REXP", "BPN-", "SAS3X", "SAS2X")):
+                            m = re.search(r'(/dev/sg[0-9]+)', line)
+                            if m:
+                                sg_node = m.group(1)
+                                break
 
         if sg_node:
             set_flag = "--set=ident" if state else "--clear=ident"
@@ -421,7 +462,7 @@ class ChassisLocator:
             except Exception as e:
                 return False, f"sg_ses execution failed: {e}"
 
-        return False, f"Enclosure {target_enc_id or 'unknown'} has no accessible sysfs locate file or SCSI generic node."
+        return False, f"No accessible sysfs locate file or SCSI generic node found for enclosure {target_enc_id or 'unknown'}."
 
     @classmethod
     def scan_sysfs_ses_enclosures(cls) -> Tuple[List[DiscoveredHardwareSlot], Set[str]]:
@@ -457,7 +498,6 @@ class ChassisLocator:
                     except Exception:
                         pass
 
-        # Read saved front compartment serials to accurately score primary host
         saved_front_serials: Set[str] = set()
         for cfg_path in [Path("/config/user/chassis_layout.json"), Path("/config/chassis_layout.json"), PROJECT_ROOT / "config" / "user" / "chassis_layout.json"]:
             if cfg_path.exists():
@@ -474,7 +514,6 @@ class ChassisLocator:
                 except Exception:
                     pass
 
-        # Score hosts: saved front serial matches (+1000) or component counts
         host_scores: Dict[int, int] = {}
         for enc_dir in enc_root.iterdir():
             if not enc_dir.is_dir():
@@ -534,7 +573,6 @@ class ChassisLocator:
             components_cnt = int((enc_dir / "components").read_text().strip()) if (enc_dir / "components").exists() else 0
             illum_mode = IlluminationMode.OOB_SES
 
-            # Determine backplane capacity and geometry
             if is_secondary_host:
                 c_id = f"shelf_host{host_num}_{enc_id}"
                 is_ext = True
@@ -716,7 +754,6 @@ class ChassisLocator:
 
         seen_keys: Set[str] = set()
 
-        # Read saved front compartment serials to accurately score primary controller
         saved_front_serials: Set[str] = set()
         for cfg_path in [Path("/config/user/chassis_layout.json"), Path("/config/chassis_layout.json"), PROJECT_ROOT / "config" / "user" / "chassis_layout.json"]:
             if cfg_path.exists():
@@ -733,7 +770,6 @@ class ChassisLocator:
                 except Exception:
                     pass
 
-        # PASS 1: Probe all controllers and gather telemetry
         ctrl_probe_data: Dict[Tuple[str, int], Dict[str, Any]] = {}
         for tool_bin in tools_to_check:
             tool_name = Path(tool_bin).name
@@ -811,7 +847,7 @@ class ChassisLocator:
                 except Exception as e:
                     logger.warning(f"Error probing controller {tool_name} index {ctrl_idx}: {e}")
 
-        # PASS 2: Multi-factor scoring to authoritatively identify the primary internal controller
+        # Multi-factor scoring to authoritatively identify primary internal controller
         primary_key: Optional[Tuple[str, int]] = None
         max_score = -1
 
@@ -837,7 +873,6 @@ class ChassisLocator:
                 max_score = score
                 primary_key = k
 
-        # PASS 3: Construct controller and slot representations
         for (tool_name, ctrl_idx), pdata in ctrl_probe_data.items():
             stdout_text = pdata["stdout"]
             has_serial = pdata["has_serial"]
@@ -896,7 +931,6 @@ class ChassisLocator:
                     exp_wwn_str = enc_wwns.get(enc, "")
                     exp_model_str = enc_models.get(enc, "")
 
-                    # Canonical address: prefer expander WWN, fallback to ctrlX_encY
                     enc_tag = exp_wwn_str if exp_wwn_str else f"ctrl{ctrl_idx}_enc{enc}"
                     canonical_addr = f"Enc:{enc_tag} Slot:{raw_slot}"
 
@@ -1490,7 +1524,6 @@ class ChassisLocator:
         top_candidates = [s for s in hw_slots if s.compartment_id == "top" and not s.is_external]
         top_candidates.sort(key=lambda x: x.slot_raw)
 
-        # Rear candidates: check SES expander rear slots, or fallback to sequential motherboard SATA rear slots
         rear_candidates = [s for s in hw_slots if s.compartment_id == "rear" and not s.is_external]
         if not rear_candidates:
             rear_candidates = [s for s in onboard_slots if s.compartment_id == "rear"]

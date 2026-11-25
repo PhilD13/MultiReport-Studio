@@ -3,8 +3,8 @@ src/ui/views/case_builder.py
 Interactive Chassis & Drive Bay Layout Builder.
 Supports automated backplane topology scanning, Supermicro (SC847, SC836, CSE829),
 QNAP (REXP-1220U, TVS-1271U, TS-879U), and Dell PowerEdge backplane geometries.
-Includes target compartment selection in calibration, per-compartment quick transforms,
-inline editable compartment titles, reactive brand-harmonized shelf naming, and standby shelf lifecycle.
+Updated to 210px bay cards, w-20 slot input boxes (preventing 'Slot 00' and serial truncation),
+instant reactive button color switching (Grey/Teal -> Orange), and multi-shelf orientation.
 """
 
 import uuid
@@ -116,9 +116,10 @@ def render_case_builder_view(
 
     controllers_inventory: List[DiscoveredController] = []
     unmapped_shelves_state: List[Dict[str, Any]] = []
-    blink_state = {"active_slot": None, "countdown": 0, "pos_desc": ""}
+    blink_state = {"active_slot": None, "active_btn": None, "active_mode": "oob_ses", "countdown": 0, "pos_desc": ""}
     expanded_standby_shelves: Set[str] = set()
     selected_target_comp_id: Dict[str, str] = {"id": ""}
+    is_scanning = {"active": False}
 
     vendor_options = ["All Vendors"] + ChassisCatalog.get_vendors()
 
@@ -138,14 +139,21 @@ def render_case_builder_view(
                 with ui.row().classes("items-center gap-2 flex-wrap"):
                     async def run_auto_detect():
                         auto_btn.props("loading")
+                        is_scanning["active"] = True
+                        render_controllers_strip.refresh()
+                        render_editor.refresh()
+
                         disks = await hal.get_disks()
                         pools = await hal.get_zpools()
 
                         all_live, controllers = ChassisLocator.scan_all_hardware()
                         auto_btn.props(remove="loading")
+                        is_scanning["active"] = False
 
                         if not all_live:
                             ui.notify("No hardware storage controllers or backplane slots could be detected.", type="warning")
+                            render_controllers_strip.refresh()
+                            render_editor.refresh()
                             return
 
                         rec_cfg, rec_msg = ChassisLocator.auto_detect_chassis(disks, pools)
@@ -174,6 +182,9 @@ def render_case_builder_view(
 
                     async def run_drift_check():
                         drift_btn.props("loading")
+                        is_scanning["active"] = True
+                        render_controllers_strip.refresh()
+
                         disks = await hal.get_disks()
                         pools = await hal.get_zpools()
                         chassis_engine.enrich_with_telemetry(disks, pools)
@@ -183,11 +194,13 @@ def render_case_builder_view(
                         drift_state["summary"] = summary
                         drift_state["live_slots"] = all_live
                         drift_btn.props(remove="loading")
-                        render_drift_banner.refresh()
+                        is_scanning["active"] = False
 
                         nonlocal controllers_inventory, unmapped_shelves_state
                         controllers_inventory = controllers
                         unmapped_shelves_state = check_for_unmapped_shelves(all_live, chassis_engine.config, controllers)
+
+                        render_drift_banner.refresh()
                         render_controllers_strip.refresh()
                         render_calibration_cluster.refresh()
                         render_editor.refresh()
@@ -235,7 +248,6 @@ def render_case_builder_view(
 
             unmapped_by_id: Dict[str, List[DiscoveredHardwareSlot]] = {}
             for s in live_slots:
-                # Critical guard: if this slot's drive is already part of an internal/front compartment, it is NOT unmapped!
                 if s.serial and s.serial.upper() in existing_front_serials:
                     continue
 
@@ -250,7 +262,6 @@ def render_case_builder_view(
                 shelf_name = slots[0].compartment_name if slots else f"External JBOD (Controller {ctrl_idx})"
                 detected_cap = slots[0].enclosure_capacity if (slots and slots[0].enclosure_capacity > 0) else 0
 
-                # Determine backplane brand, capacity, and default layout
                 if "REXP" in shelf_name or "QNAP" in shelf_name or "REXP" in slots[0].enclosure_model:
                     est_capacity = 12
                     display_title = f"QNAP REXP-1220U-RP (Controller {ctrl_idx})"
@@ -367,7 +378,6 @@ def render_case_builder_view(
 
                     # Build slots according to chosen numbering paradigm
                     if orient == "qnap_row_major":
-                        # QNAP Bottom-Left Row-Major: Top=09..12, Mid=05..08, Bottom=01..04
                         shelf_bay_slots = [
                             BaySlot(
                                 slot_id=f"Bay {(row_idx * c) + col_idx + 1:02d}",
@@ -380,7 +390,6 @@ def render_case_builder_view(
                             for col_idx in range(c)
                         ]
                     elif orient == "supermicro_col_major":
-                        # Supermicro Bottom-Left Column-Major: Col 1 up 00..03, Col 2 up 04..07, etc.
                         shelf_bay_slots = [
                             BaySlot(
                                 slot_id=f"Slot {(col_idx * r) + row_idx:02d}",
@@ -393,7 +402,6 @@ def render_case_builder_view(
                             for col_idx in range(c)
                         ]
                     else:
-                        # Standard Row-Major (Top-to-Bottom, Left-to-Right)
                         shelf_bay_slots = [
                             BaySlot(
                                 slot_id=f"Bay {idx:02d}",
@@ -405,7 +413,6 @@ def render_case_builder_view(
                             for idx in range(cap)
                         ]
 
-                    # Map populated drives to physical caddies
                     for b_slot in shelf_bay_slots:
                         m = re.search(r'\d+', b_slot.slot_id)
                         s_num = int(m.group(0)) if m else -1
@@ -443,6 +450,13 @@ def render_case_builder_view(
         def render_controllers_strip():
             controllers_container.clear()
             with controllers_container:
+                if is_scanning["active"]:
+                    with ui.card().classes("w-full p-4 bg-slate-50 border border-slate-200 text-center"):
+                        with ui.row().classes("justify-center items-center gap-3 w-full py-2"):
+                            ui.spinner("dots", size="2rem", color="primary")
+                            ui.label("Scanning storage controllers and SAS backplanes...").classes("text-xs text-slate-600 font-semibold animate-pulse")
+                    return
+
                 if controllers_inventory:
                     with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm gap-2"):
                         with ui.row().classes("justify-between items-center w-full mb-1"):
@@ -570,6 +584,13 @@ def render_case_builder_view(
 
                             if blink_state["active_slot"]:
                                 chassis_engine.blink_slot(blink_state["active_slot"], False)
+                                if blink_state.get("active_btn"):
+                                    try:
+                                        prev_mode = blink_state.get("active_mode", "oob_ses")
+                                        blink_state["active_btn"].props(remove="color=amber-9")
+                                        blink_state["active_btn"].props(f"color={'slate' if prev_mode == 'oob_ses' else 'teal-7'}")
+                                    except Exception:
+                                        pass
 
                             pos_desc = get_slot_grid_position(comp, target_slot)
                             blink_state["active_slot"] = target_slot
@@ -587,7 +608,15 @@ def render_case_builder_view(
                         def stop_all_blinking_sync():
                             if blink_state["active_slot"]:
                                 chassis_engine.blink_slot(blink_state["active_slot"], False)
+                                if blink_state.get("active_btn"):
+                                    try:
+                                        prev_mode = blink_state.get("active_mode", "oob_ses")
+                                        blink_state["active_btn"].props(remove="color=amber-9")
+                                        blink_state["active_btn"].props(f"color={'slate' if prev_mode == 'oob_ses' else 'teal-7'}")
+                                    except Exception:
+                                        pass
                                 blink_state["active_slot"] = None
+                                blink_state["active_btn"] = None
                                 blink_state["countdown"] = 0
                                 blink_state["pos_desc"] = ""
                             status_label.set_text("All LEDs Idle")
@@ -634,7 +663,15 @@ def render_case_builder_view(
                             status_label.set_text(f"Blinking {s_name} ({pos})... {blink_state['countdown']}s")
                             if blink_state["countdown"] <= 0:
                                 chassis_engine.blink_slot(blink_state["active_slot"], False)
+                                if blink_state.get("active_btn"):
+                                    try:
+                                        prev_mode = blink_state.get("active_mode", "oob_ses")
+                                        blink_state["active_btn"].props(remove="color=amber-9")
+                                        blink_state["active_btn"].props(f"color={'slate' if prev_mode == 'oob_ses' else 'teal-7'}")
+                                    except Exception:
+                                        pass
                                 blink_state["active_slot"] = None
+                                blink_state["active_btn"] = None
                                 status_label.set_text("All LEDs Idle (Auto-Off Expired)")
 
                     ui.timer(1.0, tick_blink_timer)
@@ -1038,6 +1075,13 @@ def render_case_builder_view(
         @ui.refreshable
         async def render_editor():
             editor_container.clear()
+            if is_scanning["active"]:
+                with editor_container:
+                    with ui.card().classes("w-full p-8 text-center bg-slate-50 border border-slate-200"):
+                        ui.spinner("dots", size="2.5rem", color="primary").classes("mb-2")
+                        ui.label("Loading physical chassis layout and drive telemetry...").classes("text-sm text-slate-600 font-semibold animate-pulse")
+                return
+
             disks = await hal.get_disks()
             pools = await hal.get_zpools()
             chassis_engine.enrich_with_telemetry(disks, pools)
@@ -1173,48 +1217,100 @@ def render_case_builder_view(
 
                                 ui.button("Hide Grid", icon="visibility_off", on_click=toggle_collapse).props("dense flat text-xs color=slate")
 
-                        # Render the physical grid with hardware address badges
+                        # Render the physical grid with widened 210px columns (preventing text truncation)
                         with ui.column().classes("w-full overflow-x-auto pb-2"):
-                            with ui.element("div").style(f"display: grid; grid-template-columns: repeat({comp.cols}, 175px); gap: 8px; justify-content: start; min-width: fit-content;"):
+                            with ui.element("div").style(f"display: grid; grid-template-columns: repeat({comp.cols}, 210px); gap: 8px; justify-content: start; min-width: fit-content;"):
                                 for slot in comp.slots:
-                                    with ui.card().classes("w-[175px] p-2 bg-slate-50 border border-slate-200 shadow-2xs rounded"):
+                                    with ui.card().classes("w-[210px] p-2 bg-slate-50 border border-slate-200 shadow-2xs rounded"):
                                         with ui.row().classes("justify-between items-center w-full mb-1"):
-                                            ui.input(value=slot.slot_id).bind_value(slot, "slot_id").classes("w-16").props("dense outlined text-xs")
+                                            # W-20 input prevents 'Slot 00' and 'Bay 12' from cutting off
+                                            ui.input(value=slot.slot_id).bind_value(slot, "slot_id").classes("w-20").props("dense outlined text-xs")
 
                                             mode_val = getattr(slot, "illumination_mode", comp.illumination_mode)
-                                            if mode_val == IlluminationMode.OOB_SES:
-                                                def toggle_slot_blink(s=slot, c=comp):
-                                                    is_on = blink_state["active_slot"] == s
-                                                    ok, msg = chassis_engine.blink_slot(s, not is_on)
-                                                    pos = get_slot_grid_position(c, s)
-                                                    blink_state["active_slot"] = None if is_on else s
-                                                    blink_state["countdown"] = 0 if is_on else 60
-                                                    blink_state["pos_desc"] = "" if is_on else pos
-                                                    ui.notify(f"{'Stopped' if is_on else 'Started'} blinking {s.slot_id} ({pos})", type="info" if not is_on else "positive")
 
-                                                is_blinking = blink_state["active_slot"] == slot
-                                                ui.button(icon="lightbulb", on_click=toggle_slot_blink).props(
-                                                    f"dense flat round text-xs color={'amber-9' if is_blinking else 'slate'}"
+                                            # Direct reactive button color switching
+                                            if mode_val == IlluminationMode.OOB_SES:
+                                                is_on_init = (blink_state["active_slot"] == slot)
+                                                slot_btn = ui.button(icon="lightbulb").props(
+                                                    f"dense flat round text-xs color={'amber-9' if is_on_init else 'slate'}"
                                                 ).tooltip("Out-of-band locate beacon (SES / SGPIO)")
 
-                                            elif mode_val == IlluminationMode.INBAND_PIN11:
-                                                def toggle_slot_strobe(s=slot, c=comp):
-                                                    is_on = blink_state["active_slot"] == s
-                                                    ok, msg = chassis_engine.blink_slot(s, not is_on)
-                                                    pos = get_slot_grid_position(c, s)
-                                                    blink_state["active_slot"] = None if is_on else s
-                                                    blink_state["countdown"] = 0 if is_on else 30
-                                                    blink_state["pos_desc"] = "" if is_on else pos
-                                                    ui.notify(f"{'Stopped' if is_on else 'Started'} Pin 11 pulse on {s.slot_id} ({pos})", type="info" if not is_on else "positive")
+                                                def make_toggle_ses(b=slot_btn, s=slot, c=comp):
+                                                    def toggle_action():
+                                                        is_on = (blink_state["active_slot"] == s)
+                                                        ok, msg = chassis_engine.blink_slot(s, not is_on)
+                                                        pos = get_slot_grid_position(c, s)
+                                                        if is_on:
+                                                            blink_state["active_slot"] = None
+                                                            blink_state["active_btn"] = None
+                                                            blink_state["countdown"] = 0
+                                                            blink_state["pos_desc"] = ""
+                                                            b.props(remove="color=amber-9")
+                                                            b.props("color=slate")
+                                                            ui.notify(f"Stopped blinking {s.slot_id} ({pos})", type="info")
+                                                        else:
+                                                            if blink_state["active_btn"]:
+                                                                try:
+                                                                    prev_mode = blink_state.get("active_mode", "oob_ses")
+                                                                    blink_state["active_btn"].props(remove="color=amber-9")
+                                                                    blink_state["active_btn"].props(f"color={'slate' if prev_mode == 'oob_ses' else 'teal-7'}")
+                                                                except Exception:
+                                                                    pass
+                                                            blink_state["active_slot"] = s
+                                                            blink_state["active_btn"] = b
+                                                            blink_state["active_mode"] = "oob_ses"
+                                                            blink_state["countdown"] = 60
+                                                            blink_state["pos_desc"] = pos
+                                                            b.props(remove="color=slate")
+                                                            b.props("color=amber-9")
+                                                            ui.notify(f"Started blinking {s.slot_id} ({pos})", type="positive")
+                                                    return toggle_action
 
-                                                is_blinking = blink_state["active_slot"] == slot
-                                                ui.button(icon="flash_on", on_click=toggle_slot_strobe).props(
-                                                    f"dense flat round text-xs color={'amber-9' if is_blinking else 'teal-7'}"
+                                                slot_btn.on_click(make_toggle_ses())
+
+                                            elif mode_val == IlluminationMode.INBAND_PIN11:
+                                                is_on_init = (blink_state["active_slot"] == slot)
+                                                slot_btn = ui.button(icon="flash_on").props(
+                                                    f"dense flat round text-xs color={'amber-9' if is_on_init else 'teal-7'}"
                                                 ).tooltip("In-band Pin 11 activity heartbeat pulse")
+
+                                                def make_toggle_inband(b=slot_btn, s=slot, c=comp):
+                                                    def toggle_action():
+                                                        is_on = (blink_state["active_slot"] == s)
+                                                        ok, msg = chassis_engine.blink_slot(s, not is_on)
+                                                        pos = get_slot_grid_position(c, s)
+                                                        if is_on:
+                                                            blink_state["active_slot"] = None
+                                                            blink_state["active_btn"] = None
+                                                            blink_state["countdown"] = 0
+                                                            blink_state["pos_desc"] = ""
+                                                            b.props(remove="color=amber-9")
+                                                            b.props("color=teal-7")
+                                                            ui.notify(f"Stopped Pin 11 pulse on {s.slot_id} ({pos})", type="info")
+                                                        else:
+                                                            if blink_state["active_btn"]:
+                                                                try:
+                                                                    prev_mode = blink_state.get("active_mode", "oob_ses")
+                                                                    blink_state["active_btn"].props(remove="color=amber-9")
+                                                                    blink_state["active_btn"].props(f"color={'slate' if prev_mode == 'oob_ses' else 'teal-7'}")
+                                                                except Exception:
+                                                                    pass
+                                                            blink_state["active_slot"] = s
+                                                            blink_state["active_btn"] = b
+                                                            blink_state["active_mode"] = "inband_pin11"
+                                                            blink_state["countdown"] = 30
+                                                            blink_state["pos_desc"] = pos
+                                                            b.props(remove="color=teal-7")
+                                                            b.props("color=amber-9")
+                                                            ui.notify(f"Started Pin 11 pulse on {s.slot_id} ({pos})", type="positive")
+                                                    return toggle_action
+
+                                                slot_btn.on_click(make_toggle_inband())
+
                                             else:
                                                 ui.icon("block", size="1rem").classes("text-slate-300").tooltip("Blind caddy / internal bracket (No physical LED)")
 
-                                        # Canonical Hardware Address Badge
+                                        # Canonical Hardware Address Badge (Fits without truncating 'Slot...')
                                         if slot.address:
                                             ui.label(slot.address).classes("font-mono text-[9px] text-slate-500 truncate w-full").tooltip(f"Immutable Physical Address: {slot.address}")
                                         else:
@@ -1243,9 +1339,10 @@ def render_case_builder_view(
                                             matched_k = next((k for k in disk_options if k and serials_match(k, slot_selected)), "")
                                             slot_selected = matched_k if matched_k in disk_options else ""
 
+                                        # Dropdown accommodates full serial 'S/N: ZA1JNK90' inside 210px card
                                         ui.select(options=disk_options, value=slot_selected, label="Drive", on_change=lambda e, s=slot: assign_drive(e.value, s)).classes("w-full mt-1").props("dense outlined text-xs")
 
-                                        # Device Node & Status Line
+                                        # Device Node & Temperature Line
                                         with ui.row().classes("justify-between items-center w-full text-[11px] text-slate-500 mt-1"):
                                             if slot.device_path:
                                                 dev_short = slot.device_path.replace("/dev/", "").strip()
@@ -1262,9 +1359,13 @@ def render_case_builder_view(
                 ui.label("Live Layout Preview").classes("text-lg font-bold text-slate-800 mt-4")
                 ChassisRenderer.render_gui_chassis(cfg)
 
-        # Initial controller & layout probe on mount
+        # Initial controller & layout probe on mount with loading spinner
         async def initial_chassis_probe():
             nonlocal controllers_inventory, unmapped_shelves_state
+            is_scanning["active"] = True
+            render_controllers_strip.refresh()
+            render_editor.refresh()
+
             disks = await hal.get_disks()
             pools = await hal.get_zpools()
             chassis_engine.enrich_with_telemetry(disks, pools)
@@ -1273,6 +1374,8 @@ def render_case_builder_view(
 
             controllers_inventory = controllers
             unmapped_shelves_state = check_for_unmapped_shelves(all_live, chassis_engine.config, controllers)
+            is_scanning["active"] = False
+
             render_controllers_strip.refresh()
             render_calibration_cluster.refresh()
             await render_editor()
