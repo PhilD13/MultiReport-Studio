@@ -3,7 +3,8 @@ src/core/chassis/locator.py
 Enterprise Hardware & Backplane Scanner matching map_disks.py logic.
 Scans SCSI Enclosure Services (SES), cascaded SAS2/SAS3 expanders,
 internal sleds, direct motherboard storage, and manages physical bay LED blinking.
-Updated with multi-tier SCSI generic node (/dev/sgX) resolution for QNAP and SAS expanders.
+Updated to prioritize direct SCSI SEND DIAGNOSTIC (sg_ses) execution on /dev/sgX
+over inert sysfs writes (fixing QNAP REXP-1220U-RP caddy locate LEDs).
 """
 
 import os
@@ -280,10 +281,9 @@ class ChassisLocator:
     def set_slot_led(cls, enclosure_id: str, slot_num: int, state: bool, device_name: str = "") -> Tuple[bool, str]:
         """
         Controls physical drive caddy identify/locate LED.
-        Resolves SCSI generic node (/dev/sgX) using 3 deterministic tiers:
-        1. Direct sysfs enclosure link
-        2. Host-number correlation via lsscsi -g (e.g. QNAP on host 14 -> /dev/sg21)
-        3. Enclosure WWN mapping
+        Prioritizes direct SCSI SEND DIAGNOSTIC (sg_ses) on /dev/sgX,
+        ensuring QNAP REXP-1220U-RP and SAS expanders actuate reliably rather
+        than getting trapped by inert sysfs writes.
         """
         val_str = "1" if state else "0"
         action_name = "ON" if state else "OFF"
@@ -378,31 +378,8 @@ class ChassisLocator:
                     if target_slot_dir:
                         break
 
-        # Try sysfs locate write if sysfs slot directory is found
-        if target_slot_dir:
-            locate_file = target_slot_dir / "locate"
-            if locate_file.exists():
-                try:
-                    locate_file.write_text(val_str)
-                    logger.info(f"Set sysfs locate LED {action_name} for {target_enc_id} slot {target_slot_num}")
-                    return True, f"Caddy LED turned {action_name} for Slot {target_slot_num:02d} (sysfs)"
-                except (PermissionError, OSError) as e:
-                    if shutil.which("sudo"):
-                        proc = subprocess.run(
-                            ["sudo", "-n", "tee", str(locate_file)],
-                            input=f"{val_str}\n",
-                            text=True,
-                            capture_output=True
-                        )
-                        if proc.returncode == 0:
-                            return True, f"Caddy LED turned {action_name} for Slot {target_slot_num:02d} (sudo sysfs)"
-                    logger.debug(f"Sysfs locate write to {locate_file} failed ({e}), attempting sg_ses fallback")
-
-        # 4. Resolve SCSI Generic Node (/dev/sgX) for sg_ses
+        # 4. RESOLVE SCSI GENERIC NODE (/dev/sgX) FOR SG_SES (PRIORITY 1)
         sg_bin = cls.find_tool("sg_ses")
-        if not sg_bin:
-            return False, "sg_ses tool not installed in container. Rebuild container with sg3-utils to enable LED control."
-
         sg_node = ""
 
         # A. Resolve via parent enclosure sysfs device
@@ -414,7 +391,7 @@ class ChassisLocator:
                         sg_node = f"/dev/{f.name}"
                         break
 
-        # B. Resolve via SCSI host number correlation in lsscsi -g (Resolves QNAP /dev/sg21 on host 14)
+        # B. Resolve via SCSI host correlation in lsscsi -g (Resolves QNAP /dev/sg21 on host 14)
         if not sg_node and (dev_host_num >= 0 or target_enc_id) and shutil.which("lsscsi"):
             rc, out = subprocess.getstatusoutput("lsscsi -g")
             if rc == 0:
@@ -427,7 +404,6 @@ class ChassisLocator:
                             if m:
                                 sg_node = m.group(1)
                                 break
-                        # Enclosure ID match (e.g. 14:0:9:0)
                         elif target_enc_id and f"[{target_enc_id}]" in line:
                             m = re.search(r'(/dev/sg[0-9]+)', line)
                             if m:
@@ -446,7 +422,8 @@ class ChassisLocator:
                                 sg_node = m.group(1)
                                 break
 
-        if sg_node:
+        # EXECUTE SG_SES DIRECTLY IF SCSI GENERIC NODE IS FOUND (BYPASSES INERT SYSFS)
+        if sg_node and sg_bin:
             set_flag = "--set=ident" if state else "--clear=ident"
             cmd = [sg_bin, f"--dev-slot-num={target_slot_num}", set_flag, sg_node]
             if os.geteuid() != 0 and shutil.which("sudo"):
@@ -458,11 +435,31 @@ class ChassisLocator:
                     return True, f"Caddy LED turned {action_name} for Slot {target_slot_num:02d} (sg_ses on {sg_node})"
                 else:
                     err = proc.stderr.strip() or proc.stdout.strip()
-                    return False, f"sg_ses error on {sg_node}: {err}"
+                    logger.warning(f"sg_ses command failed on {sg_node}: {err}")
             except Exception as e:
-                return False, f"sg_ses execution failed: {e}"
+                logger.error(f"sg_ses execution failed on {sg_node}: {e}")
 
-        return False, f"No accessible sysfs locate file or SCSI generic node found for enclosure {target_enc_id or 'unknown'}."
+        # 5. FALLBACK TO SYSFS LOCATE WRITE ONLY IF SG_SES FAILED OR UNAVAILABLE
+        if target_slot_dir:
+            locate_file = target_slot_dir / "locate"
+            if locate_file.exists():
+                try:
+                    locate_file.write_text(val_str)
+                    logger.info(f"Set sysfs locate LED {action_name} for {target_enc_id} slot {target_slot_num}")
+                    return True, f"Caddy LED turned {action_name} for Slot {target_slot_num:02d} (sysfs)"
+                except (PermissionError, OSError) as e:
+                    if shutil.which("sudo"):
+                        proc = subprocess.run(
+                            ["sudo", "-n", "tee", str(locate_file)],
+                            input=f"{val_str}\n",
+                            text=True,
+                            capture_output=True
+                        )
+                        if proc.returncode == 0:
+                            return True, f"Caddy LED turned {action_name} for Slot {target_slot_num:02d} (sudo sysfs)"
+                    logger.debug(f"Sysfs locate write to {locate_file} failed ({e})")
+
+        return False, f"No accessible SCSI generic node or sysfs locate file found for enclosure {target_enc_id or 'unknown'}."
 
     @classmethod
     def scan_sysfs_ses_enclosures(cls) -> Tuple[List[DiscoveredHardwareSlot], Set[str]]:
@@ -847,7 +844,6 @@ class ChassisLocator:
                 except Exception as e:
                     logger.warning(f"Error probing controller {tool_name} index {ctrl_idx}: {e}")
 
-        # Multi-factor scoring to authoritatively identify primary internal controller
         primary_key: Optional[Tuple[str, int]] = None
         max_score = -1
 
@@ -857,15 +853,12 @@ class ChassisLocator:
 
             score = pdata["drive_count"]
 
-            # +1000 points if this controller hosts drives saved in the head unit's front compartment
             if saved_front_serials and any(s in saved_front_serials for s in pdata["serials"]):
                 score += 1000
 
-            # +500 points if this controller has internal sleds (Enc 1)
             if "1" in pdata["enclosures"]:
                 score += 500
 
-            # +200 points per enclosure (favors multi-enclosure head units like SC847 with front + rear)
             if len(pdata["enclosures"]) > 1:
                 score += 200 * len(pdata["enclosures"])
 
@@ -1054,7 +1047,6 @@ class ChassisLocator:
                     else:
                         shelf_id = f"shelf_ctrl{ctrl_idx}_enc{enc}"
 
-                        # Detect QNAP, SC836 (16-Bay), SC846 (24-Bay), or SC826 (12-Bay)
                         if "REXP" in exp_model_str or "QNAP" in exp_model_str or "REXP" in stdout_text:
                             shelf_name = f"QNAP REXP-1220U-RP (Controller {ctrl_idx})"
                             capacity = 12
@@ -1245,7 +1237,7 @@ class ChassisLocator:
                     controller_tool="onboard",
                     enclosure_id="onboard_direct",
                     slot_raw=hw_port,
-                    slot_normalized=norm_idx,  # Sequential 0-indexed caddy position
+                    slot_normalized=norm_idx,
                     bay_label=label,
                     compartment_id=c_id,
                     compartment_name=c_name,
@@ -1344,7 +1336,6 @@ class ChassisLocator:
                 except Exception:
                     pass
 
-        # Count primary slots for head unit preset selection
         front_count = sum(1 for s in active_slots if s.compartment_id == "front" and not s.is_external)
         rear_count = sum(1 for s in active_slots if s.compartment_id == "rear" and not s.is_external) + sum(1 for s in onboard_slots if s.compartment_id == "rear")
         top_count = sum(1 for s in active_slots if s.compartment_id == "top" and not s.is_external)
@@ -1384,7 +1375,6 @@ class ChassisLocator:
         if not cfg:
             cfg = ChassisCatalog.get_preset_by_id("supermicro_cse829_12_4_2")
 
-        # Populate head unit compartments
         cls.populate_chassis_with_hardware(cfg, active_slots, onboard_slots, disks)
         cfg.compartments = [c for c in cfg.compartments if not (c.is_internal and c.occupied_count == 0)]
 
@@ -1524,6 +1514,7 @@ class ChassisLocator:
         top_candidates = [s for s in hw_slots if s.compartment_id == "top" and not s.is_external]
         top_candidates.sort(key=lambda x: x.slot_raw)
 
+        # Rear candidates: check SES expander rear slots, or fallback to sequential motherboard SATA rear slots
         rear_candidates = [s for s in hw_slots if s.compartment_id == "rear" and not s.is_external]
         if not rear_candidates:
             rear_candidates = [s for s in onboard_slots if s.compartment_id == "rear"]

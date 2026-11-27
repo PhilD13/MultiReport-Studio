@@ -1,10 +1,10 @@
 """
 src/ui/views/case_builder.py
-Interactive Chassis & Drive Bay Layout Builder.
-Supports automated backplane topology scanning, Supermicro (SC847, SC836, CSE829),
-QNAP (REXP-1220U, TVS-1271U, TS-879U), and Dell PowerEdge backplane geometries.
-Updated to 210px bay cards, w-20 slot input boxes (preventing 'Slot 00' and serial truncation),
-instant reactive button color switching (Grey/Teal -> Orange), and multi-shelf orientation.
+Interactive Chassis & Drive Bay Layout Builder (Layer 4 UI).
+Consumes HardwareScanner, TopologyMapper, and HardwareActuator.
+Features 210px grid cards, non-blocking asynchronous hardware scans,
+illuminated amber/orange calibration lightbulbs with live countdown labels,
+target shelf calibration, in-place title editing, and reactive expansion shelf generation.
 """
 
 import uuid
@@ -15,47 +15,32 @@ from nicegui import ui
 
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry
-from src.core.chassis import (
-    ChassisEngine,
-    ChassisCatalog,
+from src.core.chassis.models_hardware import (
+    HardwareTopologySnapshot,
+    ControllerDevice,
+    EnclosureDevice,
+    DiscoveredDrive,
+    normalize_serial,
+    normalize_wwn,
+)
+from src.core.chassis.actuator import HardwareActuator
+from src.core.chassis.mapper import TopologyMapper, addresses_match, get_hw_slot_from_slot
+from src.core.chassis.scanner import HardwareScanner
+from src.core.chassis.models import (
     ChassisConfig,
     Compartment,
+    BaySlot,
     SlotType,
     IlluminationMode,
-    ChassisRenderer,
-    BaySlot,
-    ChassisLocator,
 )
-from src.core.chassis.drift import (
-    ChassisDriftAuditor,
-    ChassisDriftSummary,
-    SlotDriftReport,
-    DriftType,
-)
-from src.core.chassis.locator import (
-    DiscoveredHardwareSlot,
-    DiscoveredController,
-    normalize_serial,
-    serials_match,
-)
+from src.core.chassis.catalog import ChassisCatalog
+from src.core.chassis.drift import ChassisDriftSummary, SlotDriftReport, DriftType
+from src.core.chassis.renderer import ChassisRenderer
 
 
 def get_hw_slot_number(slot: BaySlot) -> int:
     """Extracts numeric hardware slot number from address or slot_id."""
-    if slot.address:
-        m_slot = re.search(r'Slot:(\d+)', slot.address, re.IGNORECASE)
-        if m_slot:
-            return int(m_slot.group(1))
-        m_port = re.search(r'Port:(\d+)', slot.address, re.IGNORECASE)
-        if m_port:
-            return int(m_port.group(1))
-        m_tgt = re.search(r'Target:(\d+)', slot.address, re.IGNORECASE)
-        if m_tgt:
-            return int(m_tgt.group(1))
-    m = re.search(r'\d+', slot.slot_id)
-    if m:
-        return int(m.group(0))
-    return -1
+    return get_hw_slot_from_slot(slot, fallback=-1)
 
 
 def find_slot_by_hw_num(comp: Compartment, target_num: int) -> Optional[BaySlot]:
@@ -85,7 +70,7 @@ def get_slot_grid_position(comp: Compartment, slot: BaySlot) -> str:
 def render_case_builder_view(
     config_mgr: Optional[ConfigManager] = None,
     hal: Optional[StorageHardwareBackend] = None,
-    chassis_engine: Optional[ChassisEngine] = None,
+    chassis_engine: Optional[Any] = None,
     *args,
     **kwargs,
 ):
@@ -104,19 +89,10 @@ def render_case_builder_view(
 
     config = config_mgr.config
 
-    drift_state: Dict[str, Any] = {"summary": None, "live_slots": []}
-    detected_state: Dict[str, Any] = {
-        "all_live": [],
-        "controllers": [],
-        "rec_cfg": None,
-        "rec_msg": "",
-        "disks": [],
-        "pools": [],
-    }
-
-    controllers_inventory: List[DiscoveredController] = []
+    snapshot_state: Dict[str, Any] = {"snapshot": None}
+    drift_state: Dict[str, Any] = {"summary": None}
     unmapped_shelves_state: List[Dict[str, Any]] = []
-    blink_state = {"active_slot": None, "active_btn": None, "active_mode": "oob_ses", "countdown": 0, "pos_desc": ""}
+    blink_state = {"active_slot": None, "active_btn": None, "active_mode": "oob_ses", "calib_mode": None, "countdown": 0, "pos_desc": ""}
     expanded_standby_shelves: Set[str] = set()
     selected_target_comp_id: Dict[str, str] = {"id": ""}
     is_scanning = {"active": False}
@@ -143,35 +119,26 @@ def render_case_builder_view(
                         render_controllers_strip.refresh()
                         render_editor.refresh()
 
+                        snapshot = await HardwareScanner.scan()
+                        snapshot_state["snapshot"] = snapshot
+
                         disks = await hal.get_disks()
                         pools = await hal.get_zpools()
 
-                        all_live, controllers = ChassisLocator.scan_all_hardware()
+                        rec_cfg, rec_msg = TopologyMapper.auto_detect_layout(snapshot, disks, pools)
                         auto_btn.props(remove="loading")
                         is_scanning["active"] = False
 
-                        if not all_live:
-                            ui.notify("No hardware storage controllers or backplane slots could be detected.", type="warning")
+                        if not rec_cfg:
+                            ui.notify("No storage hardware detected.", type="warning")
                             render_controllers_strip.refresh()
                             render_editor.refresh()
                             return
 
-                        rec_cfg, rec_msg = ChassisLocator.auto_detect_chassis(disks, pools)
-                        detected_state.update(
-                            all_live=all_live,
-                            controllers=controllers,
-                            rec_cfg=rec_cfg,
-                            rec_msg=rec_msg,
-                            disks=disks,
-                            pools=pools,
-                        )
+                        unmapped_shelves_state.clear()
+                        unmapped_shelves_state.extend(TopologyMapper.detect_unmapped_shelves(chassis_engine.config, snapshot))
 
-                        nonlocal controllers_inventory, unmapped_shelves_state
-                        controllers_inventory = controllers
-                        unmapped_shelves_state = check_for_unmapped_shelves(all_live, chassis_engine.config, controllers)
-                        render_controllers_strip.refresh()
-
-                        render_discovery_modal()
+                        render_discovery_modal(rec_cfg, rec_msg)
                         auto_detect_dialog.open()
 
                     auto_btn = ui.button(
@@ -185,20 +152,20 @@ def render_case_builder_view(
                         is_scanning["active"] = True
                         render_controllers_strip.refresh()
 
+                        snapshot = await HardwareScanner.scan()
+                        snapshot_state["snapshot"] = snapshot
+
                         disks = await hal.get_disks()
                         pools = await hal.get_zpools()
                         chassis_engine.enrich_with_telemetry(disks, pools)
 
-                        all_live, controllers = ChassisLocator.scan_all_hardware()
-                        summary = ChassisDriftAuditor.audit_drift(chassis_engine.config, all_live)
+                        summary = TopologyMapper.audit_drift(chassis_engine.config, snapshot)
                         drift_state["summary"] = summary
-                        drift_state["live_slots"] = all_live
                         drift_btn.props(remove="loading")
                         is_scanning["active"] = False
 
-                        nonlocal controllers_inventory, unmapped_shelves_state
-                        controllers_inventory = controllers
-                        unmapped_shelves_state = check_for_unmapped_shelves(all_live, chassis_engine.config, controllers)
+                        unmapped_shelves_state.clear()
+                        unmapped_shelves_state.extend(TopologyMapper.detect_unmapped_shelves(chassis_engine.config, snapshot))
 
                         render_drift_banner.refresh()
                         render_controllers_strip.refresh()
@@ -231,85 +198,6 @@ def render_case_builder_view(
         # =========================================================
         controllers_container = ui.column().classes("w-full")
 
-        def check_for_unmapped_shelves(
-            live_slots: List[DiscoveredHardwareSlot],
-            current_cfg: ChassisConfig,
-            controllers: List[DiscoveredController]
-        ) -> List[Dict[str, Any]]:
-            """
-            Detects active external controller enclosures not yet added to the layout.
-            Strictly guards against re-detecting drives that are already mapped to the head unit.
-            """
-            existing_comp_ids = {c.id for c in current_cfg.compartments}
-            existing_wwns = {c.enclosure_wwn.upper() for c in current_cfg.compartments if c.enclosure_wwn}
-            existing_front_serials = {
-                s.serial.upper() for c in current_cfg.compartments if not c.is_external for s in c.slots if s.serial
-            }
-
-            unmapped_by_id: Dict[str, List[DiscoveredHardwareSlot]] = {}
-            for s in live_slots:
-                if s.serial and s.serial.upper() in existing_front_serials:
-                    continue
-
-                is_unmapped_shelf = (s.is_external or s.compartment_id.startswith("shelf_"))
-                if is_unmapped_shelf and s.compartment_id not in existing_comp_ids:
-                    if not s.enclosure_wwn or s.enclosure_wwn.upper() not in existing_wwns:
-                        unmapped_by_id.setdefault(s.compartment_id, []).append(s)
-
-            results = []
-            for comp_id, slots in unmapped_by_id.items():
-                ctrl_idx = slots[0].controller_index if slots else 0
-                shelf_name = slots[0].compartment_name if slots else f"External JBOD (Controller {ctrl_idx})"
-                detected_cap = slots[0].enclosure_capacity if (slots and slots[0].enclosure_capacity > 0) else 0
-
-                if "REXP" in shelf_name or "QNAP" in shelf_name or "REXP" in slots[0].enclosure_model:
-                    est_capacity = 12
-                    display_title = f"QNAP REXP-1220U-RP (Controller {ctrl_idx})"
-                    rows, cols = 3, 4
-                    layout_type = "qnap_row_major"
-                elif detected_cap == 16 or "836" in shelf_name or "836" in slots[0].enclosure_model:
-                    est_capacity = 16
-                    display_title = f"Supermicro SC836 16-Bay 3U (Controller {ctrl_idx})"
-                    rows, cols = 4, 4
-                    layout_type = "supermicro_col_major"
-                elif detected_cap >= 24 or "846" in shelf_name or "847" in shelf_name:
-                    est_capacity = 24
-                    display_title = f"Supermicro SC846 24-Bay 4U (Controller {ctrl_idx})"
-                    rows, cols = 6, 4
-                    layout_type = "supermicro_col_major"
-                elif detected_cap == 12 or "826" in shelf_name:
-                    est_capacity = 12
-                    display_title = f"Supermicro SC826 12-Bay 2U (Controller {ctrl_idx})"
-                    rows, cols = 3, 4
-                    layout_type = "supermicro_col_major"
-                elif detected_cap > 0:
-                    est_capacity = detected_cap
-                    display_title = f"External JBOD (Controller {ctrl_idx})"
-                    rows = 4 if est_capacity >= 24 else (3 if est_capacity >= 12 else 1)
-                    cols = (est_capacity // rows) if rows > 1 else max(1, est_capacity)
-                    layout_type = "standard_row_major"
-                else:
-                    est_capacity = 12
-                    display_title = f"External JBOD (Controller {ctrl_idx})"
-                    rows, cols = 3, 4
-                    layout_type = "standard_row_major"
-
-                results.append({
-                    "comp_id": comp_id,
-                    "ctrl_idx": ctrl_idx,
-                    "shelf_name": display_title,
-                    "slots": slots,
-                    "drive_count": len(slots),
-                    "est_capacity": est_capacity,
-                    "rows": rows,
-                    "cols": cols,
-                    "layout_type": layout_type,
-                    "wwn": slots[0].enclosure_wwn,
-                    "model": slots[0].enclosure_model,
-                })
-            return results
-
-        # Dialog for confirming custom name & geometry when adding expansion shelf
         with ui.dialog() as add_shelf_dialog, ui.card().classes("w-[580px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
             with ui.row().classes("items-center justify-between w-full border-b pb-2"):
                 with ui.row().classes("items-center gap-2"):
@@ -323,7 +211,6 @@ def render_case_builder_view(
                 modal_rows_inp = ui.number(label="Rows", value=3, min=1, max=24).classes("flex-1").props("dense outlined")
                 modal_cols_inp = ui.number(label="Columns", value=4, min=1, max=24).classes("flex-1").props("dense outlined")
 
-            # Reactive Manufacturer Name Harmonization
             def on_modal_orient_changed(new_orient: str):
                 s_info = shelf_modal_state["info"]
                 ctrl_num = s_info["ctrl_idx"] if s_info else 0
@@ -376,7 +263,6 @@ def render_case_builder_view(
                     custom_name = modal_name_inp.value.strip() or s_info["shelf_name"]
                     orient = modal_orient_select.value
 
-                    # Build slots according to chosen numbering paradigm
                     if orient == "qnap_row_major":
                         shelf_bay_slots = [
                             BaySlot(
@@ -413,14 +299,6 @@ def render_case_builder_view(
                             for idx in range(cap)
                         ]
 
-                    for b_slot in shelf_bay_slots:
-                        m = re.search(r'\d+', b_slot.slot_id)
-                        s_num = int(m.group(0)) if m else -1
-                        hw_target_num = (s_num - 1) if orient == "qnap_row_major" else s_num
-                        s_match = next((s for s in s_info["slots"] if s.slot_raw == hw_target_num), None)
-                        if s_match:
-                            ChassisLocator._assign_slot(b_slot, s_match, {}, disks)
-
                     new_comp = Compartment(
                         id=comp_id,
                         name=custom_name,
@@ -433,9 +311,13 @@ def render_case_builder_view(
                         illumination_mode=IlluminationMode.OOB_SES,
                     )
                     chassis_engine.config.compartments.append(new_comp)
-                    chassis_engine.save_config()
 
+                    if snapshot_state["snapshot"]:
+                        TopologyMapper.populate_chassis_from_snapshot(chassis_engine.config, snapshot_state["snapshot"], disks)
+
+                    chassis_engine.save_config()
                     add_shelf_dialog.close()
+
                     if s_info in unmapped_shelves_state:
                         unmapped_shelves_state.remove(s_info)
 
@@ -449,24 +331,26 @@ def render_case_builder_view(
         @ui.refreshable
         def render_controllers_strip():
             controllers_container.clear()
+            snapshot: Optional[HardwareTopologySnapshot] = snapshot_state["snapshot"]
+
             with controllers_container:
                 if is_scanning["active"]:
                     with ui.card().classes("w-full p-4 bg-slate-50 border border-slate-200 text-center"):
                         with ui.row().classes("justify-center items-center gap-3 w-full py-2"):
                             ui.spinner("dots", size="2rem", color="primary")
-                            ui.label("Scanning storage controllers and SAS backplanes...").classes("text-xs text-slate-600 font-semibold animate-pulse")
+                            ui.label("Enumerating storage controllers and SAS backplanes...").classes("text-xs text-slate-600 font-semibold animate-pulse")
                     return
 
-                if controllers_inventory:
+                if snapshot and snapshot.controllers:
                     with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm gap-2"):
                         with ui.row().classes("justify-between items-center w-full mb-1"):
                             with ui.row().classes("items-center gap-2"):
                                 ui.icon("developer_board", size="1.4rem").classes("text-blue-800")
                                 ui.label("Hardware Storage Controllers & Bus Topology").classes("font-bold text-sm text-slate-800")
-                            ui.badge(f"{len(controllers_inventory)} Controllers Enumerated", color="blue-9").props("text-color=white text-xs")
+                            ui.badge(f"{len(snapshot.controllers)} Controllers Enumerated", color="blue-9").props("text-color=white text-xs")
 
                         with ui.row().classes("w-full gap-3 flex-wrap"):
-                            for ctrl in controllers_inventory:
+                            for ctrl in snapshot.controllers:
                                 is_act = ctrl.is_active
                                 bg_cls = "bg-green-50 border-green-300" if is_act else "bg-slate-50 border-slate-200"
                                 stat_badge = f"{ctrl.drive_count} Drives Active" if is_act else "Standby (0 Drives)"
@@ -477,10 +361,9 @@ def render_case_builder_view(
                                         ui.label(ctrl.name).classes("font-bold text-xs text-slate-800")
                                         ui.badge(stat_badge, color=badge_col).props("text-color=white text-[10px]")
 
-                                    enc_str = ", ".join(f"Enc {e}" for e in sorted(ctrl.enclosures)) if ctrl.enclosures else "Direct Breakout"
+                                    enc_str = ", ".join(f"Enc {e}" for e in sorted(ctrl.enclosure_ids)) if ctrl.enclosure_ids else "Direct Breakout"
                                     ui.label(f"Channels: {enc_str}").classes("text-[10px] text-slate-500 font-mono mt-1")
 
-                # Unmapped Expansion Shelf Callout Banner with Customizer Dialog
                 if unmapped_shelves_state:
                     for shelf_info in unmapped_shelves_state:
                         with ui.card().classes("w-full p-4 bg-purple-50 border-2 border-purple-400 rounded shadow-md mt-2"):
@@ -490,7 +373,7 @@ def render_case_builder_view(
                                     with ui.column().classes("gap-0"):
                                         ui.label(f"Unmapped Expansion Chassis: {shelf_info['shelf_name']}").classes("font-bold text-sm text-purple-950")
                                         d_count = shelf_info["drive_count"]
-                                        dev_list = ", ".join(f"{s.bay_label} (S/N: {s.serial})" for s in shelf_info["slots"][:4])
+                                        dev_list = ", ".join(f"{d.bay_label} (S/N: {d.serial})" for d in shelf_info["drives"][:4])
                                         bp_tag = f"Backplane: {shelf_info['model']} • " if shelf_info.get("model") else ""
                                         ui.label(f"{bp_tag}Found {d_count} populated drive(s): {dev_list}").classes("text-xs text-purple-800")
 
@@ -512,7 +395,7 @@ def render_case_builder_view(
         render_controllers_strip()
 
         # =========================================================
-        # 3. CHASSIS ORIENTATION CALIBRATION CLUSTER (PER-COMPARTMENT)
+        # 3. CHASSIS ORIENTATION CALIBRATION CLUSTER (ILLUMINATED LIGHTBULBS)
         # =========================================================
         calibration_container = ui.column().classes("w-full")
 
@@ -539,7 +422,6 @@ def render_case_builder_view(
                         status_label = ui.label("All LEDs Idle").classes("font-mono text-xs text-indigo-900 font-semibold bg-white px-2 py-0.5 rounded border border-indigo-200")
 
                     with ui.row().classes("w-full items-center gap-2 flex-wrap mt-1"):
-                        # Target Backplane / Compartment Selector
                         def on_target_comp_changed(c_id: str):
                             selected_target_comp_id["id"] = c_id
                             stop_all_blinking_sync()
@@ -584,16 +466,10 @@ def render_case_builder_view(
 
                             if blink_state["active_slot"]:
                                 chassis_engine.blink_slot(blink_state["active_slot"], False)
-                                if blink_state.get("active_btn"):
-                                    try:
-                                        prev_mode = blink_state.get("active_mode", "oob_ses")
-                                        blink_state["active_btn"].props(remove="color=amber-9")
-                                        blink_state["active_btn"].props(f"color={'slate' if prev_mode == 'oob_ses' else 'teal-7'}")
-                                    except Exception:
-                                        pass
 
                             pos_desc = get_slot_grid_position(comp, target_slot)
                             blink_state["active_slot"] = target_slot
+                            blink_state["calib_mode"] = target_mode
                             blink_state["countdown"] = 60
                             blink_state["pos_desc"] = pos_desc
 
@@ -605,29 +481,49 @@ def render_case_builder_view(
                             else:
                                 ui.notify(f"Blink: {msg}", type="warning")
 
+                            render_calibration_cluster.refresh()
+
                         def stop_all_blinking_sync():
                             if blink_state["active_slot"]:
                                 chassis_engine.blink_slot(blink_state["active_slot"], False)
-                                if blink_state.get("active_btn"):
-                                    try:
-                                        prev_mode = blink_state.get("active_mode", "oob_ses")
-                                        blink_state["active_btn"].props(remove="color=amber-9")
-                                        blink_state["active_btn"].props(f"color={'slate' if prev_mode == 'oob_ses' else 'teal-7'}")
-                                    except Exception:
-                                        pass
                                 blink_state["active_slot"] = None
-                                blink_state["active_btn"] = None
+                                blink_state["calib_mode"] = None
                                 blink_state["countdown"] = 0
                                 blink_state["pos_desc"] = ""
                             status_label.set_text("All LEDs Idle")
 
                         async def stop_all_blinking():
                             stop_all_blinking_sync()
+                            render_calibration_cluster.refresh()
                             ui.notify("Cleared all locate LEDs.", type="positive")
 
-                        ui.button("Blink 00 (Origin)", icon="lightbulb", on_click=lambda: blink_calibration_slot("00")).props("dense color=indigo text-xs").tooltip("Blinks HW Slot 0. Look at the server: verify which corner illuminates")
-                        ui.button("Blink 01 (Vector)", icon="lightbulb", on_click=lambda: blink_calibration_slot("01")).props("dense color=indigo text-xs").tooltip("Blinks HW Slot 1. If it lights UP -> Column-Major; if RIGHT -> Row-Major")
-                        ui.button("Blink Last (Corner)", icon="lightbulb", on_click=lambda: blink_calibration_slot("last")).props("dense color=indigo text-xs").tooltip("Blinks the highest-numbered HW slot in the enclosure to confirm boundary")
+                        # Active Lightbulb Coloring (Only the clicked button has an illuminated orange lightbulb icon!)
+                        calib_active = blink_state.get("calib_mode")
+                        is_00_on = (calib_active == "00" and blink_state["active_slot"] is not None)
+                        is_01_on = (calib_active == "01" and blink_state["active_slot"] is not None)
+                        is_last_on = (calib_active == "last" and blink_state["active_slot"] is not None)
+
+                        # Button 00
+                        icon_00_col = "text-amber-400" if is_00_on else "text-white"
+                        text_00 = f"Blinking 00 ({blink_state['countdown']}s)" if is_00_on else "Blink 00 (Origin)"
+                        with ui.button(on_click=lambda: blink_calibration_slot("00")).props("dense color=indigo text-xs text-white").tooltip("Blinks HW Slot 0. Look at the server: verify which corner illuminates"):
+                            ui.icon("lightbulb", size="1.1rem").classes(f"{icon_00_col} mr-1")
+                            ui.label(text_00)
+
+                        # Button 01
+                        icon_01_col = "text-amber-400" if is_01_on else "text-white"
+                        text_01 = f"Blinking 01 ({blink_state['countdown']}s)" if is_01_on else "Blink 01 (Vector)"
+                        with ui.button(on_click=lambda: blink_calibration_slot("01")).props("dense color=indigo text-xs text-white").tooltip("Blinks HW Slot 1. If it lights UP -> Column-Major; if RIGHT -> Row-Major"):
+                            ui.icon("lightbulb", size="1.1rem").classes(f"{icon_01_col} mr-1")
+                            ui.label(text_01)
+
+                        # Button Last
+                        icon_last_col = "text-amber-400" if is_last_on else "text-white"
+                        text_last = f"Blinking Last ({blink_state['countdown']}s)" if is_last_on else "Blink Last (Corner)"
+                        with ui.button(on_click=lambda: blink_calibration_slot("last")).props("dense color=indigo text-xs text-white").tooltip("Blinks the highest-numbered HW slot in the enclosure to confirm boundary"):
+                            ui.icon("lightbulb", size="1.1rem").classes(f"{icon_last_col} mr-1")
+                            ui.label(text_last)
+
                         ui.button("Stop Blinking", icon="highlight_off", on_click=stop_all_blinking).props("dense flat color=red text-xs")
 
                         ui.separator().props("vertical").classes("mx-2 h-6")
@@ -663,16 +559,10 @@ def render_case_builder_view(
                             status_label.set_text(f"Blinking {s_name} ({pos})... {blink_state['countdown']}s")
                             if blink_state["countdown"] <= 0:
                                 chassis_engine.blink_slot(blink_state["active_slot"], False)
-                                if blink_state.get("active_btn"):
-                                    try:
-                                        prev_mode = blink_state.get("active_mode", "oob_ses")
-                                        blink_state["active_btn"].props(remove="color=amber-9")
-                                        blink_state["active_btn"].props(f"color={'slate' if prev_mode == 'oob_ses' else 'teal-7'}")
-                                    except Exception:
-                                        pass
                                 blink_state["active_slot"] = None
-                                blink_state["active_btn"] = None
+                                blink_state["calib_mode"] = None
                                 status_label.set_text("All LEDs Idle (Auto-Off Expired)")
+                                render_calibration_cluster.refresh()
 
                     ui.timer(1.0, tick_blink_timer)
 
@@ -703,7 +593,8 @@ def render_case_builder_view(
                                 ui.badge(f"{summary.moved_count} Moved | {summary.replaced_count} Replaced", color="amber-9").props("text-color=white text-xs")
 
                             def resolve_drift():
-                                ChassisDriftAuditor.apply_drift_resolution(chassis_engine.config, drift_state["live_slots"])
+                                if snapshot_state["snapshot"]:
+                                    TopologyMapper.apply_drift_resolution(chassis_engine.config, snapshot_state["snapshot"])
                                 chassis_engine.save_config()
                                 drift_state["summary"] = None
                                 render_drift_banner.refresh()
@@ -786,17 +677,15 @@ def render_case_builder_view(
 
             discovery_modal_body = ui.column().classes("w-full gap-3 my-2")
 
-            def render_discovery_modal():
+            def render_discovery_modal(rec_cfg: Optional[ChassisConfig], rec_msg: str):
                 discovery_modal_body.clear()
-                with discovery_modal_body:
-                    controllers: List[DiscoveredController] = detected_state["controllers"]
-                    all_live: List[DiscoveredHardwareSlot] = detected_state["all_live"]
-                    rec_msg: str = detected_state["rec_msg"]
+                snapshot: Optional[HardwareTopologySnapshot] = snapshot_state["snapshot"]
 
+                with discovery_modal_body:
                     ui.label("Detected Storage Controllers:").classes("font-bold text-xs text-slate-700")
                     with ui.row().classes("w-full gap-2 flex-wrap"):
-                        if controllers:
-                            for ctrl in controllers:
+                        if snapshot and snapshot.controllers:
+                            for ctrl in snapshot.controllers:
                                 bg_c = "bg-green-50 border-green-300" if ctrl.is_active else "bg-slate-100 border-slate-300"
                                 badge_c = "green-8" if ctrl.is_active else "slate"
                                 stat_txt = f"{ctrl.drive_count} Drives Active" if ctrl.is_active else "Standby / Empty (0 Drives)"
@@ -804,42 +693,42 @@ def render_case_builder_view(
                                     with ui.row().classes("justify-between items-center w-full"):
                                         ui.label(f"{ctrl.name}").classes("font-bold text-xs text-slate-800")
                                         ui.badge(stat_txt, color=badge_c).props("text-color=white text-[10px]")
-                                    enc_str = ", ".join(f"Enc {e}" for e in sorted(ctrl.enclosures)) if ctrl.enclosures else "Direct Breakout"
+                                    enc_str = ", ".join(f"Enc {e}" for e in sorted(ctrl.enclosure_ids)) if ctrl.enclosure_ids else "Direct Breakout"
                                     ui.label(f"Channels: {enc_str}").classes("text-[10px] text-slate-500 font-mono mt-1")
                         else:
                             ui.label("No discrete SAS/RAID controllers enumerated.").classes("text-xs text-slate-500 italic")
 
                     ui.separator().classes("my-1")
 
-                    ui.label(f"Discovered Physical Drive Slots ({len(all_live)} Total):").classes("font-bold text-xs text-slate-700")
-                    for s in all_live[:12]:
-                        method_tag = f"[{s.illumination_mode.value.upper()}]"
-                        addr_tag = f"<{s.address}>" if s.address else ""
-                        ui.label(f"• {s.bay_label} ({addr_tag}) in {s.compartment_name} -> {s.device_name or 'Empty'} (S/N: {s.serial or '—'}) {method_tag}").classes("text-xs font-mono text-slate-700")
-                    if len(all_live) > 12:
-                        ui.label(f"... and {len(all_live) - 12} more physical slots").classes("text-xs text-slate-400 italic")
+                    ui.label(f"Discovered Physical Drive Slots ({len(snapshot.drives) if snapshot else 0} Total):").classes("font-bold text-xs text-slate-700")
+                    if snapshot:
+                        for d in snapshot.drives[:12]:
+                            method_tag = f"[{d.illumination_mode.value.upper()}]"
+                            addr_tag = f"<{d.canonical_address}>" if d.canonical_address else ""
+                            ui.label(f"• {d.bay_label} ({addr_tag}) in {d.compartment_name} -> {d.name or 'Empty'} (S/N: {d.serial or '—'}) {method_tag}").classes("text-xs font-mono text-slate-700")
+                        if len(snapshot.drives) > 12:
+                            ui.label(f"... and {len(snapshot.drives) - 12} more physical slots").classes("text-xs text-slate-400 italic")
 
                     with ui.card().classes("w-full p-3 bg-indigo-50 border border-indigo-200 rounded mt-2"):
                         ui.label("Catalog Recommendation:").classes("font-bold text-xs text-indigo-950")
                         ui.label(rec_msg).classes("text-xs text-indigo-800 font-semibold")
 
-            with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2"):
-                ui.button("Cancel", on_click=auto_detect_dialog.close).props("flat dense")
+                with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2"):
+                    ui.button("Cancel", on_click=auto_detect_dialog.close).props("flat dense")
 
-                def adopt_recommended():
-                    rec_cfg: Optional[ChassisConfig] = detected_state["rec_cfg"]
-                    if rec_cfg:
-                        rec_cfg.name = chassis_engine.config.name or rec_cfg.name
-                        rec_cfg.rack_location = chassis_engine.config.rack_location
-                        chassis_engine.config = rec_cfg
-                        chassis_engine.save_config()
-                        auto_detect_dialog.close()
-                        ui.notify(f"Adopted {rec_cfg.model_name}!", type="positive")
-                        render_controllers_strip.refresh()
-                        render_calibration_cluster.refresh()
-                        render_editor.refresh()
+                    def adopt_recommended(cfg_to_adopt=rec_cfg):
+                        if cfg_to_adopt:
+                            cfg_to_adopt.name = chassis_engine.config.name or cfg_to_adopt.name
+                            cfg_to_adopt.rack_location = chassis_engine.config.rack_location
+                            chassis_engine.config = cfg_to_adopt
+                            chassis_engine.save_config()
+                            auto_detect_dialog.close()
+                            ui.notify(f"Adopted {cfg_to_adopt.model_name}!", type="positive")
+                            render_controllers_strip.refresh()
+                            render_calibration_cluster.refresh()
+                            render_editor.refresh()
 
-                ui.button("Adopt Recommended Preset", icon="done_all", on_click=adopt_recommended).props("dense color=primary text-xs")
+                    ui.button("Adopt Recommended Preset", icon="done_all", on_click=lambda: adopt_recommended(rec_cfg)).props("dense color=primary text-xs")
 
         # =========================================================
         # 7. USER-IN-THE-LOOP CALIBRATION WIZARD MODAL
@@ -911,8 +800,7 @@ def render_case_builder_view(
 
             def advance_to_stage(stage_name: str):
                 if calib_state["active_dev"]:
-                    chassis_engine.trigger_activity_strobe(calib_state["active_dev"], False)
-                    ChassisLocator.set_slot_led("", 0, False, calib_state["active_dev"])
+                    chassis_engine.blink_slot(calib_state["groups"][calib_state["current_idx"]]["rep_slot"], False)
 
                 calib_state["stage"] = stage_name
                 target_slot = calib_state["groups"][calib_state["current_idx"]]["rep_slot"]
@@ -921,7 +809,7 @@ def render_case_builder_view(
                     chassis_engine.blink_slot(target_slot, True)
                 elif stage_name == "inband":
                     clean = target_slot.device_path.replace("/dev/", "").strip()
-                    chassis_engine.trigger_activity_strobe(clean, True, duration=60)
+                    HardwareActuator.pulse_pin11_heartbeat(clean, True, duration=60)
 
                 render_calibration_step()
 
@@ -936,8 +824,7 @@ def render_case_builder_view(
                             s.illumination_mode = IlluminationMode(method_val)
 
                 if calib_state["active_dev"]:
-                    chassis_engine.trigger_activity_strobe(calib_state["active_dev"], False)
-                    ChassisLocator.set_slot_led("", 0, False, calib_state["active_dev"])
+                    chassis_engine.blink_slot(calib_state["groups"][calib_state["current_idx"]]["rep_slot"], False)
 
                 ui.notify(f"Group '{grp['name']}' calibrated as: {method_val.upper()}", type="positive")
                 calib_state["current_idx"] += 1
@@ -1000,9 +887,9 @@ def render_case_builder_view(
                 ui.button(icon="close", on_click=save_preset_dialog.close).props("flat dense round")
 
             preset_vendor_inp = ui.input(label="Vendor / Category", value="Custom").classes("w-full").props("dense outlined")
-            preset_model_inp = ui.input(label="Chassis Model Name", placeholder="e.g. My 36-Bay Storage Server").classes("w-full").props("dense outlined")
+            preset_model_inp = ui.input(label="Chassis Model Name", placeholder="e.g. My Storage Server").classes("w-full").props("dense outlined")
             preset_ff_inp = ui.select(options=["1U", "2U", "3U", "4U", "JBOD Shelf", "Custom"], value="4U", label="Form Factor").classes("w-full").props("dense outlined")
-            preset_id_inp = ui.input(label="Preset Identifier (Slug)", placeholder="e.g. my_custom_36bay").classes("w-full").props("dense outlined")
+            preset_id_inp = ui.input(label="Preset Identifier (Slug)", placeholder="e.g. my_custom_server").classes("w-full").props("dense outlined")
 
             with ui.row().classes("justify-end w-full gap-2 mt-2"):
                 ui.button("Cancel", on_click=save_preset_dialog.close).props("flat dense")
@@ -1068,7 +955,7 @@ def render_case_builder_view(
                 ui.button("Create Compartment", icon="add", on_click=do_add_comp).props("dense color=teal-8")
 
         # =========================================================
-        # 9. INTERACTIVE DRIVE ASSIGNMENT & PER-BAY BLINK EDITOR
+        # 9. INTERACTIVE DRIVE ASSIGNMENT & PER-BAY BLINK EDITOR (210px)
         # =========================================================
         editor_container = ui.column().classes("w-full gap-4")
 
@@ -1217,13 +1104,12 @@ def render_case_builder_view(
 
                                 ui.button("Hide Grid", icon="visibility_off", on_click=toggle_collapse).props("dense flat text-xs color=slate")
 
-                        # Render the physical grid with widened 210px columns (preventing text truncation)
+                        # Render the physical grid with widened 210px columns
                         with ui.column().classes("w-full overflow-x-auto pb-2"):
                             with ui.element("div").style(f"display: grid; grid-template-columns: repeat({comp.cols}, 210px); gap: 8px; justify-content: start; min-width: fit-content;"):
                                 for slot in comp.slots:
                                     with ui.card().classes("w-[210px] p-2 bg-slate-50 border border-slate-200 shadow-2xs rounded"):
                                         with ui.row().classes("justify-between items-center w-full mb-1"):
-                                            # W-20 input prevents 'Slot 00' and 'Bay 12' from cutting off
                                             ui.input(value=slot.slot_id).bind_value(slot, "slot_id").classes("w-20").props("dense outlined text-xs")
 
                                             mode_val = getattr(slot, "illumination_mode", comp.illumination_mode)
@@ -1310,7 +1196,7 @@ def render_case_builder_view(
                                             else:
                                                 ui.icon("block", size="1rem").classes("text-slate-300").tooltip("Blind caddy / internal bracket (No physical LED)")
 
-                                        # Canonical Hardware Address Badge (Fits without truncating 'Slot...')
+                                        # Canonical Hardware Address Badge
                                         if slot.address:
                                             ui.label(slot.address).classes("font-mono text-[9px] text-slate-500 truncate w-full").tooltip(f"Immutable Physical Address: {slot.address}")
                                         else:
@@ -1339,7 +1225,6 @@ def render_case_builder_view(
                                             matched_k = next((k for k in disk_options if k and serials_match(k, slot_selected)), "")
                                             slot_selected = matched_k if matched_k in disk_options else ""
 
-                                        # Dropdown accommodates full serial 'S/N: ZA1JNK90' inside 210px card
                                         ui.select(options=disk_options, value=slot_selected, label="Drive", on_change=lambda e, s=slot: assign_drive(e.value, s)).classes("w-full mt-1").props("dense outlined text-xs")
 
                                         # Device Node & Temperature Line
@@ -1359,21 +1244,22 @@ def render_case_builder_view(
                 ui.label("Live Layout Preview").classes("text-lg font-bold text-slate-800 mt-4")
                 ChassisRenderer.render_gui_chassis(cfg)
 
-        # Initial controller & layout probe on mount with loading spinner
+        # Initial controller & layout probe on mount with smooth non-blocking loading spinner
         async def initial_chassis_probe():
-            nonlocal controllers_inventory, unmapped_shelves_state
             is_scanning["active"] = True
             render_controllers_strip.refresh()
             render_editor.refresh()
+
+            # Non-blocking scan in worker thread
+            snapshot = await HardwareScanner.scan()
+            snapshot_state["snapshot"] = snapshot
 
             disks = await hal.get_disks()
             pools = await hal.get_zpools()
             chassis_engine.enrich_with_telemetry(disks, pools)
 
-            all_live, controllers = ChassisLocator.scan_all_hardware()
-
-            controllers_inventory = controllers
-            unmapped_shelves_state = check_for_unmapped_shelves(all_live, chassis_engine.config, controllers)
+            unmapped_shelves_state.clear()
+            unmapped_shelves_state.extend(TopologyMapper.detect_unmapped_shelves(chassis_engine.config, snapshot))
             is_scanning["active"] = False
 
             render_controllers_strip.refresh()

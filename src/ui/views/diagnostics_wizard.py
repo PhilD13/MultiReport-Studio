@@ -17,6 +17,7 @@ from src.process.test_runner import DeviceSafetyChecker, CommandBuilder
 from src.utils.system_dump import SystemDumpGenerator
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry
 from src.core.chassis.locator import ChassisLocator
+from src.core.chassis.actuator import HardwareActuator
 
 
 def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBackend, telemetry: TelemetryEngine):
@@ -145,15 +146,22 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         ui.label("Identify").classes("w-14 text-center")
 
                     for d in disks:
-                        offset = 0
+                        realloc_offset = 0
+                        to_offset = 0
                         if d.serial in config.custom_drives:
-                            offset = config.custom_drives[d.serial].reallocated_sectors_offset
+                            override_obj = config.custom_drives[d.serial]
+                            realloc_offset = override_obj.reallocated_sectors_offset
+                            to_offset = getattr(override_obj, "command_timeouts_offset", 0)
 
-                        net_realloc = max(0, d.reallocated_sectors - offset)
+                        net_realloc = max(0, d.reallocated_sectors - realloc_offset)
                         is_ack_realloc = (d.reallocated_sectors > 0 and net_realloc == 0)
 
+                        cmd_timeouts = getattr(d, "command_timeouts", 0)
+                        net_to = max(0, cmd_timeouts - to_offset)
+                        warn_to = getattr(g_hdd, "cmd_timeout_warn", 5) or 1
+
                         has_unack_defects = (net_realloc > 0 or d.current_pending_sectors > 0 or d.offline_uncorrectable > 0 or (d.media_errors or 0) > 0)
-                        has_warning = (is_ack_realloc or d.udma_crc_errors > 0 or d.temperature_c >= g_hdd.temp_warn)
+                        has_warning = (is_ack_realloc or d.udma_crc_errors > 0 or d.temperature_c >= g_hdd.temp_warn or net_to >= warn_to)
 
                         if has_unack_defects:
                             status_label, status_color = "FAILING", "negative"
@@ -176,7 +184,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             if is_ack_realloc:
                                 realloc_str, realloc_style = f"{d.reallocated_sectors} [Ack]", "text-amber-600 font-bold"
                             elif net_realloc > 0:
-                                realloc_str, realloc_style = f"{d.reallocated_sectors} (+{net_realloc})" if offset > 0 else str(d.reallocated_sectors), "text-red-600 font-bold"
+                                realloc_str, realloc_style = f"{d.reallocated_sectors} (+{net_realloc})" if realloc_offset > 0 else str(d.reallocated_sectors), "text-red-600 font-bold"
                             else:
                                 realloc_str, realloc_style = "0", "text-slate-500"
                             ui.label(realloc_str).classes(f"w-24 text-center {realloc_style}")
@@ -225,7 +233,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                         active_blink_dev["name"] = None if is_active else disk_name
                                         active_blink_dev["countdown"] = 0 if is_active else 30
                                         active_blink_dev["mode"] = "inband_pin11"
-                                        ok, msg = ChassisLocator.execute_activity_strobe(disk_name, not is_active, 30)
+                                        ok, msg = HardwareActuator.pulse_pin11_heartbeat(disk_name, not is_active, 30)
                                         ui.notify(f"{'Stopped' if is_active else 'Started'} Pin 11 pulse on /dev/{disk_name}", type="info" if not is_active else "positive")
 
                                     is_strobing = (active_blink_dev["name"] == d.name and active_blink_dev["mode"] == "inband_pin11")
@@ -246,7 +254,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     if active_blink_dev["countdown"] <= 0:
                         dev = active_blink_dev["name"]
                         if active_blink_dev["mode"] == "inband_pin11":
-                            ChassisLocator.execute_activity_strobe(dev, False)
+                            HardwareActuator.pulse_pin11_heartbeat(dev, False)
                         else:
                             ChassisLocator.set_slot_led("", 0, False, dev)
                         active_blink_dev["name"] = None

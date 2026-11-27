@@ -2,7 +2,8 @@
 src/ui/views/dashboard.py
 Main storage overview dashboard displaying ZFS pools, live visual chassis layout,
 physical bay inspection with 4-tier illumination actions (Locate, Strobe, Location Guide),
-and discovered devices.
+standardized button colors (Teal-7 -> Orange Amber-9, eliminating white-on-white text),
+and non-blocking initial loading spinner.
 """
 
 import asyncio
@@ -13,6 +14,7 @@ from src.core.smr import SMREngine
 from src.core.chassis import ChassisEngine, ChassisRenderer, BaySlot
 from src.core.chassis.models import IlluminationMode, SlotType
 from src.core.chassis.locator import serials_match
+from src.core.chassis.actuator import HardwareActuator
 
 
 def render_dashboard_view(
@@ -22,6 +24,7 @@ def render_dashboard_view(
 ):
     config = config_mgr.config
     bay_action_tracker = {"slot": None, "countdown": 0, "mode": None}
+    is_initial_loading = {"active": True}
 
     with ui.column().classes("w-full gap-4"):
 
@@ -46,6 +49,21 @@ def render_dashboard_view(
                         ui.badge(mode_text, color=badge_color).props("text-color=white text-sm")
 
         render_banner(config.system.simulator_mode)
+
+        # Loading Spinner for initial dashboard population
+        loading_banner = ui.column().classes("w-full")
+
+        @ui.refreshable
+        def render_loading():
+            loading_banner.clear()
+            if is_initial_loading["active"]:
+                with loading_banner:
+                    with ui.card().classes("w-full p-6 bg-slate-50 border border-slate-200 text-center"):
+                        with ui.row().classes("justify-center items-center gap-3 w-full py-2"):
+                            ui.spinner("dots", size="2rem", color="primary")
+                            ui.label("Loading storage pools and physical chassis telemetry...").classes("text-xs text-slate-600 font-semibold animate-pulse")
+
+        render_loading()
 
         # ZFS Storage Pools Overview
         ui.label("ZFS Storage Pools").classes("text-lg font-bold text-slate-800 mt-2")
@@ -86,19 +104,21 @@ def render_dashboard_view(
                             bay_action_tracker["countdown"] = duration
                             label_prefix = "Pulsing Heartbeat" if mode == IlluminationMode.INBAND_PIN11 else "Blinking Locate"
                             action_btn.set_text(f"{label_prefix} ({duration}s)... [Stop]")
-                            action_btn.props("color=amber-9")
+                            action_btn.props(remove="color=teal-7")
+                            action_btn.props("color=amber-9 text-color=white")
                             ui.notify(msg, type="info")
                         else:
                             bay_action_tracker["countdown"] = 0
                             btn_text = "Strobe Pin 11 Pulse (30s)" if mode == IlluminationMode.INBAND_PIN11 else "Blink Locate LED (60s)"
-                            btn_col = "teal-8" if mode == IlluminationMode.INBAND_PIN11 else "indigo"
+                            btn_icon = "flash_on" if mode == IlluminationMode.INBAND_PIN11 else "lightbulb"
                             action_btn.set_text(btn_text)
-                            action_btn.props(f"color={btn_col}")
+                            action_btn.props(remove="color=amber-9")
+                            action_btn.props(f"color=teal-7 text-color=white icon={btn_icon}")
                             ui.notify(f"Stopped on {active_s.slot_id}", type="positive")
                     else:
                         ui.notify(f"Hardware response: {msg}", type="warning")
 
-                action_btn = ui.button("Blink Locate LED (60s)", icon="lightbulb", on_click=toggle_bay_action).props("dense color=indigo text-xs")
+                action_btn = ui.button("Blink Locate LED (60s)", icon="lightbulb", on_click=toggle_bay_action).props("dense color=teal-7 text-color=white text-xs")
 
             def tick_bay_dialog_timer():
                 if bay_action_tracker["countdown"] > 0:
@@ -110,9 +130,10 @@ def render_dashboard_view(
                         if bay_action_tracker["slot"]:
                             chassis_engine.blink_slot(bay_action_tracker["slot"], False)
                         btn_text = "Strobe Pin 11 Pulse (30s)" if m == IlluminationMode.INBAND_PIN11 else "Blink Locate LED (60s)"
-                        btn_col = "teal-8" if m == IlluminationMode.INBAND_PIN11 else "indigo"
+                        btn_icon = "flash_on" if m == IlluminationMode.INBAND_PIN11 else "lightbulb"
                         action_btn.set_text(btn_text)
-                        action_btn.props(f"color={btn_col}")
+                        action_btn.props(remove="color=amber-9")
+                        action_btn.props(f"color=teal-7 text-color=white icon={btn_icon}")
 
             ui.timer(1.0, tick_bay_dialog_timer)
 
@@ -126,11 +147,11 @@ def render_dashboard_view(
             if mode == IlluminationMode.OOB_SES:
                 action_btn.set_visibility(True)
                 action_btn.set_text("Blink Locate LED (60s)")
-                action_btn.props("color=indigo icon=lightbulb")
+                action_btn.props("color=teal-7 text-color=white icon=lightbulb")
             elif mode == IlluminationMode.INBAND_PIN11:
                 action_btn.set_visibility(bool(bay.device_path))
                 action_btn.set_text("Strobe Pin 11 Pulse (30s)")
-                action_btn.props("color=teal-8 icon=flash_on")
+                action_btn.props("color=teal-7 text-color=white icon=flash_on")
             else:
                 action_btn.set_visibility(False)
 
@@ -197,6 +218,9 @@ def render_dashboard_view(
         async def load_telemetry():
             pools = await hal.get_zpools()
             disks = await hal.get_disks()
+
+            is_initial_loading["active"] = False
+            render_loading.refresh()
 
             # Pools
             zpool_container.clear()
