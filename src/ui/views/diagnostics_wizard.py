@@ -1,13 +1,16 @@
 """
 src/ui/views/diagnostics_wizard.py
 Disk diagnostics, thermal telemetry charts, protocol-aware failure triage matrix,
-standardized Identify column (Lightbulb for SES vs. Lightning Bolt for Pin 11 strobe),
-and ZFS fault isolation wizard.
+full-featured surface testing suite (LBA slamming, badblocks, SMART, NVMe self-test),
+serial-number-locked destructive safety verification, and universal OpenZFS pool maintenance.
 """
 
 import os
+import re
 import shutil
 import asyncio
+import logging
+from typing import Optional, List, Dict, Any, Tuple
 from nicegui import ui
 
 from src.config.manager import ConfigManager
@@ -16,8 +19,10 @@ from src.process.supervisor import supervisor, TaskState
 from src.process.test_runner import DeviceSafetyChecker, CommandBuilder
 from src.utils.system_dump import SystemDumpGenerator
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry
-from src.core.chassis.locator import ChassisLocator
+from src.core.chassis.locator import ChassisLocator, normalize_serial, serials_match
 from src.core.chassis.actuator import HardwareActuator
+
+logger = logging.getLogger("multireport.ui.diagnostics")
 
 
 def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBackend, telemetry: TelemetryEngine):
@@ -31,13 +36,16 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
         "safety_color": "slate",
         "mode": "Focused LBA Slamming (Force Sector Remap)",
         "lba_start": 0,
-        "lba_count": 8,
+        "lba_count": 64,
         "lba_loops": 10,
-        "badblocks_mode": "Non-Destructive Read Sweep (-sv)",
+        "badblocks_passes": 1,
         "smart_test_type": "short",
+        "nvme_test_type": "short",
     }
 
     active_blink_dev = {"name": None, "countdown": 0, "mode": "oob_ses"}
+    matrix_filter = {"show_all": False}
+    zpool_expanded_views: Dict[str, bool] = {}
 
     with ui.column().classes("w-full gap-4"):
 
@@ -111,13 +119,24 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
             ui.timer(3.0, update_chart)
 
         # =========================================================
-        # SECTION 2: SMART HEALTH URGENT FAILURE MATRIX
+        # SECTION 2: SMART HEALTH URGENT FAILURE MATRIX (SUSPECT FILTER)
         # =========================================================
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
-            with ui.row().classes("justify-between items-center w-full mb-3"):
+            with ui.row().classes("justify-between items-center w-full mb-3 flex-wrap gap-2"):
                 with ui.column():
                     ui.label("SMART Health Urgent Failure Matrix").classes("font-bold text-base text-slate-800")
-                    ui.label("Failure triage focusing on physical defects, TLER status, and caddy locate control").classes("text-xs text-slate-500")
+                    ui.label("Failure triage prioritizing hardware defects, timeouts, and identify beacons").classes("text-xs text-slate-500")
+
+                with ui.row().classes("items-center gap-4"):
+                    def on_toggle_filter(val):
+                        matrix_filter["show_all"] = val
+                        render_matrix.refresh()
+
+                    ui.checkbox(
+                        "Show all drives",
+                        value=matrix_filter["show_all"],
+                        on_change=lambda e: on_toggle_filter(e.value)
+                    ).props("dense text-xs").tooltip("Toggle to view all healthy drives or only suspect drives")
 
             matrix_container = ui.column().classes("w-full")
 
@@ -131,19 +150,9 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         ui.label("Polling disk hardware metrics...").classes("text-sm text-slate-500 italic p-3")
                         return
 
-                    # Table Header
-                    with ui.row().classes("w-full items-center justify-between bg-slate-100 p-2 font-bold text-xs text-slate-700 border-b"):
-                        ui.label("Device").classes("w-16")
-                        ui.label("Serial").classes("w-32")
-                        ui.label("Model").classes("flex-1 min-w-[140px]")
-                        ui.label("Proto").classes("w-14 text-center")
-                        ui.label("Temp").classes("w-14 text-center")
-                        ui.label("Realloc (05)").classes("w-24 text-center")
-                        ui.label("Pending (197)").classes("w-20 text-center")
-                        ui.label("UDMA (199)").classes("w-20 text-center")
-                        ui.label("TLER / Recovery").classes("w-32 text-center")
-                        ui.label("Status").classes("w-24 text-center")
-                        ui.label("Identify").classes("w-14 text-center")
+                    # Filter suspect drives
+                    suspect_drives: List[Tuple[DiskTelemetry, str, str, int, int, int]] = []
+                    healthy_count = 0
 
                     for d in disks:
                         realloc_offset = 0
@@ -160,8 +169,19 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         net_to = max(0, cmd_timeouts - to_offset)
                         warn_to = getattr(g_hdd, "cmd_timeout_warn", 5) or 1
 
-                        has_unack_defects = (net_realloc > 0 or d.current_pending_sectors > 0 or d.offline_uncorrectable > 0 or (d.media_errors or 0) > 0)
-                        has_warning = (is_ack_realloc or d.udma_crc_errors > 0 or d.temperature_c >= g_hdd.temp_warn or net_to >= warn_to)
+                        has_unack_defects = (
+                            net_realloc > 0 or
+                            d.current_pending_sectors > 0 or
+                            d.offline_uncorrectable > 0 or
+                            (d.media_errors or 0) > 0 or
+                            d.smart_status != "PASSED"
+                        )
+                        has_warning = (
+                            is_ack_realloc or
+                            d.udma_crc_errors > 0 or
+                            d.temperature_c >= g_hdd.temp_warn or
+                            net_to >= warn_to
+                        )
 
                         if has_unack_defects:
                             status_label, status_color = "FAILING", "negative"
@@ -169,7 +189,35 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             status_label, status_color = "ATTENTION", "warning"
                         else:
                             status_label, status_color = "HEALTHY", "positive"
+                            healthy_count += 1
 
+                        if matrix_filter["show_all"] or status_label != "HEALTHY":
+                            suspect_drives.append((d, status_label, status_color, net_realloc, realloc_offset, is_ack_realloc))
+
+                    if not suspect_drives and not matrix_filter["show_all"]:
+                        with ui.card().classes("w-full p-6 bg-green-50 border border-green-200 text-center"):
+                            with ui.row().classes("justify-center items-center gap-3 w-full text-green-900"):
+                                ui.icon("check_circle", size="2rem").classes("text-green-600")
+                                with ui.column().classes("gap-0 text-left"):
+                                    ui.label("All Monitored Drives Healthy").classes("font-bold text-sm")
+                                    ui.label(f"Zero defects, pending sectors, or alarms across all {len(disks)} drives.").classes("text-xs text-green-700")
+                        return
+
+                    # Table Header
+                    with ui.row().classes("w-full items-center justify-between bg-slate-100 p-2 font-bold text-xs text-slate-700 border-b"):
+                        ui.label("Device").classes("w-16")
+                        ui.label("Serial").classes("w-32")
+                        ui.label("Model").classes("flex-1 min-w-[140px]")
+                        ui.label("Proto").classes("w-14 text-center")
+                        ui.label("Temp").classes("w-14 text-center")
+                        ui.label("Realloc (05)").classes("w-24 text-center")
+                        ui.label("Pending (197)").classes("w-20 text-center")
+                        ui.label("UDMA (199)").classes("w-20 text-center")
+                        ui.label("TLER / Recovery").classes("w-32 text-center")
+                        ui.label("Status").classes("w-24 text-center")
+                        ui.label("Identify").classes("w-14 text-center")
+
+                    for (d, status_label, status_color, net_realloc, realloc_offset, is_ack_realloc) in suspect_drives:
                         is_sas = getattr(d, "interface_type", "") == "SAS"
 
                         with ui.row().classes("w-full items-center justify-between py-1.5 px-2 border-b border-slate-100 text-xs hover:bg-slate-50 transition-colors"):
@@ -262,20 +310,21 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
             ui.timer(1.0, tick_matrix_timer)
 
         # =========================================================
-        # SECTION 3: TESTING ENGINE & LBA SLAMMING SUITE
+        # SECTION 3: TESTING ENGINE & HARDWARE SURFACE SWEEPS
         # =========================================================
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
             with ui.row().classes("justify-between items-center w-full mb-3"):
                 with ui.column():
                     ui.label("Drive Surface Sweeps, LBA Slamming & Burn-In").classes("font-bold text-base text-slate-800")
-                    ui.label("Execute hardware remapping or burn-in with multi-tier safety locks").classes("text-xs text-slate-500")
+                    ui.label("Execute hardware remapping or burn-in with multi-tier ZFS partition protection").classes("text-xs text-slate-500")
 
                 safety_badge_ui = ui.badge("ANALYZING...", color="slate").props("text-sm text-color=white")
 
             with ui.row().classes("w-full gap-6 items-start flex-wrap lg:flex-nowrap"):
 
-                with ui.card().classes("w-full lg:w-96 p-4 bg-slate-50 border border-slate-200"):
-                    ui.label("1. Select Target Block Device").classes("font-bold text-sm text-slate-800 mb-2")
+                # Column 1: Target Drive Selection & Safety Inspection
+                with ui.card().classes("w-full lg:w-96 p-4 bg-slate-50 border border-slate-200 gap-3"):
+                    ui.label("1. Select Target Block Device").classes("font-bold text-sm text-slate-800")
 
                     async def on_disk_select(dev_path):
                         if not dev_path:
@@ -290,7 +339,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             test_state["safety_color"] = badge_color
                             safety_badge_ui.set_text(badge_text)
                             safety_badge_ui.props(f"color={badge_color}")
-                            update_destructive_controls()
+                            render_methodology_selector.refresh()
 
                     disk_select = ui.select(
                         options={},
@@ -313,116 +362,244 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     ui.timer(0.2, refresh_disk_options, once=True)
                     ui.timer(5.0, refresh_disk_options)
 
-                    ui.separator().classes("my-3")
-                    ui.label("Active Hardware Protection").classes("text-xs font-semibold text-slate-500 mb-1")
-                    lock_desc = ui.label("Analyzing block mounts...").classes("text-xs text-slate-600 italic")
+                    ui.separator()
+                    ui.label("Hardware Safety Verification").classes("text-xs font-bold text-slate-700")
+                    ui.label("Multi-tier check auditing GPT PartUUIDs, ZFS pool allocations, and OS mountpoints.").classes("text-[11px] text-slate-500 leading-tight")
 
-                with ui.card().classes("flex-1 p-4 bg-slate-50 border border-slate-200"):
-                    ui.label("2. Select Test Methodology").classes("font-bold text-sm text-slate-800 mb-2")
+                # Column 2: Test Methodology Parameters
+                with ui.card().classes("flex-1 p-4 bg-slate-50 border border-slate-200 gap-3"):
+                    ui.label("2. Select Test Methodology").classes("font-bold text-sm text-slate-800")
 
-                    mode_select = ui.select(
-                        options=[
-                            "Focused LBA Slamming (Force Sector Remap)",
-                            "Non-Destructive Surface Sweep (badblocks -sv)",
-                            "SMART Self-Test (smartctl)",
-                            "Destructive Multi-Pass Burn-In (badblocks -wsv)"
-                        ],
-                        value="Focused LBA Slamming (Force Sector Remap)"
-                    ).classes("w-full").props("outlined dense")
-
-                    params_container = ui.column().classes("w-full mt-3")
+                    methodology_container = ui.column().classes("w-full gap-2")
 
                     @ui.refreshable
-                    def render_params():
-                        params_container.clear()
-                        mode = mode_select.value
-                        test_state["mode"] = mode
+                    def render_methodology_selector():
+                        methodology_container.clear()
+                        target: Optional[DiskTelemetry] = test_state["selected_disk"]
+                        is_flash = target and (target.drive_type in ("SSD", "NVME") or "DOM" in target.model.upper())
+                        is_nvme = target and target.drive_type == "NVME"
 
-                        with params_container:
+                        # Methodology list adapts to storage media
+                        if is_flash:
+                            options = ["SMART Self-Test (smartctl)"]
+                            if is_nvme:
+                                options.append("NVMe Device Self-Test (nvme-cli)")
+                        else:
+                            options = [
+                                "Focused LBA Slamming (Force Sector Remap)",
+                                "Non-Destructive Surface Sweep (badblocks -sv)",
+                                "SMART Self-Test (smartctl)",
+                                "Destructive Multi-Pass Burn-In (badblocks -wsv)",
+                            ]
+
+                        if test_state["mode"] not in options:
+                            test_state["mode"] = options[0]
+
+                        with methodology_container:
+                            mode_select = ui.select(
+                                options=options,
+                                value=test_state["mode"],
+                                label="Diagnostic Method",
+                                on_change=lambda e: (test_state.update(mode=e.value), render_params.refresh())
+                            ).classes("w-full").props("outlined dense")
+
+                            params_container = ui.column().classes("w-full mt-2")
+
+                            @ui.refreshable
+                            def render_params():
+                                params_container.clear()
+                                mode = test_state["mode"]
+
+                                with params_container:
+                                    # LBA SLAMMING
+                                    if "LBA Slamming" in mode:
+                                        with ui.row().classes("w-full gap-3 items-center flex-wrap"):
+                                            ui.number("Target LBA", value=test_state["lba_start"], min=0).bind_value(
+                                                test_state, "lba_start"
+                                            ).classes("w-48").props("outlined dense text-xs")
+                                            ui.number("Block Count", value=test_state["lba_count"], min=1, max=2048).bind_value(
+                                                test_state, "lba_count"
+                                            ).classes("w-28").props("outlined dense text-xs")
+                                            ui.number("Iterations", value=test_state["lba_loops"], min=1, max=100).bind_value(
+                                                test_state, "lba_loops"
+                                            ).classes("w-28").props("outlined dense text-xs")
+
+                                            async def auto_detect_lba_action():
+                                                d = test_state["selected_disk"]
+                                                if not d:
+                                                    return
+                                                btn_detect_lba.props("loading")
+                                                lba = await asyncio.to_thread(CommandBuilder.extract_failing_lba, d.device_path)
+                                                btn_detect_lba.props(remove="loading")
+                                                if lba is not None:
+                                                    test_state["lba_start"] = lba
+                                                    test_state["lba_count"] = 64
+                                                    render_params.refresh()
+                                                    ui.notify(f"Found failing LBA {lba} from S.M.A.R.T. error logs!", type="positive")
+                                                else:
+                                                    ui.notify("No failing LBA found in SMART logs; enter target LBA manually.", type="info")
+
+                                            btn_detect_lba = ui.button(
+                                                "Auto-Detect Failing LBA",
+                                                icon="search",
+                                                on_click=auto_detect_lba_action,
+                                            ).props("dense flat color=indigo text-xs")
+
+                                        ui.label("Direct unbuffered IO reads force drive microcode to evaluate weak pending sectors.").classes("text-[11px] text-slate-500 italic mt-1")
+
+                                    # NON-DESTRUCTIVE BADBLOCKS
+                                    elif "Non-Destructive" in mode:
+                                        d = test_state["selected_disk"]
+                                        sz = d.capacity_bytes if d else 0
+                                        b_sz = "8192" if sz >= 16 * (1024**4) else "4096"
+                                        ui.label(f"Runs non-destructive surface read verification: badblocks -sv -b {b_sz} {d.device_path if d else ''}").classes("text-xs text-slate-700")
+
+                                    # SMART SELF-TEST
+                                    elif "SMART Self-Test" in mode:
+                                        with ui.row().classes("gap-4 items-center"):
+                                            ui.radio(
+                                                {"short": "Short Test (2 mins)", "long": "Extended / Long Test", "abort": "Abort Active Test"},
+                                                value=test_state["smart_test_type"]
+                                            ).bind_value(test_state, "smart_test_type").props("dense inline text-xs")
+
+                                    # NVME DEVICE SELF-TEST
+                                    elif "NVMe Device Self-Test" in mode:
+                                        with ui.row().classes("gap-4 items-center"):
+                                            ui.radio(
+                                                {"short": "Short Self-Test", "long": "Extended Self-Test", "abort": "Abort Test"},
+                                                value=test_state["nvme_test_type"]
+                                            ).bind_value(test_state, "nvme_test_type").props("dense inline text-xs")
+
+                                    # DESTRUCTIVE BURN-IN
+                                    elif "Destructive" in mode:
+                                        with ui.card().classes("w-full p-3 bg-red-50 border border-red-300 gap-1"):
+                                            ui.label("DANGER: IRREVERSIBLE DATA LOSS").classes("font-bold text-xs text-red-800")
+                                            ui.label("All partitions and data on this drive will be overwritten with 4-pass write test patterns.").classes("text-[11px] text-red-700")
+                                            with ui.row().classes("items-center gap-3 mt-1"):
+                                                ui.label("Passes:").classes("text-xs font-semibold text-red-900")
+                                                ui.select([1, 2, 4], value=test_state["badblocks_passes"]).bind_value(
+                                                    test_state, "badblocks_passes"
+                                                ).classes("w-20").props("dense outlined text-xs bg-white")
+
+                            render_params()
+
+                    render_methodology_selector()
+
+                    # Action Buttons Row
+                    with ui.row().classes("justify-between items-center w-full mt-4 border-t pt-3"):
+                        ui.button("Abort Active Task", icon="stop", on_click=lambda: supervisor.abort_task()).props("color=red dense text-xs")
+
+                        async def trigger_test():
+                            d = test_state["selected_disk"]
+                            if not d:
+                                ui.notify("No disk selected.", type="warning")
+                                return
+
+                            mode = test_state["mode"]
+
                             if "LBA Slamming" in mode:
-                                with ui.row().classes("w-full gap-4 items-center"):
-                                    ui.number("Target LBA", value=test_state["lba_start"], min=0).bind_value(
-                                        test_state, "lba_start"
-                                    ).classes("w-64").props("outlined dense")
-                                    ui.number("Count", value=test_state["lba_count"], min=1, max=2048).bind_value(
-                                        test_state, "lba_count"
-                                    ).classes("w-32").props("outlined dense")
-                                    ui.number("Loops", value=test_state["lba_loops"], min=1, max=100).bind_value(
-                                        test_state, "lba_loops"
-                                    ).classes("w-36").props("outlined dense")
-                                ui.label("Direct unbuffered IO reads force drive controllers to remap weak sectors.").classes("text-xs text-slate-500 italic mt-1")
+                                cmd = CommandBuilder.build_lba_slam_cmd(
+                                    d.device_path, test_state["lba_start"], test_state["lba_count"], test_state["lba_loops"]
+                                )
+                                await supervisor.run_task(f"LBA Slam ({d.name})", cmd, is_simulated=config.system.simulator_mode)
+                                ui.notify(f"Started LBA Slamming on /dev/{d.name}", type="positive")
 
                             elif "Non-Destructive" in mode:
-                                ui.label("Executes 'badblocks -sv -b 4096' across the entire disk surface.").classes("text-sm text-slate-700")
+                                cmd = CommandBuilder.build_badblocks_cmd(d.device_path, d.capacity_bytes, destructive=False)
+                                await supervisor.run_task(f"Badblocks Read Sweep ({d.name})", cmd, is_simulated=config.system.simulator_mode)
+                                ui.notify(f"Started Surface Sweep on /dev/{d.name}", type="positive")
 
                             elif "SMART Self-Test" in mode:
-                                with ui.row().classes("gap-4 items-center"):
-                                    ui.radio(["Short Test (2 mins)", "Extended / Long Test", "Abort Active Test"], value="Short Test (2 mins)").on_value_change(
-                                        lambda e: test_state.update(
-                                            smart_test_type="short" if "Short" in e.value else ("long" if "Long" in e.value else "abort")
-                                        )
-                                    ).props("dense")
+                                cmd = CommandBuilder.build_smartctl_test_cmd(d.device_path, test_state["smart_test_type"])
+                                await supervisor.run_task(f"SMART {test_state['smart_test_type'].upper()} ({d.name})", cmd, is_simulated=config.system.simulator_mode)
+                                ui.notify(f"Dispatched SMART {test_state['smart_test_type']} on /dev/{d.name}", type="positive")
+
+                            elif "NVMe Device Self-Test" in mode:
+                                cmd = CommandBuilder.build_nvme_test_cmd(d.device_path, test_state["nvme_test_type"])
+                                await supervisor.run_task(f"NVMe Self-Test ({d.name})", cmd, is_simulated=config.system.simulator_mode)
+                                ui.notify(f"Dispatched NVMe test on /dev/{d.name}", type="positive")
 
                             elif "Destructive" in mode:
-                                with ui.card().classes("w-full p-3 bg-red-50 border border-red-300"):
-                                    ui.label("DANGER: IRREVERSIBLE DATA LOSS").classes("font-bold text-sm text-red-800")
-                                    ui.label("All existing partitions and ZFS metadata will be overwritten.").classes("text-xs text-red-700")
+                                if not test_state["is_safe_destructive"]:
+                                    ui.notify("Cannot execute destructive test: Drive is locked or part of an active ZFS pool!", type="negative")
+                                    return
+                                confirm_dialog.open()
 
-                    mode_select.on_value_change(lambda: (render_params(), update_destructive_controls()))
-                    render_params()
+                        ui.button("Start Diagnostics Routine", icon="play_arrow", on_click=trigger_test).props("color=primary dense text-xs")
 
-                    with ui.row().classes("justify-end w-full gap-3 mt-4"):
-                        btn_abort = ui.button("Abort Active Test", icon="stop", on_click=lambda: supervisor.abort_task()).props("color=red dense")
-                        btn_start = ui.button("Start Diagnostics Routine", icon="play_arrow").props("color=primary dense")
+            # Destructive Wipe Serial Confirmation Modal
+            with ui.dialog() as confirm_dialog, ui.card().classes("w-[520px] p-6 gap-3 border-2 border-red-500 shadow-2xl"):
+                with ui.row().classes("items-center gap-2 text-red-700"):
+                    ui.icon("warning", size="1.8rem")
+                    ui.label("CONFIRM DESTRUCTIVE BURN-IN").classes("text-base font-bold")
 
-            with ui.dialog() as confirm_dialog, ui.card().classes("w-[500px] p-6 gap-4 border-2 border-red-500 shadow-2xl"):
-                ui.label("CONFIRM DESTRUCTIVE BURN-IN").classes("text-lg font-bold text-red-700")
-                ui.label("Type the EXACT SERIAL NUMBER of this drive to confirm:").classes("text-xs font-semibold text-slate-700")
-                serial_confirm_input = ui.input().classes("w-full").props("outlined dense")
+                ui.label(
+                    "This test will overwrite all data with 4-pass write patterns (0xaa, 0x55, 0xff, 0x00). "
+                    "Type the EXACT SERIAL NUMBER of this drive below to confirm:"
+                ).classes("text-xs text-slate-700 leading-relaxed")
 
-                with ui.row().classes("justify-end w-full gap-2 mt-4"):
+                target_sn = (test_state["selected_disk"].serial if test_state["selected_disk"] else "").strip()
+                ui.label(f"Target Drive Serial: {target_sn} (/dev/{test_state['selected_disk'].name if test_state['selected_disk'] else ''})").classes(
+                    "font-mono font-bold text-xs bg-slate-100 p-2 rounded w-full border"
+                )
+
+                serial_confirm_input = ui.input(placeholder="Enter serial number exactly...").classes("w-full").props("outlined dense text-xs")
+
+                with ui.row().classes("justify-end w-full gap-2 mt-3"):
                     ui.button("Cancel", on_click=confirm_dialog.close).props("flat dense")
-                    modal_execute_btn = ui.button("CONFIRM & DESTROY ALL DATA", color="red").props("dense disabled")
+
+                    async def execute_destructive_wipe():
+                        d = test_state["selected_disk"]
+                        if not d:
+                            return
+                        confirm_dialog.close()
+                        cmd = CommandBuilder.build_badblocks_cmd(
+                            d.device_path, d.capacity_bytes, destructive=True, passes=int(test_state["badblocks_passes"])
+                        )
+                        await supervisor.run_task(f"Destructive Burn-In ({d.name})", cmd, is_simulated=config.system.simulator_mode)
+                        ui.notify(f"Initiated Destructive Wipe on /dev/{d.name}", type="negative")
+
+                    modal_execute_btn = ui.button("CONFIRM & DESTROY ALL DATA", color="red", on_click=execute_destructive_wipe).props("dense disabled text-xs")
                     serial_confirm_input.on_value_change(
                         lambda e: modal_execute_btn.set_enabled(
-                            bool(test_state["selected_disk"] and (e.value or "").strip() == test_state["selected_disk"].serial.strip())
+                            bool(test_state["selected_disk"] and (e.value or "").strip().upper() == test_state["selected_disk"].serial.strip().upper())
                         )
                     )
 
-            def update_destructive_controls():
-                is_destructive = "Destructive" in mode_select.value
-                is_safe = test_state["is_safe_destructive"]
-                btn_start.set_enabled(not is_destructive or is_safe)
+            # Live Diagnostics Routine Execution Output
+            ui.separator().classes("my-2")
+            with ui.row().classes("justify-between items-center w-full"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.icon("terminal", size="1.2rem").classes("text-slate-700")
+                    ui.label("Live Diagnostic Routine Execution Output").classes("text-xs font-bold text-slate-700")
 
-            async def trigger_test():
-                disk = test_state["selected_disk"]
-                if not disk:
-                    ui.notify("No disk selected.", type="warning")
-                    return
+                progress_label = ui.label("Progress: 0%").classes("font-mono text-xs font-semibold text-slate-600")
 
-                mode = mode_select.value
-                if "LBA Slamming" in mode:
-                    cmd = CommandBuilder.build_lba_slam_cmd(disk.device_path, test_state["lba_start"], test_state["lba_count"], test_state["lba_loops"])
-                    await supervisor.run_task(f"LBA Slam ({disk.name})", cmd, is_simulated=config.system.simulator_mode)
-                    ui.notify(f"Started LBA Slamming on /dev/{disk.name}", type="positive")
-
-            btn_start.on_click(trigger_test)
-
-            ui.separator().classes("my-3")
-            ui.label("Live Diagnostic Routine Execution Output").classes("text-xs font-bold text-slate-600 mb-1")
-            test_log_view = ui.log(max_lines=1000).classes("w-full h-72 bg-slate-950 text-emerald-400 font-mono text-xs p-3 rounded border border-slate-800")
+            test_log_view = ui.log(max_lines=2000).classes(
+                "w-full h-72 bg-slate-950 text-emerald-400 font-mono text-xs p-3 rounded border border-slate-800 shadow-inner"
+            )
             supervisor.register_listener(test_log_view.push)
 
+            # Populate log buffer on mount
+            for line in supervisor.log_buffer:
+                test_log_view.push(line)
+
+            def tick_supervisor_progress():
+                if supervisor.current_progress:
+                    progress_label.set_text(f"Progress: {supervisor.current_progress}")
+
+            ui.timer(1.0, tick_supervisor_progress)
+
         # =========================================================
-        # SECTION 4: INTERACTIVE ZFS HEALTH & FAULT ISOLATION WIZARD
+        # SECTION 4: UNIVERSAL OPENZFS POOL MAINTENANCE WIZARD
         # =========================================================
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
-            with ui.row().classes("justify-between items-center w-full mb-2"):
+            with ui.row().classes("justify-between items-center w-full mb-3"):
                 with ui.column():
                     ui.label("ZFS Pool Health & Fault Isolation Wizard").classes("font-bold text-base text-slate-800")
-                    ui.label("Intelligent diagnostics distinguishing cable/RAM faults from disk failures").classes("text-xs text-slate-500")
+                    ui.label("Universal OpenZFS maintenance: live scrub telemetry, pause/resume, and checksum fault clearing").classes("text-xs text-slate-500")
 
-            zfs_wizard_container = ui.column().classes("w-full")
+            zfs_wizard_container = ui.column().classes("w-full gap-3")
 
             @ui.refreshable
             async def render_zfs_wizard():
@@ -438,19 +615,81 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         is_healthy = p.health == "ONLINE" and (p.read_errors == 0 and p.write_errors == 0 and p.checksum_errors == 0)
                         card_theme = "bg-red-50 border-red-300" if not is_healthy else "bg-slate-50 border-slate-200"
 
-                        with ui.card().classes(f"w-full p-4 {card_theme} border mb-2"):
-                            with ui.row().classes("justify-between items-center w-full"):
-                                ui.label(f"Pool: {p.name} [{p.health}]").classes("font-bold text-base text-slate-800")
-                                ui.label(f"Capacity: {p.used_human} / {p.size_human} ({p.used_percent}%)").classes("text-sm text-slate-600 font-medium")
+                        with ui.card().classes(f"w-full p-4 {card_theme} border shadow-2xs gap-2"):
+                            with ui.row().classes("justify-between items-center w-full flex-wrap gap-2"):
+                                with ui.row().classes("items-center gap-2"):
+                                    ui.icon("dns", size="1.3rem").classes("text-blue-700")
+                                    ui.label(f"Pool: {p.name}").classes("font-bold text-base text-slate-800")
+                                    ui.badge(p.health, color="positive" if p.health == "ONLINE" else "negative").props("text-color=white text-xs")
 
-                            with ui.row().classes("justify-end w-full gap-2 mt-3"):
-                                async def trigger_scrub(pool_name=p.name):
-                                    proc = await asyncio.create_subprocess_exec("zpool", "scrub", pool_name)
-                                    await proc.wait()
-                                    ui.notify(f"Initiated pool scrub on '{pool_name}'", type="info")
+                                ui.label(f"Allocated: {p.used_human} / {p.size_human} ({p.used_percent}%) | Frag: {p.frag_percent}%").classes(
+                                    "text-xs text-slate-600 font-semibold font-mono"
+                                )
+
+                            # Error Counters Line
+                            with ui.row().classes("w-full gap-4 text-xs font-mono text-slate-600 mt-1"):
+                                ui.label(f"Read Errors: {p.read_errors}").classes("font-bold text-red-700" if p.read_errors > 0 else "")
+                                ui.label(f"Write Errors: {p.write_errors}").classes("font-bold text-red-700" if p.write_errors > 0 else "")
+                                ui.label(f"Checksum Errors: {p.checksum_errors}").classes("font-bold text-red-700" if p.checksum_errors > 0 else "")
+                                ui.label(f"Last Scrub Age: {p.last_scrub_age_days}d ago")
+
+                            # Action Buttons Row (Universal OpenZFS CLI)
+                            with ui.row().classes("justify-between items-center w-full mt-2 border-t pt-2 flex-wrap gap-2"):
+                                async def toggle_vdev_tree(p_name=p.name):
+                                    zpool_expanded_views[p_name] = not zpool_expanded_views.get(p_name, False)
                                     render_zfs_wizard.refresh()
 
-                                ui.button("Initiate Pool Scrub", icon="cleaning_services", on_click=trigger_scrub).props("dense flat color=primary text-xs")
+                                is_expanded = zpool_expanded_views.get(p.name, False)
+                                ui.button(
+                                    "Hide Vdev Topology" if is_expanded else "View Vdev Topology",
+                                    icon="account_tree",
+                                    on_click=lambda _, name=p.name: toggle_vdev_tree(name),
+                                ).props("dense flat color=slate text-xs")
+
+                                with ui.row().classes("gap-2 items-center"):
+                                    # Clear Error Counters
+                                    async def clear_pool_errors(p_name=p.name):
+                                        proc = await asyncio.create_subprocess_exec("zpool", "clear", p_name)
+                                        await proc.wait()
+                                        ui.notify(f"Cleared transient I/O and checksum error counters for pool '{p_name}'", type="positive")
+                                        render_zfs_wizard.refresh()
+
+                                    ui.button("Clear Errors", icon="restart_alt", on_click=lambda _, name=p.name: clear_pool_errors(name)).props(
+                                        "dense flat color=teal text-xs"
+                                    ).tooltip("Executes 'zpool clear' to reset transient checksum counters after cable replacement")
+
+                                    # Start Scrub
+                                    async def start_scrub(p_name=p.name):
+                                        proc = await asyncio.create_subprocess_exec("zpool", "scrub", p_name)
+                                        await proc.wait()
+                                        ui.notify(f"Initiated pool scrub on '{p_name}'", type="info")
+                                        render_zfs_wizard.refresh()
+
+                                    # Stop / Pause Scrub
+                                    async def stop_scrub(p_name=p.name):
+                                        proc = await asyncio.create_subprocess_exec("zpool", "scrub", "-s", p_name)
+                                        await proc.wait()
+                                        ui.notify(f"Stopped active scrub on '{p_name}'", type="warning")
+                                        render_zfs_wizard.refresh()
+
+                                    ui.button("Start Scrub", icon="play_arrow", on_click=lambda _, name=p.name: start_scrub(name)).props(
+                                        "dense color=primary text-xs"
+                                    )
+                                    ui.button("Stop Scrub", icon="stop", on_click=lambda _, name=p.name: stop_scrub(name)).props(
+                                        "dense flat color=red text-xs"
+                                    )
+
+                            # Collapsible Vdev Topology View
+                            if is_expanded:
+                                with ui.column().classes("w-full mt-2"):
+                                    proc_v = await asyncio.create_subprocess_exec(
+                                        "zpool", "status", p.name,
+                                        stdout=asyncio.subprocess.PIPE,
+                                        stderr=asyncio.subprocess.PIPE
+                                    )
+                                    out_v, _ = await proc_v.communicate()
+                                    vdev_text = out_v.decode("utf-8", errors="replace")
+                                    ui.html(f'<pre style="background: #0f172a; color: #38bdf8; padding: 10px; border-radius: 6px; font-size: 10px; font-family: monospace; overflow-x: auto;">{vdev_text}</pre>')
 
             ui.timer(0.2, render_zfs_wizard, once=True)
 
