@@ -165,7 +165,7 @@ def main_page():
 
 if __name__ in {"__main__", "__mp_main__"}:
     ui.run(
-        title="Multi-Report Storage Manager",
+        title="MultiReport Studio",
         host="0.0.0.0",
         port=8080,
         reload=False,

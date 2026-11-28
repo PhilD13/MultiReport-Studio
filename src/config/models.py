@@ -1,7 +1,7 @@
 """
 src/config/models.py
 Pydantic data models for configuration schemas, thresholds, notifications,
-and per-drive defect/timeout baseline overrides.
+system logging policies, and per-drive defect/timeout baseline overrides.
 """
 
 from typing import Dict, List, Optional
@@ -12,7 +12,9 @@ class SystemConfig(BaseModel):
     simulator_mode: bool = False
     log_level: str = "INFO"
     telemetry_poll_interval_seconds: int = 3
+    skip_standby_polling: bool = True
     report_output_directory: str = "/reports"
+    report_retention_count: int = 60     # 0 = Keep All, otherwise prune older reports
     lock_file_path: str = "/tmp/multi_report.lock"
     host_display_name: str = "TrueNAS"
     theme: str = "light"

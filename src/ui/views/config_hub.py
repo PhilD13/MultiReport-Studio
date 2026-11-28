@@ -1,7 +1,8 @@
 """
 src/ui/views/config_hub.py
 Unified Configuration Hub with slimmed, space-efficient sidebar navigation (w-64),
-consolidated Server & Email setup, and streamlined Quick-Start.
+dedicated System & Diagnostics management, consolidated Server & Email setup,
+and streamlined Quick-Start.
 """
 
 import socket
@@ -14,6 +15,7 @@ from src.process.scheduler import AutomatedScheduler
 from src.core.chassis import ChassisEngine
 from src.utils.notifications import EmailNotifier
 
+from src.ui.views.config_system import render_system_settings_view
 from src.ui.views.config_zpool import render_zpool_config_view
 from src.ui.views.config_global_drives import render_global_drives_view
 from src.ui.views.config_custom_drives import render_custom_drives_view
@@ -39,7 +41,8 @@ def render_config_hub_view(
 
     nav_items = [
         ("wizard", "🚀 Quick-Start Setup", "Initial server configuration"),
-        ("server", "🖥️ Server & Email Setup", "Identity, TrueNAS mail & SMTP"),
+        ("server", "🖥️ Server Identity & Email", "Host naming, SMTP & OAuth credentials"),
+        ("system", "⚙️ System & Diagnostics", "Log levels, debug mode, polling & retention"),
         ("chassis", "🗄️ Chassis & Bay Layout", "Physical backplanes & bays"),
         ("zpool", "🏊 Zpool / ZFS Thresholds", "Pool capacity & scrub alarms"),
         ("drives", "💽 Global Drive Thresholds", "HDD, SSD, NVMe & TLER limits"),
@@ -112,6 +115,8 @@ def render_config_hub_view(
                     render_quickstart_wizard(config_mgr, chassis_engine, active_nav, render_sidebar, render_canvas)
                 elif section == "server":
                     render_server_setup(config_mgr, chassis_engine)
+                elif section == "system":
+                    render_system_settings_view(config_mgr)
                 elif section == "chassis":
                     render_case_builder_view(config_mgr, hal, chassis_engine)
                 elif section == "zpool":

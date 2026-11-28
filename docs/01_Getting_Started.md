@@ -1,6 +1,6 @@
-# Getting Started with Multi-Report GUI
+# Getting Started with MultiReport Studio
 
-Welcome to **Multi-Report GUI**, a lightweight, high-performance web appliance and hardware diagnostic suite engineered for TrueNAS SCALE storage systems.
+Welcome to **MultiReport Studio**, a lightweight, high-performance web appliance and hardware diagnostic suite engineered for TrueNAS SCALE storage systems.
 
 ## Key Features
 - **Pure-Python Native Reporting**: Generates comprehensive ZFS and S.M.A.R.T. status reports in **~9 seconds** with zero shell dependencies.
