@@ -113,13 +113,16 @@ class ConfigManager:
             return self.config
 
     def save(self) -> bool:
-        """Atomically saves user configuration to config/user/master_config.json."""
+        """Atomically saves user configuration to config/user/master_config.json with fallback move."""
         try:
             USER_FILE.parent.mkdir(parents=True, exist_ok=True)
             temp_json = USER_FILE.with_suffix(".tmp")
             with open(temp_json, "w", encoding="utf-8") as f:
                 f.write(self.config.model_dump_json(indent=2))
-            temp_json.replace(USER_FILE)
+            try:
+                temp_json.replace(USER_FILE)
+            except OSError:
+                shutil.move(str(temp_json), str(USER_FILE))
             logger.info(f"Saved master configuration to {USER_FILE}")
             return True
         except Exception as e:

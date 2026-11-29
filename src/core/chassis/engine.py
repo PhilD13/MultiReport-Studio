@@ -2,7 +2,8 @@
 src/core/chassis/engine.py
 Manages chassis layout persistence, telemetry enrichment, caddy LED control,
 distinctive in-band Pin 11 activity strobing, and geometric grid transforms.
-Includes real-time hardware WWN power-state auditing for external expansion shelves.
+Includes real-time hardware WWN power-state auditing for external expansion shelves
+and support for acknowledged baselines across reallocated, pending, uncorrectable, and UDMA CRC defects.
 """
 
 import os
@@ -274,7 +275,8 @@ class ChassisEngine:
     ):
         """
         Enriches chassis slots with live disk health, temperature, and pool data.
-        Performs continuous real-time hardware auditing of external expansion shelf power states.
+        Performs continuous real-time hardware auditing of external expansion shelf power states
+        and computes net defect counts against acknowledged per-drive baseline offsets.
         """
         disk_by_serial: Dict[str, DiskTelemetry] = {}
         for d in disks:
@@ -366,22 +368,50 @@ class ChassisEngine:
 
                     slot.has_led = (slot.illumination_mode != IlluminationMode.NONE)
 
-                    offset = 0
+                    # Extract comprehensive defect baseline offsets
+                    offset_realloc = 0
+                    offset_pending = 0
+                    offset_unc = 0
+                    offset_udma = 0
+                    offset_to = 0
                     if custom_drives and matched.serial in custom_drives:
                         override_obj = custom_drives[matched.serial]
-                        offset = getattr(override_obj, "reallocated_sectors_offset", 0)
+                        offset_realloc = getattr(override_obj, "reallocated_sectors_offset", 0)
+                        offset_pending = getattr(override_obj, "pending_sectors_offset", 0)
+                        offset_unc = getattr(override_obj, "offline_unc_offset", 0)
+                        offset_udma = getattr(override_obj, "udma_crc_offset", 0)
+                        offset_to = getattr(override_obj, "command_timeouts_offset", 0)
 
-                    net_realloc = max(0, matched.reallocated_sectors - offset)
+                    net_realloc = max(0, matched.reallocated_sectors - offset_realloc)
                     is_ack_realloc = (matched.reallocated_sectors > 0 and net_realloc == 0)
+
+                    net_pending = max(0, matched.current_pending_sectors - offset_pending)
+                    is_ack_pending = (matched.current_pending_sectors > 0 and net_pending == 0)
+
+                    net_unc = max(0, matched.offline_uncorrectable - offset_unc)
+                    is_ack_unc = (matched.offline_uncorrectable > 0 and net_unc == 0)
+
+                    net_udma = max(0, matched.udma_crc_errors - offset_udma)
+                    is_ack_udma = (matched.udma_crc_errors > 0 and net_udma == 0)
+
+                    net_to = max(0, getattr(matched, "command_timeouts", 0) - offset_to)
+                    is_ack_to = (getattr(matched, "command_timeouts", 0) > 0 and net_to == 0)
+
+                    is_ack_any = is_ack_realloc or is_ack_pending or is_ack_unc or is_ack_udma or is_ack_to
+
+                    crit_udma = 10
+                    crit_to = 10
 
                     if (
                         net_realloc > 0
-                        or matched.current_pending_sectors > 0
-                        or matched.offline_uncorrectable > 0
+                        or net_pending > 0
+                        or net_unc > 0
+                        or net_udma >= crit_udma
+                        or net_to >= crit_to
                         or (matched.media_errors or 0) > 0
                     ):
                         slot.led_color = "red"
-                    elif is_ack_realloc or matched.udma_crc_errors > 0 or (matched.temperature_c >= 45):
+                    elif is_ack_any or net_udma > 0 or net_to > 0 or (matched.temperature_c >= 45):
                         slot.led_color = "amber"
                     else:
                         slot.led_color = "green"

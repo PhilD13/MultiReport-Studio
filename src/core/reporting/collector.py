@@ -297,9 +297,16 @@ class ReportDataCollector:
 
             realloc_offset = 0
             to_offset = 0
+            pending_offset = 0
+            unc_offset = 0
+            udma_offset = 0
             if d.serial in config.custom_drives:
-                realloc_offset = config.custom_drives[d.serial].reallocated_sectors_offset
-                to_offset = getattr(config.custom_drives[d.serial], "command_timeouts_offset", 0)
+                override_obj = config.custom_drives[d.serial]
+                realloc_offset = getattr(override_obj, "reallocated_sectors_offset", 0)
+                to_offset = getattr(override_obj, "command_timeouts_offset", 0)
+                pending_offset = getattr(override_obj, "pending_sectors_offset", 0)
+                unc_offset = getattr(override_obj, "offline_unc_offset", 0)
+                udma_offset = getattr(override_obj, "udma_crc_offset", 0)
 
             smart_alert = AlertLevel.OK if d.smart_status == "PASSED" else AlertLevel.CRIT
 
@@ -311,9 +318,9 @@ class ReportDataCollector:
                 temp_metric = self.evaluator.evaluate_hdd_temp(d.temperature_c)
 
             realloc_m = self.evaluator.evaluate_reallocated_sectors(d.reallocated_sectors, realloc_offset)
-            pending_m = self.evaluator.evaluate_pending_sectors(d.current_pending_sectors)
-            uncorr_m = self.evaluator.evaluate_uncorrectable(d.offline_uncorrectable)
-            udma_m = self.evaluator.evaluate_udma_crc(d.udma_crc_errors)
+            pending_m = self.evaluator.evaluate_pending_sectors(d.current_pending_sectors, pending_offset)
+            uncorr_m = self.evaluator.evaluate_uncorrectable(d.offline_uncorrectable, unc_offset)
+            udma_m = self.evaluator.evaluate_udma_crc(d.udma_crc_errors, udma_offset)
             wear_m = self.evaluator.evaluate_wear_level(d.wear_level_remaining)
             tler_m = self.evaluator.evaluate_tler(getattr(d, "tler_status", "N/A"), getattr(d, "is_standby", False))
             test_age_m = self.evaluator.eval_threshold(d.last_test_age_days, 3, 7)
@@ -383,10 +390,10 @@ class ReportDataCollector:
 
             has_issues = (
                 drive_item.smart_status.status != AlertLevel.OK or
-                drive_item.realloc_sectors.status != AlertLevel.OK or
-                drive_item.pending_sectors.status != AlertLevel.OK or
-                drive_item.uncorrectable.status != AlertLevel.OK or
-                drive_item.udma_crc.status != AlertLevel.OK or
+                drive_item.realloc_sectors.status not in (AlertLevel.OK, AlertLevel.OVERRIDE) or
+                drive_item.pending_sectors.status not in (AlertLevel.OK, AlertLevel.OVERRIDE) or
+                drive_item.uncorrectable.status not in (AlertLevel.OK, AlertLevel.OVERRIDE) or
+                drive_item.udma_crc.status not in (AlertLevel.OK, AlertLevel.OVERRIDE) or
                 drive_item.temp.status != AlertLevel.OK or
                 is_smr
             )

@@ -1,7 +1,8 @@
 """
 src/core/reporting/evaluator.py
 Evaluates raw hardware metrics against MasterConfig thresholds,
-supports per-drive offsets for reallocated sectors and command timeouts,
+supports per-drive offsets for reallocated sectors, command timeouts,
+pending sectors, offline uncorrectables, and UDMA CRC error counts,
 and generates exception micro-badges.
 """
 
@@ -115,20 +116,53 @@ class ThresholdEvaluator:
         display = f"{val} (+{net_increase})" if offset > 0 else str(val)
         return MetricValue.create(val=net_increase, display=display, status=status)
 
-    def evaluate_pending_sectors(self, val: int) -> MetricValue:
+    def evaluate_pending_sectors(self, val: int, offset: int = 0) -> MetricValue:
+        """Evaluates Current Pending Sectors (197) against setpoints and per-drive baseline offset."""
         g = self.config.global_drive_settings.hdd
-        status = self.eval_threshold(val, g.pending_sect_warn or 1, g.pending_sect_crit or 10)
-        return MetricValue.create(val=val, display=str(val), status=status)
+        net_increase = max(0, val - offset)
 
-    def evaluate_uncorrectable(self, val: int) -> MetricValue:
-        g = self.config.global_drive_settings.hdd
-        status = self.eval_threshold(val, g.offline_unc_warn or 1, g.offline_unc_crit or 10)
-        return MetricValue.create(val=val, display=str(val), status=status)
+        if val == 0:
+            return MetricValue.create(val=0, display="0", status=AlertLevel.OK)
 
-    def evaluate_udma_crc(self, val: int) -> MetricValue:
+        if offset >= val:
+            display = f"{val} [Ack]"
+            return MetricValue.create(val=0, display=display, status=AlertLevel.OVERRIDE)
+
+        status = self.eval_threshold(net_increase, g.pending_sect_warn or 1, g.pending_sect_crit or 10)
+        display = f"{val} (+{net_increase})" if offset > 0 else str(val)
+        return MetricValue.create(val=net_increase, display=display, status=status)
+
+    def evaluate_uncorrectable(self, val: int, offset: int = 0) -> MetricValue:
+        """Evaluates Offline Uncorrectable Sectors (198) against setpoints and per-drive offset."""
         g = self.config.global_drive_settings.hdd
-        status = self.eval_threshold(val, g.udma_crc_warn or 1, g.udma_crc_crit or 10)
-        return MetricValue.create(val=val, display=str(val), status=status)
+        net_increase = max(0, val - offset)
+
+        if val == 0:
+            return MetricValue.create(val=0, display="0", status=AlertLevel.OK)
+
+        if offset >= val:
+            display = f"{val} [Ack]"
+            return MetricValue.create(val=0, display=display, status=AlertLevel.OVERRIDE)
+
+        status = self.eval_threshold(net_increase, g.offline_unc_warn or 1, g.offline_unc_crit or 10)
+        display = f"{val} (+{net_increase})" if offset > 0 else str(val)
+        return MetricValue.create(val=net_increase, display=display, status=status)
+
+    def evaluate_udma_crc(self, val: int, offset: int = 0) -> MetricValue:
+        """Evaluates UltraDMA CRC Errors (199) against setpoints and historical cable offset."""
+        g = self.config.global_drive_settings.hdd
+        net_increase = max(0, val - offset)
+
+        if val == 0:
+            return MetricValue.create(val=0, display="0", status=AlertLevel.OK)
+
+        if offset >= val:
+            display = f"{val} [Ack]"
+            return MetricValue.create(val=0, display=display, status=AlertLevel.OVERRIDE)
+
+        status = self.eval_threshold(net_increase, g.udma_crc_warn or 1, g.udma_crc_crit or 10)
+        display = f"{val} (+{net_increase})" if offset > 0 else str(val)
+        return MetricValue.create(val=net_increase, display=display, status=status)
 
     def evaluate_wear_level(self, remaining_pct: Optional[int]) -> MetricValue:
         if remaining_pct is None:
@@ -162,6 +196,8 @@ class ThresholdEvaluator:
         """Constructs exception-driven micro-badges for dynamic inline pill rendering."""
         badges: List[MicroBadge] = []
 
+        override_obj = custom_drives.get(disk.serial) if custom_drives else None
+
         # 1. SMR Hazard Warning
         if is_smr:
             badges.append(MicroBadge(text="SMR RISK", severity="crit", tooltip="Shingled Magnetic Recording drive in ZFS pool (Resilver hazard)"))
@@ -183,33 +219,56 @@ class ThresholdEvaluator:
 
         # 5. Command Timeout Alert (Attribute 188) with Threshold & Offset Evaluation
         cmd_timeouts = getattr(disk, "command_timeouts", 0)
-        to_offset = 0
-        if custom_drives and disk.serial in custom_drives:
-            override_obj = custom_drives[disk.serial]
-            to_offset = getattr(override_obj, "command_timeouts_offset", 0)
-
+        to_offset = getattr(override_obj, "command_timeouts_offset", 0) if override_obj else 0
         net_timeouts = max(0, cmd_timeouts - to_offset)
-        warn_limit = getattr(self.config.global_drive_settings.hdd, "cmd_timeout_warn", 5) or 1
-        crit_limit = getattr(self.config.global_drive_settings.hdd, "cmd_timeout_crit", 10) or 5
+        warn_to = getattr(self.config.global_drive_settings.hdd, "cmd_timeout_warn", 5) or 1
+        crit_to = getattr(self.config.global_drive_settings.hdd, "cmd_timeout_crit", 10) or 5
 
         if cmd_timeouts > 0 and to_offset >= cmd_timeouts:
-            # Baseline acknowledged: suppress warning badge
             pass
-        elif net_timeouts >= warn_limit:
-            sev = "crit" if net_timeouts >= crit_limit else "warn"
+        elif net_timeouts >= warn_to:
+            sev = "crit" if net_timeouts >= crit_to else "warn"
             txt = f"Timeouts: {cmd_timeouts} (+{net_timeouts})" if to_offset > 0 else f"Timeouts: {cmd_timeouts}"
-            badges.append(MicroBadge(text=txt, severity=sev, tooltip=f"Command timeout events ({net_timeouts} net) exceed warning setpoint ({warn_limit})"))
+            badges.append(MicroBadge(text=txt, severity=sev, tooltip=f"Command timeout events ({net_timeouts} net) exceed warning setpoint ({warn_to})"))
 
-        # 6. SAS PHY Errors (Log Page 0x18)
+        # 6. Current Pending Sector Alert (Attribute 197)
+        pending_cnt = getattr(disk, "current_pending_sectors", 0)
+        pending_offset = getattr(override_obj, "pending_sectors_offset", 0) if override_obj else 0
+        net_pending = max(0, pending_cnt - pending_offset)
+        warn_pend = getattr(self.config.global_drive_settings.hdd, "pending_sect_warn", 1) or 1
+        crit_pend = getattr(self.config.global_drive_settings.hdd, "pending_sect_crit", 10) or 10
+
+        if pending_cnt > 0 and pending_offset >= pending_cnt:
+            pass
+        elif net_pending >= warn_pend:
+            sev = "crit" if net_pending >= crit_pend else "warn"
+            txt = f"Pending: {pending_cnt} (+{net_pending})" if pending_offset > 0 else f"Pending: {pending_cnt}"
+            badges.append(MicroBadge(text=txt, severity=sev, tooltip=f"Current pending sectors ({net_pending} net) exceed warning threshold ({warn_pend})"))
+
+        # 7. UDMA CRC Errors (Attribute 199)
+        udma_cnt = getattr(disk, "udma_crc_errors", 0)
+        udma_offset = getattr(override_obj, "udma_crc_offset", 0) if override_obj else 0
+        net_udma = max(0, udma_cnt - udma_offset)
+        warn_udma = getattr(self.config.global_drive_settings.hdd, "udma_crc_warn", 1) or 1
+        crit_udma = getattr(self.config.global_drive_settings.hdd, "udma_crc_crit", 10) or 10
+
+        if udma_cnt > 0 and udma_offset >= udma_cnt:
+            pass
+        elif net_udma >= warn_udma:
+            sev = "crit" if net_udma >= crit_udma else "warn"
+            txt = f"UDMA CRC: {udma_cnt} (+{net_udma})" if udma_offset > 0 else f"UDMA CRC: {udma_cnt}"
+            badges.append(MicroBadge(text=txt, severity=sev, tooltip=f"UltraDMA CRC errors ({net_udma} net) exceed warning threshold ({warn_udma})"))
+
+        # 8. SAS PHY Errors (Log Page 0x18)
         phy_errs = getattr(disk, "scsi_phy_errors", 0)
         if phy_errs > 0:
             badges.append(MicroBadge(text=f"PHY Errors: {phy_errs}", severity="warn", tooltip="SAS physical link synchronization or disparity errors"))
 
-        # 7. Degraded Link Speed
+        # 9. Degraded Link Speed
         if getattr(disk, "is_link_degraded", False) and getattr(disk, "link_speed_current", None):
             badges.append(MicroBadge(text=f"Link: {disk.link_speed_current}", severity="warn", tooltip=f"Link speed degraded below maximum capable ({disk.link_speed_max})"))
 
-        # 8. ashift Mismatch Warning
+        # 10. ashift Mismatch Warning
         if pool_ashift_mismatch:
             badges.append(MicroBadge(text="ashift=9 Mismatch", severity="warn", tooltip="Drive has 4Kn physical sectors but pool is using ashift=9 (Write amplification)"))
 

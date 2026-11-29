@@ -135,6 +135,9 @@ class GlobalDriveSettings(BaseModel):
 class CustomDriveOverride(BaseModel):
     reallocated_sectors_offset: int = 0
     command_timeouts_offset: int = 0
+    pending_sectors_offset: int = 0
+    offline_unc_offset: int = 0
+    udma_crc_offset: int = 0
 
 
 class SmartSelftestConfig(BaseModel):
