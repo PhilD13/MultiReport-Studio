@@ -43,7 +43,7 @@ def _resolve_chassis_path() -> Path:
     if not user_chassis_file.exists() and legacy_file.exists():
         user_chassis_file.parent.mkdir(parents=True, exist_ok=True)
         try:
-            shutil.move(str(legacy_file), str(user_chassis_file))
+            shutil.copy(str(legacy_file), str(user_chassis_file))
         except Exception:
             pass
 
@@ -77,28 +77,47 @@ class ChassisEngine:
         return "204-Bay High-Density Cluster"
 
     def load_config(self) -> ChassisConfig:
-        if self.config_path.exists():
-            try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
-                    return ChassisConfig.model_validate(json.load(f))
-            except Exception as e:
-                logger.error(f"Failed to load {self.config_path}: {e}")
+        candidate_paths = [
+            self.config_path,
+            Path("/config/user/chassis_layout.json"),
+            Path("/config/chassis_layout.json"),
+            PROJECT_ROOT / "config" / "user" / "chassis_layout.json",
+            PROJECT_ROOT / "config" / "chassis_layout.json",
+        ]
+
+        for p in candidate_paths:
+            if p.exists() and p.is_file():
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        cfg = ChassisConfig.model_validate(json.load(f))
+                        if cfg.compartments:
+                            self.config_path = p
+                            self.is_customized = True
+                            return cfg
+                except Exception as e:
+                    logger.debug(f"Could not load chassis layout from {p}: {e}")
 
         return ChassisConfig(name="Storage Server", rack_location="", compartments=[])
 
-    def save_config(self, cfg: Optional[ChassisConfig] = None):
+    def save_config(self, cfg: Optional[ChassisConfig] = None) -> bool:
         to_save = cfg or self.config
         try:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             temp_path = self.config_path.with_suffix(".tmp")
             with open(temp_path, "w", encoding="utf-8") as f:
                 f.write(to_save.model_dump_json(indent=2))
-            temp_path.replace(self.config_path)
+            try:
+                temp_path.replace(self.config_path)
+            except OSError:
+                shutil.move(str(temp_path), str(self.config_path))
+
             self.config = to_save
             self.is_customized = True
             logger.info(f"Saved chassis configuration to {self.config_path}")
+            return True
         except Exception as e:
             logger.error(f"Error saving chassis config: {e}")
+            return False
 
     # -------------------------------------------------------------
     # PHYSICAL LED CONTROL (OOB SES VS. INBAND PIN 11 VS. NONE)

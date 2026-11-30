@@ -129,10 +129,12 @@ def render_case_builder_view(
                         auto_btn.props(remove="loading")
                         is_scanning["active"] = False
 
+                        # Refresh background out of spinner before opening dialog
+                        render_controllers_strip.refresh()
+                        render_editor.refresh()
+
                         if not rec_cfg:
                             ui.notify("No storage hardware detected.", type="warning")
-                            render_controllers_strip.refresh()
-                            render_editor.refresh()
                             return
 
                         unmapped_shelves_state.clear()
@@ -497,7 +499,7 @@ def render_case_builder_view(
                             render_calibration_cluster.refresh()
                             ui.notify("Cleared all locate LEDs.", type="positive")
 
-                        # Active Lightbulb Coloring (Only the clicked button has an illuminated orange lightbulb icon!)
+                        # Active Lightbulb Coloring
                         calib_active = blink_state.get("calib_mode")
                         is_00_on = (calib_active == "00" and blink_state["active_slot"] is not None)
                         is_01_on = (calib_active == "01" and blink_state["active_slot"] is not None)
@@ -595,12 +597,15 @@ def render_case_builder_view(
                             def resolve_drift():
                                 if snapshot_state["snapshot"]:
                                     TopologyMapper.apply_drift_resolution(chassis_engine.config, snapshot_state["snapshot"])
-                                chassis_engine.save_config()
+                                ok = chassis_engine.save_config()
                                 drift_state["summary"] = None
                                 render_drift_banner.refresh()
                                 render_calibration_cluster.refresh()
                                 render_editor.refresh()
-                                ui.notify("Updated saved layout to match current physical hardware positions!", type="positive")
+                                if ok:
+                                    ui.notify("Updated saved layout to match current physical hardware positions!", type="positive")
+                                else:
+                                    ui.notify("Failed to save resolved layout to disk! Check permissions.", type="negative")
 
                             ui.button("Update Layout to Match Hardware", icon="sync", on_click=resolve_drift).props("dense color=amber-9 text-xs")
 
@@ -671,9 +676,17 @@ def render_case_builder_view(
         # 6. MODAL: AUTO-DISCOVERY REVIEW
         # =========================================================
         with ui.dialog() as auto_detect_dialog, ui.card().classes("w-[820px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
-            with ui.row().classes("items-center gap-2 border-b pb-2 w-full"):
-                ui.icon("auto_fix_high", size="1.8rem").classes("text-indigo-600")
-                ui.label("Backplane & Controller Auto-Discovery").classes("text-lg font-bold text-slate-800")
+            with ui.row().classes("items-center justify-between border-b pb-2 w-full"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.icon("auto_fix_high", size="1.8rem").classes("text-indigo-600")
+                    ui.label("Backplane & Controller Auto-Discovery").classes("text-lg font-bold text-slate-800")
+
+                def close_auto_dialog():
+                    auto_detect_dialog.close()
+                    render_controllers_strip.refresh()
+                    render_editor.refresh()
+
+                ui.button(icon="close", on_click=close_auto_dialog).props("flat dense round")
 
             discovery_modal_body = ui.column().classes("w-full gap-3 my-2")
 
@@ -714,7 +727,7 @@ def render_case_builder_view(
                         ui.label(rec_msg).classes("text-xs text-indigo-800 font-semibold")
 
                 with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2"):
-                    ui.button("Cancel", on_click=auto_detect_dialog.close).props("flat dense")
+                    ui.button("Cancel", on_click=close_auto_dialog).props("flat dense")
 
                     def adopt_recommended(cfg_to_adopt=rec_cfg):
                         if cfg_to_adopt:

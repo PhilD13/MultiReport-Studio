@@ -1,6 +1,7 @@
 """
 src/config/manager.py
 Manages two-tier configuration, schema reconciliation, and persistence.
+Exclusively manages single monolithic master_config.json under /config/user/.
 """
 
 import os
@@ -29,13 +30,22 @@ def _resolve_config_paths() -> Tuple[Path, Path]:
 
     user_file = cfg_root / "user" / "master_config.json"
 
+    # Restore from migrated backup if present
+    migrated_backup = user_file.with_suffix(".json.migrated")
+    if not user_file.exists() and migrated_backup.exists():
+        try:
+            shutil.copy(str(migrated_backup), str(user_file))
+            logger.info("Restored master_config.json from migrated backup.")
+        except Exception as e:
+            logger.warning(f"Could not restore migrated config: {e}")
+
     # Backward compatibility: migrate /config/master_config.json if present
     legacy_user_file = cfg_root / "master_config.json"
     if not user_file.exists() and legacy_user_file.exists():
         user_file.parent.mkdir(parents=True, exist_ok=True)
         try:
-            shutil.move(str(legacy_user_file), str(user_file))
-            logger.info("Migrated master_config.json into config/user/ directory.")
+            shutil.copy(str(legacy_user_file), str(user_file))
+            logger.info("Copied legacy master_config.json into config/user/ directory.")
         except Exception as e:
             logger.warning(f"Could not migrate legacy config path: {e}")
 
@@ -113,7 +123,7 @@ class ConfigManager:
             return self.config
 
     def save(self) -> bool:
-        """Atomically saves user configuration to config/user/master_config.json with fallback move."""
+        """Atomically saves user configuration to config/user/master_config.json."""
         try:
             USER_FILE.parent.mkdir(parents=True, exist_ok=True)
             temp_json = USER_FILE.with_suffix(".tmp")
