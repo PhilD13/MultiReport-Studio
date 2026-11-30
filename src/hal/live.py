@@ -2,8 +2,8 @@
 src/hal/live.py
 Hardware Abstraction Layer implementation querying live Linux block devices,
 smartctl (SATA, SAS/SCSI, NVMe), and OpenZFS pool status.
-Updated with vendor-aware decoding for packed SMART attributes (POH and Command Timeouts)
-and automated detection of per-drive illumination modes (SES locate vs. Pin 11 strobe).
+Uses SmartJsonDecoder to decode S.M.A.R.T. telemetry with vendor quirk normalization,
+and provides on-demand raw SMART JSON/Text exports without requiring SSH access.
 """
 
 import json
@@ -13,22 +13,12 @@ import shutil
 import os
 import re
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
+
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry, VdevNode
+from src.hal.smart_decoder import SmartJsonDecoder, normalize_serial
 
 logger = logging.getLogger("multireport.hal.live")
-
-
-def normalize_serial(serial: str) -> str:
-    """Normalizes drive serials, stripping non-printable characters and Seagate 20-byte SAS VPD padding."""
-    if not serial:
-        return ""
-    clean = re.sub(r'^[^\w]+', '', str(serial).strip())
-    clean = re.sub(r'[^\w\-]', '', clean).upper()
-    if len(clean) == 20:
-        if clean[8:12] == "0000" or clean[8:13] == "00000":
-            return clean[:8]
-    return clean
 
 
 def _read_scsi_vpd_page80(dev_name: str) -> Optional[str]:
@@ -169,10 +159,9 @@ class HostSystemBackend(StorageHardwareBackend):
 
                 path = dev.get("path", f"/dev/{name}")
                 raw_lsblk_serial = (dev.get("serial") or "").strip()
-                model = (dev.get("model") or "").strip()
+                lsblk_model = (dev.get("model") or "").strip()
                 size = int(dev.get("size") or 0)
                 is_rotational = dev.get("rota", True)
-                transport = (dev.get("tran") or "").lower()
 
                 # Spindown check
                 is_standby = False
@@ -189,54 +178,12 @@ class HostSystemBackend(StorageHardwareBackend):
 
                 assigned_pool = pool_map.get(name, "")
 
+                # Fetch and decode raw SMART data via decoupled SmartJsonDecoder
                 smart_data = await self.get_raw_smart(path) if not is_standby else {}
-                smart_passed = smart_data.get("smart_status", {}).get("passed", True)
-                temp = smart_data.get("temperature", {}).get("current", 0)
+                decoded = SmartJsonDecoder.decode(smart_data, dev_name=name, is_rotational=is_rotational)
 
-                smart_serial = (smart_data.get("serial_number") or "").strip()
-                serial = self._resolve_serial(name, smart_serial, raw_lsblk_serial)
-
-                smart_model = (
-                    smart_data.get("model_name")
-                    or smart_data.get("scsi_model_name")
-                    or smart_data.get("scsi_product")
-                )
-                if smart_model:
-                    model = smart_model.strip()
-                elif not model:
-                    model = "Generic Device"
-
-                # Protocol disambiguation
-                sys_vendor = ""
-                v_file = Path(f"/sys/block/{name}/device/vendor")
-                if v_file.exists():
-                    try:
-                        sys_vendor = v_file.read_text(encoding="utf-8", errors="replace").strip().upper()
-                    except Exception:
-                        pass
-
-                has_ata_indicators = (
-                    sys_vendor == "ATA"
-                    or "ata_version" in smart_data
-                    or "sata_version" in smart_data
-                )
-                is_true_sas = (
-                    (transport == "sas" or sys_vendor in ("SEAGATE", "HGST", "TOSHIBA", "WDC"))
-                    and not has_ata_indicators
-                )
-
-                if "nvme" in name or transport == "nvme":
-                    drive_type = "NVME"
-                    interface_type = "NVME"
-                elif is_true_sas:
-                    drive_type = "HDD" if is_rotational else "SSD"
-                    interface_type = "SAS"
-                elif transport == "usb":
-                    drive_type = "HDD" if is_rotational else "SSD"
-                    interface_type = "USB"
-                else:
-                    drive_type = "HDD" if is_rotational else "SSD"
-                    interface_type = "SATA"
+                serial = self._resolve_serial(name, decoded.serial, raw_lsblk_serial)
+                model = decoded.model or lsblk_model or "Generic Device"
 
                 # Check if hardware locate LED exists in SES enclosure
                 has_led = False
@@ -270,18 +217,19 @@ class HostSystemBackend(StorageHardwareBackend):
 
                 # For direct SATA/SAS drives without SES locate, use Pin 11 activity strobe
                 if not has_led:
-                    if drive_type != "NVME" and "DOM" not in model.upper() and "SATADOM" not in model.upper():
+                    if decoded.drive_type != "NVME" and "DOM" not in model.upper() and "SATADOM" not in model.upper():
                         has_led = True
                         illum_mode = "inband_pin11"
                     else:
                         has_led = False
                         illum_mode = "none"
 
-                # TLER Probing
+                # TLER Probing (Evaluating protocol/interface safely)
                 tler_disp = "N/A"
                 tler_r, tler_w = None, None
+                drive_proto = getattr(decoded, "protocol", "SATA")
 
-                if interface_type == "SATA" and not is_standby:
+                if drive_proto == "SATA" and not is_standby:
                     for p_args in (["-d", "sat", "-l", "scterc"], ["-d", "sat,12", "-l", "scterc"], ["-l", "scterc"]):
                         try:
                             p_proc = await asyncio.create_subprocess_exec(
@@ -306,7 +254,7 @@ class HostSystemBackend(StorageHardwareBackend):
                             pass
                     if tler_disp == "N/A":
                         tler_disp = "UNSUPPORTED"
-                elif interface_type == "SAS":
+                elif drive_proto == "SAS":
                     tler_disp = "SAS (Default FW Recovery)"
 
                 log_bs = 512
@@ -320,125 +268,27 @@ class HostSystemBackend(StorageHardwareBackend):
                 except Exception:
                     pass
 
-                reallocated = 0
-                pending = 0
-                uncorrectable = 0
-                udma_crc = 0
-                media_err = 0
-                poh = 0
-                crit_warn = False
-                wear_rem = None
-                scsi_phy_errors = 0
-                helium_lvl: Optional[int] = None
-                cmd_timeouts = 0
-
-                # 1. First probe smartctl's vendor-normalized power_on_time hours
-                normalized_hours = smart_data.get("power_on_time", {}).get("hours")
-                if normalized_hours is not None:
-                    try:
-                        poh = int(normalized_hours)
-                    except (ValueError, TypeError):
-                        poh = 0
-
-                if interface_type == "SATA":
-                    ata_table = smart_data.get("ata_smart_attributes", {}).get("table", [])
-                    for attr in ata_table:
-                        attr_id = attr.get("id")
-                        raw_val = attr.get("raw", {}).get("value", 0)
-                        if attr_id == 5:
-                            reallocated = raw_val
-                        elif attr_id == 9:
-                            if not poh:
-                                if raw_val > 1000000:
-                                    clean_poh = raw_val & 0xFFFFFFFF
-                                    poh = (clean_poh & 0xFFFF) if clean_poh > 1000000 else clean_poh
-                                else:
-                                    poh = raw_val
-                        elif attr_id in (16, 22):
-                            h_val = attr.get("value")
-                            if h_val is not None:
-                                helium_lvl = int(h_val)
-                            elif raw_val > 0:
-                                helium_lvl = int(raw_val)
-                        elif attr_id == 188:
-                            if raw_val > 0xFFFF:
-                                cmd_timeouts = raw_val & 0xFFFF
-                            else:
-                                cmd_timeouts = raw_val
-                        elif attr_id == 197:
-                            pending = raw_val
-                        elif attr_id == 198:
-                            uncorrectable = raw_val
-                        elif attr_id == 199:
-                            udma_crc = raw_val
-                        elif attr_id in (177, 231, 233):
-                            wear_rem = attr.get("value", 100)
-
-                elif interface_type == "SAS":
-                    scsi_defects = smart_data.get("scsi_grown_defect_list")
-                    if scsi_defects is not None:
-                        try:
-                            reallocated = int(scsi_defects)
-                        except (ValueError, TypeError):
-                            reallocated = 0
-
-                    scsi_errors = smart_data.get("scsi_error_counter_log", {})
-                    if scsi_errors:
-                        read_uncorr = scsi_errors.get("read", {}).get("total_uncorrected_errors", 0)
-                        write_uncorr = scsi_errors.get("write", {}).get("total_uncorrected_errors", 0)
-                        verify_uncorr = scsi_errors.get("verify", {}).get("total_uncorrected_errors", 0)
-                        uncorrectable = read_uncorr + write_uncorr + verify_uncorr
-
-                    if temp == 0:
-                        temp = smart_data.get("scsi_temperature", {}).get("current", 0)
-
-                    try:
-                        phy_proc = await asyncio.create_subprocess_exec(
-                            "smartctl", "-l", "sasphy", path,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE
-                        )
-                        phy_out, _ = await phy_proc.communicate()
-                        phy_txt = phy_out.decode("utf-8", errors="replace")
-                        inv_dw = sum(int(x) for x in re.findall(r'Invalid DWORD count:\s*(\d+)', phy_txt))
-                        disp = sum(int(x) for x in re.findall(r'Running disparity error count:\s*(\d+)', phy_txt))
-                        sync = sum(int(x) for x in re.findall(r'Loss of DWORD synchronization count:\s*(\d+)', phy_txt))
-                        scsi_phy_errors = inv_dw + disp + sync
-                    except Exception:
-                        pass
-
-                elif interface_type == "NVME":
-                    nvme_log = smart_data.get("nvme_smart_health_information_log", {})
-                    if nvme_log:
-                        media_err = nvme_log.get("media_errors", 0)
-                        crit_warn = nvme_log.get("critical_warning", 0) > 0
-                        poh = nvme_log.get("power_on_hours", 0)
-                        used_pct = nvme_log.get("percentage_used", 0)
-                        wear_rem = max(0, 100 - used_pct)
-                        if not temp:
-                            temp = nvme_log.get("temperature", 0)
-
                 disks.append(
                     DiskTelemetry(
                         name=name,
                         device_path=path,
                         serial=serial.strip(),
                         model=model.strip(),
-                        drive_type=drive_type,
-                        interface_type=interface_type,
+                        drive_type=decoded.drive_type,
+                        interface_type=drive_proto,
                         pool=assigned_pool,
                         capacity_bytes=size,
                         capacity_human=f"{round(size / (1024**3), 1)} GB" if size < (1024**4) else f"{round(size / (1024**4), 2)} TB",
-                        temperature_c=temp,
-                        smart_status="PASSED" if smart_passed else "FAILED",
-                        reallocated_sectors=reallocated,
-                        current_pending_sectors=pending,
-                        offline_uncorrectable=uncorrectable,
-                        udma_crc_errors=udma_crc,
-                        media_errors=media_err,
-                        critical_warning=crit_warn,
-                        power_on_hours=poh,
-                        wear_level_remaining=wear_rem,
+                        temperature_c=decoded.temperature_c,
+                        smart_status=decoded.smart_status,
+                        reallocated_sectors=decoded.reallocated_sectors,
+                        current_pending_sectors=decoded.current_pending_sectors,
+                        offline_uncorrectable=decoded.offline_uncorrectable,
+                        udma_crc_errors=decoded.udma_crc_errors,
+                        media_errors=decoded.media_errors,
+                        critical_warning=decoded.critical_warning,
+                        power_on_hours=decoded.power_on_hours,
+                        wear_level_remaining=decoded.wear_level_remaining,
                         last_test_age_days=0,
                         is_standby=is_standby,
                         tler_status=tler_disp,
@@ -446,10 +296,10 @@ class HostSystemBackend(StorageHardwareBackend):
                         tler_write_seconds=tler_w,
                         logical_sector_size=log_bs,
                         physical_sector_size=phys_bs,
-                        scsi_grown_defects=reallocated if is_true_sas else 0,
-                        scsi_phy_errors=scsi_phy_errors,
-                        helium_level=helium_lvl,
-                        command_timeouts=cmd_timeouts,
+                        scsi_grown_defects=decoded.scsi_grown_defects,
+                        scsi_phy_errors=decoded.scsi_phy_errors,
+                        helium_level=decoded.helium_level,
+                        command_timeouts=decoded.command_timeouts,
                         has_led=has_led,
                         illumination_mode=illum_mode,
                     )
@@ -505,40 +355,47 @@ class HostSystemBackend(StorageHardwareBackend):
         return pools
 
     async def get_raw_smart(self, device_path: str) -> Dict[str, Any]:
-        """Queries smartctl JSON representation with automatic SCSI/SAT fallback."""
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "smartctl", "-j", "-a", device_path,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, _ = await proc.communicate()
-            data = json.loads(stdout.decode("utf-8", errors="replace"))
-            if data and data.get("serial_number"):
-                return data
-        except Exception:
-            pass
+        """Queries smartctl JSON representation with automatic SAT/SCSI fallback."""
+        for sat_args in ([], ["-d", "sat"], ["-d", "scsi"]):
+            try:
+                cmd = ["smartctl", "-j", "-a"] + sat_args + [device_path]
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                stdout, _ = await proc.communicate()
+                data = json.loads(stdout.decode("utf-8", errors="replace"))
+                if data and (data.get("serial_number") or data.get("device", {}).get("serial_number")):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    async def export_raw_smart(self, device_path: str, format_type: str = "json") -> Tuple[bool, str, bytes]:
+        """
+        Executes smartctl -x to export either raw JSON or human-readable text.
+        Returns: (success: bool, status_message: str, payload_bytes: bytes)
+        """
+        clean_dev = device_path.replace("/dev/", "").strip()
+        target_path = f"/dev/{clean_dev}"
+
+        cmd = ["smartctl", "-x"]
+        if format_type.lower() == "json":
+            cmd.append("--json")
+        cmd.append(target_path)
 
         try:
             proc = await asyncio.create_subprocess_exec(
-                "smartctl", "-j", "-a", "-d", "sat", device_path,
+                *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
-            stdout, _ = await proc.communicate()
-            data = json.loads(stdout.decode("utf-8", errors="replace"))
-            if data and data.get("serial_number"):
-                return data
-        except Exception:
-            pass
+            stdout, stderr = await proc.communicate()
+            if proc.returncode != 0 and not stdout:
+                err_msg = stderr.decode("utf-8", errors="replace").strip()
+                return False, f"smartctl error: {err_msg}", b""
 
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "smartctl", "-j", "-a", "-d", "scsi", device_path,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, _ = await proc.communicate()
-            return json.loads(stdout.decode("utf-8", errors="replace"))
-        except Exception:
-            return {}
+            return True, f"Exported {format_type.upper()} for {target_path}", stdout
+        except Exception as e:
+            return False, f"Failed executing smartctl: {e}", b""

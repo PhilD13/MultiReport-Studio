@@ -1,0 +1,368 @@
+"""
+tests/test_hardware_pipeline.py
+Automated test suite verifying:
+  1. SmartJsonDecoder across Seagate packed quirks, SAS SCSI logs, NVMe logs, and Owen sdm/sdae drives.
+  2. TopologyMapper multi-controller scoring, auto-detection (Owen SC847, Neo CSE829), and expansion shelves.
+  3. Standby expansion shelf power-state lifecycle and zero-false-alarm drift handling.
+  4. Canonical physical hardware address matching (Enc, HBA, AHCI, NVMe).
+Runs offline with zero hardware dependencies on Fedora, TrueNAS, or CI.
+"""
+
+import sys
+import unittest
+from pathlib import Path
+from typing import Dict, Any
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.hal.smart_decoder import SmartJsonDecoder, DecodedSmartTelemetry, normalize_serial
+from src.core.chassis.models_hardware import (
+    HardwareTopologySnapshot,
+    ControllerDevice,
+    EnclosureDevice,
+    DiscoveredDrive,
+    normalize_wwn,
+)
+from src.core.chassis.mapper import TopologyMapper, addresses_match
+from src.core.chassis.models import ChassisConfig, Compartment, BaySlot, SlotType, IlluminationMode
+from src.core.chassis.drift import DriftType
+from src.hal.base import DiskTelemetry, PoolTelemetry
+
+
+class TestSmartJsonDecoder(unittest.TestCase):
+    """Verifies pure-Python S.M.A.R.T. decoding across all drive manufacturer formats."""
+
+    def test_01_seagate_attribute_188_timeout_packing(self):
+        """Seagate Attribute 188 packs 3 16-bit words into a 48-bit integer. Must extract lower 16 bits."""
+        raw_smart = {
+            "serial_number": "ZA1AC6EM",
+            "model_name": "ST8000NM0045",
+            "smart_status": {"passed": True},
+            "power_on_time": {"hours": 42150},
+            "ata_smart_attributes": {
+                "table": [
+                    {"id": 5, "name": "Reallocated_Sector_Ct", "raw": {"value": 0}},
+                    # Packed 48-bit value: 0x000100000001 (4295032833) -> actual count = 1 timeout
+                    {"id": 188, "name": "Command_Timeout", "raw": {"value": 4295032833}},
+                    {"id": 197, "name": "Current_Pending_Sector", "raw": {"value": 0}},
+                    {"id": 199, "name": "UDMA_CRC_Error_Count", "raw": {"value": 0}},
+                ]
+            }
+        }
+        decoded: DecodedSmartTelemetry = SmartJsonDecoder.decode(raw_smart, dev_name="sda")
+        self.assertEqual(decoded.serial, "ZA1AC6EM")
+        self.assertEqual(decoded.protocol, "SATA")
+        self.assertEqual(decoded.command_timeouts, 1)  # Must be masked to 1, NOT 4.29 billion!
+        self.assertEqual(decoded.reallocated_sectors, 0)
+
+    def test_02_seagate_attribute_9_power_on_hours_packing(self):
+        """When smartctl power_on_time.hours is missing, Attribute 9 packed high-order words must be stripped."""
+        raw_smart = {
+            "serial_number": "ZA1JPHVQ000000000000",  # Seagate 20-byte VPD padding
+            "model_name": "ST8000NM0055",
+            "smart_status": {"passed": True},
+            # No power_on_time.hours in JSON, forces fallback to Attribute 9
+            "ata_smart_attributes": {
+                "table": [
+                    # Packed timestamp: 193273574345 (0x002D0000B3C9) -> clean lower word 0xB3C9 = 46025 hrs
+                    {"id": 9, "name": "Power_On_Hours", "raw": {"value": 193273574345}},
+                ]
+            }
+        }
+        decoded: DecodedSmartTelemetry = SmartJsonDecoder.decode(raw_smart, dev_name="sdb")
+        self.assertEqual(decoded.serial, "ZA1JPHVQ")     # Strips 20-byte VPD padding
+        self.assertEqual(decoded.power_on_hours, 46025)  # Strips 193-billion timestamp artifact
+
+    def test_03_owen_sdm_90000_poh_pending_8(self):
+        """Directly models Owen's /dev/sdm: 90,084 POH, 8 pending sectors, 0 reallocated."""
+        raw_smart = {
+            "serial_number": "WDC_TEST_SDM_OWEN",
+            "model_name": "WDC WD60EFRX-68MYMN1",
+            "smart_status": {"passed": True},
+            "power_on_time": {"hours": 90084},
+            "temperature": {"current": 36},
+            "ata_smart_attributes": {
+                "table": [
+                    {"id": 5, "name": "Reallocated_Sector_Ct", "raw": {"value": 0}},
+                    {"id": 197, "name": "Current_Pending_Sector", "raw": {"value": 8}},
+                    {"id": 198, "name": "Offline_Uncorrectable", "raw": {"value": 0}},
+                    {"id": 199, "name": "UDMA_CRC_Error_Count", "raw": {"value": 0}},
+                ]
+            }
+        }
+        decoded: DecodedSmartTelemetry = SmartJsonDecoder.decode(raw_smart, dev_name="sdm")
+        self.assertEqual(decoded.serial, "WDC_TEST_SDM_OWEN")
+        self.assertEqual(decoded.power_on_hours, 90084)
+        self.assertEqual(decoded.current_pending_sectors, 8)
+        self.assertEqual(decoded.reallocated_sectors, 0)
+        self.assertEqual(decoded.temperature_c, 36)
+
+    def test_04_owen_sdae_hgst_udma_crc_2336(self):
+        """Directly models Owen's /dev/sdae: HGST drive with 2,336 UltraDMA CRC cable errors."""
+        raw_smart = {
+            "serial_number": "PN2361PAGW620W",
+            "model_name": "HGST HUS724040ALA640",
+            "smart_status": {"passed": True},
+            "power_on_time": {"hours": 65000},
+            "temperature": {"current": 34},
+            "ata_smart_attributes": {
+                "table": [
+                    {"id": 5, "name": "Reallocated_Sector_Ct", "raw": {"value": 0}},
+                    {"id": 197, "name": "Current_Pending_Sector", "raw": {"value": 0}},
+                    {"id": 199, "name": "UDMA_CRC_Error_Count", "raw": {"value": 2336}},
+                ]
+            }
+        }
+        decoded: DecodedSmartTelemetry = SmartJsonDecoder.decode(raw_smart, dev_name="sdae")
+        self.assertEqual(decoded.serial, "PN2361PAGW620W")
+        self.assertEqual(decoded.udma_crc_errors, 2336)
+        self.assertEqual(decoded.reallocated_sectors, 0)
+
+    def test_05_sas_scsi_grown_defect_list_and_error_counter_logs(self):
+        """SAS drives have no ATA attributes; health is reported via SCSI Grown Defect List & Error Counters."""
+        raw_smart = {
+            "serial_number": "000849200602",
+            "scsi_model_name": "ST1000NM0001",
+            "scsi_temperature": {"current": 38},
+            "scsi_grown_defect_list": 12,
+            "scsi_error_counter_log": {
+                "read": {"total_uncorrected_errors": 2},
+                "write": {"total_uncorrected_errors": 1},
+                "verify": {"total_uncorrected_errors": 0},
+            }
+        }
+        decoded: DecodedSmartTelemetry = SmartJsonDecoder.decode(raw_smart, dev_name="sdc")
+        self.assertEqual(decoded.protocol, "SAS")
+        self.assertEqual(decoded.reallocated_sectors, 12)  # Reallocated is mapped from SCSI Grown Defect List
+        self.assertEqual(decoded.scsi_grown_defects, 12)
+        self.assertEqual(decoded.offline_uncorrectable, 3)  # Sum of uncorrected read + write + verify
+        self.assertEqual(decoded.temperature_c, 38)
+
+    def test_06_nvme_health_log_decoding(self):
+        """NVMe drives use nvme_smart_health_information_log."""
+        raw_smart = {
+            "serial_number": "S676NF0T100123",
+            "model_name": "SAMSUNG MZQL21T9HCJR-00A07",
+            "nvme_smart_health_information_log": {
+                "temperature": 42,
+                "power_on_hours": 12500,
+                "percentage_used": 4,
+                "media_errors": 0,
+                "critical_warning": 0,
+            }
+        }
+        decoded: DecodedSmartTelemetry = SmartJsonDecoder.decode(raw_smart, dev_name="nvme0n1")
+        self.assertEqual(decoded.protocol, "NVME")
+        self.assertEqual(decoded.drive_type, "NVME")
+        self.assertEqual(decoded.temperature_c, 42)
+        self.assertEqual(decoded.wear_level_remaining, 96)  # 100 - percentage_used
+        self.assertEqual(decoded.media_errors, 0)
+        self.assertFalse(decoded.critical_warning)
+
+
+class TestTopologyAndChassisReconciliation(unittest.TestCase):
+    """Verifies multi-controller HBA detection, expansion shelves, and drift auditing."""
+
+    def test_01_canonical_address_matching(self):
+        """Verifies addresses_match across Enc, HBA, AHCI, and NVMe paths."""
+        # SES Enclosures
+        self.assertTrue(addresses_match("Enc:0x5003048001dc1a3f Slot:0", "ENC:0X5003048001DC1A3F SLOT:0"))
+        self.assertTrue(addresses_match("Enc:host14_14:0:9:0 Slot:5", "Enc:14:0:9:0 Slot:5"))
+        self.assertFalse(addresses_match("Enc:0x5003048001dc1a3f Slot:0", "Enc:0x5003048001dc1a3f Slot:1"))
+
+        # HBA Direct Targets
+        self.assertTrue(addresses_match("HBA:0000:02:00.0 Target:2", "hba:0000:02:00.0 target:2"))
+        self.assertFalse(addresses_match("HBA:0000:02:00.0 Target:2", "HBA:0000:02:00.0 Target:3"))
+
+        # Motherboard AHCI SATA
+        self.assertTrue(addresses_match("AHCI:0000:00:1f.2 Port:1", "ahci:0000:00:1f.2 port:1"))
+
+        # NVMe
+        self.assertTrue(addresses_match("NVMe:0000:01:00.0 NS:1", "nvme:0000:01:00.0 ns:1"))
+
+    def test_02_owen_multi_controller_auto_detection(self):
+        """Owen SC847: Primary Controller 2 has 24 Front + 12 Rear. Secondary Controller 0 has SC836 16-bay."""
+        ctrl_primary = ControllerDevice(
+            tool="sas2ircu",
+            index=2,
+            name="Controller 2 (SAS2IRCU)",
+            is_active=True,
+            drive_count=36,
+            enclosure_ids=["2", "3"],
+        )
+        ctrl_secondary = ControllerDevice(
+            tool="sas2ircu",
+            index=0,
+            name="Controller 0 (SAS2IRCU)",
+            is_active=True,
+            drive_count=16,
+            enclosure_ids=["1"],
+        )
+
+        drives = []
+        # 24 Front drives on Primary Controller 2, Enclosure 2
+        for s in range(24):
+            drives.append(
+                DiscoveredDrive(
+                    name=f"sd{chr(97+s)}",
+                    device_path=f"/dev/sd{chr(97+s)}",
+                    serial=f"OWEN_FRONT_{s:02d}",
+                    canonical_address=f"Enc:0x5003048000000002 Slot:{s}",
+                    controller_index=2,
+                    enclosure_id="2",
+                    slot_raw=s,
+                    slot_normalized=s,
+                    compartment_id="front",
+                    compartment_name="Front Hot-Swap Bays",
+                )
+            )
+
+        # 12 Rear drives on Primary Controller 2, Enclosure 3
+        for s in range(12):
+            drives.append(
+                DiscoveredDrive(
+                    name=f"sdrear_{s}",
+                    device_path=f"/dev/sdrear_{s}",
+                    serial=f"OWEN_REAR_{s:02d}",
+                    canonical_address=f"Enc:0x5003048000000003 Slot:{s}",
+                    controller_index=2,
+                    enclosure_id="3",
+                    slot_raw=s,
+                    slot_normalized=s,
+                    compartment_id="rear",
+                    compartment_name="Rear Hot-Swap (12 Bays)",
+                )
+            )
+
+        # 16 External JBOD drives on Secondary Controller 0
+        for s in range(16):
+            drives.append(
+                DiscoveredDrive(
+                    name=f"sdext_{s}",
+                    device_path=f"/dev/sdext_{s}",
+                    serial=f"OWEN_SC836_{s:02d}",
+                    canonical_address=f"Enc:0x5003048000000001 Slot:{s}",
+                    controller_index=0,
+                    enclosure_id="1",
+                    enclosure_wwn="0x5003048000000001",
+                    slot_raw=s,
+                    slot_normalized=s,
+                    compartment_id="shelf_ctrl0_enc1",
+                    compartment_name="Supermicro SC836 16-Bay (Controller 0)",
+                    is_external=True,
+                )
+            )
+
+        snapshot = HardwareTopologySnapshot(
+            hostname="owen",
+            controllers=[ctrl_primary, ctrl_secondary],
+            drives=drives,
+        )
+
+        cfg, msg = TopologyMapper.auto_detect_layout(snapshot, disks=[], pools=[])
+        self.assertIsNotNone(cfg)
+        self.assertIn("SC847", msg)
+
+        # Verify compartments exist
+        comp_ids = [c.id for c in cfg.compartments]
+        self.assertIn("front", comp_ids)
+        self.assertIn("rear", comp_ids)
+        self.assertIn("shelf_ctrl0_enc1", comp_ids)
+
+        # Verify SC836 shelf geometry
+        sc836_comp = next(c for c in cfg.compartments if c.id == "shelf_ctrl0_enc1")
+        self.assertTrue(sc836_comp.is_external)
+        self.assertEqual(len(sc836_comp.slots), 16)
+        self.assertEqual(sc836_comp.rows, 4)
+        self.assertEqual(sc836_comp.cols, 4)
+
+    def test_03_standby_shelf_power_state_skips_drift_audit(self):
+        """When an external expansion shelf is powered off, TopologyMapper must skip slot drift audit."""
+        slot_front = BaySlot(
+            slot_id="Slot 00",
+            serial="FRONT_DRIVE_01",
+            device_path="/dev/sda",
+            address="Enc:0x5003048000000002 Slot:0",
+        )
+        slot_shelf = BaySlot(
+            slot_id="Shelf Slot 00",
+            serial="SHELF_DRIVE_01",
+            device_path="/dev/sdb",
+            address="Enc:0x5003048000000099 Slot:0",
+        )
+
+        comp_front = Compartment(id="front", name="Front", rows=1, cols=1, slots=[slot_front])
+        comp_shelf = Compartment(
+            id="shelf_qnap",
+            name="QNAP Shelf",
+            is_external=True,
+            is_powered_on=True,
+            enclosure_wwn="0x5003048000000099",
+            rows=1,
+            cols=1,
+            slots=[slot_shelf],
+        )
+
+        saved_chassis = ChassisConfig(name="Storage Server", compartments=[comp_front, comp_shelf])
+
+        # Live snapshot has FRONT drive online, but QNAP shelf is POWERED OFF (absent from bus)
+        live_snapshot = HardwareTopologySnapshot(
+            hostname="neo",
+            controllers=[ControllerDevice(tool="ses", index=0, is_active=True, drive_count=1)],
+            enclosures=[EnclosureDevice(enclosure_id="front", wwn="0x5003048000000002")],
+            drives=[
+                DiscoveredDrive(
+                    name="sda",
+                    device_path="/dev/sda",
+                    serial="FRONT_DRIVE_01",
+                    canonical_address="Enc:0x5003048000000002 Slot:0",
+                    compartment_id="front",
+                )
+            ],
+        )
+
+        summary = TopologyMapper.audit_drift(saved_chassis, live_snapshot)
+
+        # Shelf must be marked as STANDBY and slot audit skipped (no false alarms)
+        self.assertFalse(comp_shelf.is_powered_on)
+        self.assertEqual(summary.standby_shelves_count, 1)
+        self.assertIn("QNAP Shelf", summary.standby_shelves)
+
+        # Front drive is aligned, no missing drive alarms for the powered off shelf
+        self.assertEqual(summary.aligned_count, 1)
+        self.assertEqual(summary.missing_count, 0)
+        self.assertFalse(summary.has_drift)
+
+    def test_04_hardware_drift_detection_types(self):
+        """Verifies detection of MOVED, REPLACED, and MISSING drives."""
+        slot0 = BaySlot(slot_id="Slot 00", serial="SERIAL_DRIVE_A", address="Enc:0x1111 Slot:0")
+        slot1 = BaySlot(slot_id="Slot 01", serial="SERIAL_DRIVE_B", address="Enc:0x1111 Slot:1")
+        slot2 = BaySlot(slot_id="Slot 02", serial="SERIAL_DRIVE_C", address="Enc:0x1111 Slot:2")
+
+        comp = Compartment(id="front", name="Front", rows=3, cols=1, slots=[slot0, slot1, slot2])
+        saved_chassis = ChassisConfig(name="Server", compartments=[comp])
+
+        # Live situation:
+        # Drive A moved from Slot 0 to Slot 1
+        # Drive B is replaced by Drive X in Slot 0
+        # Drive C is missing
+        live_snapshot = HardwareTopologySnapshot(
+            hostname="test",
+            drives=[
+                DiscoveredDrive(name="sda", device_path="/dev/sda", serial="SERIAL_DRIVE_X", canonical_address="Enc:0x1111 Slot:0"),
+                DiscoveredDrive(name="sdb", device_path="/dev/sdb", serial="SERIAL_DRIVE_A", canonical_address="Enc:0x1111 Slot:1"),
+            ]
+        )
+
+        summary = TopologyMapper.audit_drift(saved_chassis, live_snapshot)
+        self.assertTrue(summary.has_drift)
+
+        drift_types = [r.drift_type for r in summary.reports]
+        self.assertIn(DriftType.MOVED, drift_types)      # Drive A moved
+        self.assertIn(DriftType.REPLACED, drift_types)   # Slot 0 has Drive X
+        self.assertIn(DriftType.MISSING, drift_types)    # Drive C missing
+
+
+if __name__ == "__main__":
+    unittest.main()

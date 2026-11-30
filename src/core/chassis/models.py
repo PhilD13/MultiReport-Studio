@@ -6,7 +6,7 @@ Includes backward-compatible validators for legacy layout configurations.
 
 from enum import Enum
 from typing import List, Optional, Tuple, Dict, Any
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, ConfigDict
 
 
 class SlotType(str, Enum):
@@ -121,6 +121,8 @@ class Compartment(BaseModel):
 
 class ChassisConfig(BaseModel):
     """Root configuration representing an entire storage server chassis and attached shelves."""
+    model_config = ConfigDict(protected_namespaces=())
+
     id: str = "default_chassis"
     name: str = "Main Storage System"
     vendor: str = "Generic"

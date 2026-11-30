@@ -5,7 +5,7 @@ Defines telemetry schemas for physical disks, vdevs, and ZFS storage pools.
 """
 
 from abc import ABC, abstractmethod
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from pydantic import BaseModel
 
 
@@ -90,3 +90,10 @@ class StorageHardwareBackend(ABC):
     async def get_raw_smart(self, device_path: str) -> Dict[str, Any]:
         """Returns raw parsed JSON representation of smartctl output."""
         pass
+
+    async def export_raw_smart(self, device_path: str, format_type: str = "json") -> Tuple[bool, str, bytes]:
+        """
+        Exports raw smartctl JSON or human-readable text output.
+        Returns: (success: bool, status_message: str, payload_bytes: bytes)
+        """
+        return False, "Not implemented on base backend", b""

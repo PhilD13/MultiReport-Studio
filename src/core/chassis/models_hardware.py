@@ -8,7 +8,7 @@ clean Seagate multi-word quirks, and compute canonical physical addresses.
 import re
 from datetime import datetime
 from typing import List, Optional, Dict, Any
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, ConfigDict
 
 from src.core.chassis.models import SlotType, IlluminationMode
 
@@ -36,6 +36,8 @@ def normalize_wwn(wwn: Any) -> str:
 
 class EnclosureDevice(BaseModel):
     """Represents a physical SAS expander backplane, JBOD shelf, or SGPIO endpoint."""
+    model_config = ConfigDict(protected_namespaces=())
+
     enclosure_id: str                          # e.g. "14:0:9:0" or "enc_2"
     wwn: str = ""                              # e.g. "0x5003048001dc1a3f"
     host_num: int = -1                         # Linux SCSI host index (e.g. 14)
@@ -70,9 +72,11 @@ class ControllerDevice(BaseModel):
 
 class DiscoveredDrive(BaseModel):
     """Represents an individual physical disk with normalized S.M.A.R.T. and physical address telemetry."""
-    name: str                                  # e.g. "sdt"
-    device_path: str                           # e.g. "/dev/sdt"
-    serial: str                                # Normalized e.g. "ZAD7KRH0"
+    model_config = ConfigDict(protected_namespaces=())
+
+    name: str = ""                             # e.g. "sdt"
+    device_path: str = ""                      # e.g. "/dev/sdt"
+    serial: str = ""                           # Normalized e.g. "ZAD7KRH0"
     model: str = ""                            # e.g. "ST6000NM0115"
     drive_type: str = "HDD"                    # "HDD", "SSD", "NVME"
     interface_type: str = "SATA"               # "SATA", "SAS", "NVME"

@@ -1,15 +1,20 @@
+"""
+src/hal/simulator.py
+Simulated hardware storage backend for offline UI development and automated testing.
+Provides mock disks, thermal jitter, degraded pool states, and simulated SMART exports.
+"""
+
+import json
 import random
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Tuple
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry, VdevNode
 
 
 class SimulatorBackend(StorageHardwareBackend):
     def __init__(self):
-        # Base synthetic state
         self._temp_offsets = {}
 
     async def get_disks(self) -> List[DiskTelemetry]:
-        # Inject dynamic thermal jitter (±1°C) to simulate continuous telemetry
         def jitter(sn: str, base_temp: int) -> int:
             current_delta = self._temp_offsets.get(sn, 0)
             new_delta = max(-3, min(3, current_delta + random.choice([-1, 0, 1])))
@@ -131,9 +136,41 @@ class SimulatorBackend(StorageHardwareBackend):
         ]
 
     async def get_raw_smart(self, device_path: str) -> Dict[str, Any]:
+        dev_clean = device_path.replace("/dev/", "").strip()
         return {
             "device": {"name": device_path, "type": "simulated"},
+            "model_name": f"Simulated Device ({dev_clean})",
+            "serial_number": f"SIM_{dev_clean.upper()}_123",
             "smart_status": {"passed": device_path != "/dev/sdb"},
             "temperature": {"current": 34},
             "power_on_time": {"hours": 15000},
+            "ata_smart_attributes": {
+                "table": [
+                    {"id": 5, "name": "Reallocated_Sector_Ct", "raw": {"value": 14 if "sdb" in device_path else 0}},
+                    {"id": 197, "name": "Current_Pending_Sector", "raw": {"value": 8 if "sdb" in device_path else 0}},
+                    {"id": 199, "name": "UDMA_CRC_Error_Count", "raw": {"value": 23 if "sda" in device_path else 0}},
+                ]
+            }
         }
+
+    async def export_raw_smart(self, device_path: str, format_type: str = "json") -> Tuple[bool, str, bytes]:
+        dev_clean = device_path.replace("/dev/", "").strip()
+        if format_type.lower() == "json":
+            raw_data = await self.get_raw_smart(device_path)
+            return True, f"Simulated JSON for {device_path}", json.dumps(raw_data, indent=2).encode("utf-8")
+        else:
+            sample_txt = (
+                f"smartctl 7.5 2026-02-15 r5678 [x86_64-linux] (simulated)\n"
+                f"=== START OF INFORMATION SECTION ===\n"
+                f"Device Model:     Simulated Device ({dev_clean})\n"
+                f"Serial Number:    SIM_{dev_clean.upper()}_123\n"
+                f"Firmware Version: SIM_100\n"
+                f"User Capacity:    4,000,787,030,016 bytes [4.00 TB]\n"
+                f"SMART overall-health self-assessment test result: PASSED\n\n"
+                f"=== START OF READ SMART DATA SECTION ===\n"
+                f"ID# ATTRIBUTE_NAME          RAW_VALUE\n"
+                f"  5 Reallocated_Sector_Ct   0\n"
+                f"197 Current_Pending_Sector  0\n"
+                f"199 UDMA_CRC_Error_Count    0\n"
+            )
+            return True, f"Simulated text for {device_path}", sample_txt.encode("utf-8")

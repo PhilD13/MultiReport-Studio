@@ -2,6 +2,7 @@
 src/ui/views/diagnostics_wizard.py
 Disk diagnostics, thermal telemetry charts, protocol-aware failure triage matrix,
 full-featured surface testing suite (LBA slamming, badblocks, SMART, NVMe self-test),
+one-click in-browser raw SMART exports (JSON and Text formats),
 serial-number-locked destructive safety verification, and universal OpenZFS pool maintenance.
 """
 
@@ -155,38 +156,53 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     healthy_count = 0
 
                     for d in disks:
-                        realloc_offset = 0
-                        to_offset = 0
-                        if d.serial in config.custom_drives:
-                            override_obj = config.custom_drives[d.serial]
-                            realloc_offset = override_obj.reallocated_sectors_offset
-                            to_offset = getattr(override_obj, "command_timeouts_offset", 0)
+                        sn_clean = normalize_serial(d.serial)
+                        override_obj = config.custom_drives.get(sn_clean)
+
+                        realloc_offset = getattr(override_obj, "reallocated_sectors_offset", 0) if override_obj else 0
+                        pending_offset = getattr(override_obj, "pending_sectors_offset", 0) if override_obj else 0
+                        unc_offset = getattr(override_obj, "offline_unc_offset", 0) if override_obj else 0
+                        udma_offset = getattr(override_obj, "udma_crc_offset", 0) if override_obj else 0
+                        to_offset = getattr(override_obj, "command_timeouts_offset", 0) if override_obj else 0
 
                         net_realloc = max(0, d.reallocated_sectors - realloc_offset)
+                        net_pending = max(0, d.current_pending_sectors - pending_offset)
+                        net_unc = max(0, d.offline_uncorrectable - unc_offset)
+                        net_udma = max(0, d.udma_crc_errors - udma_offset)
+                        net_to = max(0, getattr(d, "command_timeouts", 0) - to_offset)
+
                         is_ack_realloc = (d.reallocated_sectors > 0 and net_realloc == 0)
+                        is_ack_pending = (d.current_pending_sectors > 0 and net_pending == 0)
+                        is_ack_unc = (d.offline_uncorrectable > 0 and net_unc == 0)
+                        is_ack_udma = (d.udma_crc_errors > 0 and net_udma == 0)
+                        is_ack_to = (getattr(d, "command_timeouts", 0) > 0 and net_to == 0)
+                        is_ack_any = is_ack_realloc or is_ack_pending or is_ack_unc or is_ack_udma or is_ack_to
 
-                        cmd_timeouts = getattr(d, "command_timeouts", 0)
-                        net_to = max(0, cmd_timeouts - to_offset)
                         warn_to = getattr(g_hdd, "cmd_timeout_warn", 5) or 1
+                        crit_to = getattr(g_hdd, "cmd_timeout_crit", 10) or 10
+                        warn_udma = getattr(g_hdd, "udma_crc_warn", 1) or 1
+                        crit_udma = getattr(g_hdd, "udma_crc_crit", 10) or 10
 
-                        has_unack_defects = (
-                            net_realloc > 0 or
-                            d.current_pending_sectors > 0 or
-                            d.offline_uncorrectable > 0 or
-                            (d.media_errors or 0) > 0 or
-                            d.smart_status != "PASSED"
+                        has_unack_critical = (
+                            net_realloc > 0
+                            or net_pending > 0
+                            or net_unc > 0
+                            or net_udma >= crit_udma
+                            or net_to >= crit_to
+                            or (d.media_errors or 0) > 0
+                            or d.smart_status != "PASSED"
                         )
                         has_warning = (
-                            is_ack_realloc or
-                            d.udma_crc_errors > 0 or
-                            d.temperature_c >= g_hdd.temp_warn or
-                            net_to >= warn_to
+                            not has_unack_critical
+                            and (net_udma >= warn_udma or net_to >= warn_to or d.temperature_c >= g_hdd.temp_warn)
                         )
 
-                        if has_unack_defects:
+                        if has_unack_critical:
                             status_label, status_color = "FAILING", "negative"
                         elif has_warning:
                             status_label, status_color = "ATTENTION", "warning"
+                        elif is_ack_any:
+                            status_label, status_color = "BASELINE", "warning"
                         else:
                             status_label, status_color = "HEALTHY", "positive"
                             healthy_count += 1
@@ -322,7 +338,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
 
             with ui.row().classes("w-full gap-6 items-start flex-wrap lg:flex-nowrap"):
 
-                # Column 1: Target Drive Selection & Safety Inspection
+                # Column 1: Target Drive Selection & Export Actions
                 with ui.card().classes("w-full lg:w-96 p-4 bg-slate-50 border border-slate-200 gap-3"):
                     ui.label("1. Select Target Block Device").classes("font-bold text-sm text-slate-800")
 
@@ -347,6 +363,54 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         label="Target Drive",
                         on_change=lambda e: on_disk_select(e.value) if e.value else None
                     ).classes("w-full").props("outlined dense")
+
+                    # One-Click In-Browser Raw SMART Export Buttons
+                    with ui.row().classes("w-full gap-2 items-center"):
+                        async def download_smart_json():
+                            d = test_state["selected_disk"]
+                            if not d:
+                                ui.notify("Please select a target drive first.", type="warning")
+                                return
+                            btn_export_json.props("loading")
+                            if hasattr(hal, "export_raw_smart"):
+                                ok, msg, payload = await hal.export_raw_smart(d.device_path, "json")
+                            else:
+                                ok, msg, payload = False, "Export not supported on this backend", b""
+                            btn_export_json.props(remove="loading")
+                            if ok and payload:
+                                ui.download(payload, filename=f"smartctl_{d.name}_{d.serial}.json")
+                                ui.notify(f"Downloaded raw SMART JSON for /dev/{d.name} ({d.serial})!", type="positive")
+                            else:
+                                ui.notify(f"Export failed: {msg}", type="negative")
+
+                        async def download_smart_text():
+                            d = test_state["selected_disk"]
+                            if not d:
+                                ui.notify("Please select a target drive first.", type="warning")
+                                return
+                            btn_export_txt.props("loading")
+                            if hasattr(hal, "export_raw_smart"):
+                                ok, msg, payload = await hal.export_raw_smart(d.device_path, "text")
+                            else:
+                                ok, msg, payload = False, "Export not supported on this backend", b""
+                            btn_export_txt.props(remove="loading")
+                            if ok and payload:
+                                ui.download(payload, filename=f"smartctl_{d.name}_{d.serial}.txt")
+                                ui.notify(f"Downloaded human-readable SMART text for /dev/{d.name} ({d.serial})!", type="positive")
+                            else:
+                                ui.notify(f"Export failed: {msg}", type="negative")
+
+                        btn_export_json = ui.button(
+                            "Export SMART (.json)",
+                            icon="download",
+                            on_click=download_smart_json
+                        ).props("dense flat color=indigo text-xs").tooltip("Downloads raw smartctl -x --json machine-readable telemetry")
+
+                        btn_export_txt = ui.button(
+                            "Export SMART (.txt)",
+                            icon="description",
+                            on_click=download_smart_text
+                        ).props("dense flat color=teal text-xs").tooltip("Downloads full smartctl -x human-readable text diagnostics")
 
                     async def refresh_disk_options():
                         disks = telemetry.latest_disks or await hal.get_disks()

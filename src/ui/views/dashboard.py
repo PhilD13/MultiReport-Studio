@@ -2,8 +2,7 @@
 src/ui/views/dashboard.py
 Main storage overview dashboard displaying ZFS pools, live visual chassis layout,
 physical bay inspection with 4-tier illumination actions (Locate, Strobe, Location Guide),
-standardized button colors (Teal-7 -> Orange Amber-9, eliminating white-on-white text),
-and non-blocking initial loading spinner.
+and one-click in-browser raw SMART exports (JSON and Text) from the Bay Details modal.
 """
 
 import asyncio
@@ -74,9 +73,9 @@ def render_dashboard_view(
         chassis_container = ui.column().classes("w-full")
 
         # =========================================================
-        # BAY INSPECTION MODAL (CALIBRATED ILLUMINATION ACTIONS)
+        # BAY INSPECTION MODAL (CALIBRATED ILLUMINATION ACTIONS + EXPORT)
         # =========================================================
-        with ui.dialog() as bay_dialog, ui.card().classes("w-[540px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
+        with ui.dialog() as bay_dialog, ui.card().classes("w-[560px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
             with ui.row().classes("items-center justify-between w-full border-b pb-2"):
                 with ui.row().classes("items-center gap-2"):
                     ui.icon("hard_drive", size="1.6rem").classes("text-blue-700")
@@ -85,8 +84,58 @@ def render_dashboard_view(
 
             bay_dialog_body = ui.column().classes("w-full gap-1.5 text-xs text-slate-700")
 
-            with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2"):
+            with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2 flex-wrap gap-2"):
                 ui.button("Close", on_click=bay_dialog.close).props("dense flat")
+
+                # One-Click SMART Export Buttons for this specific bay
+                with ui.row().classes("items-center gap-1.5"):
+                    async def export_bay_json():
+                        active_s: BaySlot = bay_action_tracker["slot"]
+                        if not active_s or not active_s.device_path:
+                            ui.notify("Cannot export: Bay has no active device attached.", type="warning")
+                            return
+                        btn_bay_json.props("loading")
+                        if hasattr(hal, "export_raw_smart"):
+                            ok, msg, payload = await hal.export_raw_smart(active_s.device_path, "json")
+                        else:
+                            ok, msg, payload = False, "Export not supported on this backend", b""
+                        btn_bay_json.props(remove="loading")
+                        if ok and payload:
+                            dev_c = active_s.device_path.replace("/dev/", "").strip()
+                            ui.download(payload, filename=f"smartctl_{dev_c}_{active_s.serial or 'unknown'}.json")
+                            ui.notify(f"Downloaded SMART JSON for {active_s.slot_id}!", type="positive")
+                        else:
+                            ui.notify(f"Export failed: {msg}", type="negative")
+
+                    async def export_bay_txt():
+                        active_s: BaySlot = bay_action_tracker["slot"]
+                        if not active_s or not active_s.device_path:
+                            ui.notify("Cannot export: Bay has no active device attached.", type="warning")
+                            return
+                        btn_bay_txt.props("loading")
+                        if hasattr(hal, "export_raw_smart"):
+                            ok, msg, payload = await hal.export_raw_smart(active_s.device_path, "text")
+                        else:
+                            ok, msg, payload = False, "Export not supported on this backend", b""
+                        btn_bay_txt.props(remove="loading")
+                        if ok and payload:
+                            dev_c = active_s.device_path.replace("/dev/", "").strip()
+                            ui.download(payload, filename=f"smartctl_{dev_c}_{active_s.serial or 'unknown'}.txt")
+                            ui.notify(f"Downloaded SMART text for {active_s.slot_id}!", type="positive")
+                        else:
+                            ui.notify(f"Export failed: {msg}", type="negative")
+
+                    btn_bay_json = ui.button(
+                        "Export JSON",
+                        icon="download",
+                        on_click=export_bay_json,
+                    ).props("dense flat color=indigo text-xs").tooltip("Download raw smartctl -x --json machine-readable telemetry")
+
+                    btn_bay_txt = ui.button(
+                        "Export Text",
+                        icon="description",
+                        on_click=export_bay_txt,
+                    ).props("dense flat color=teal text-xs").tooltip("Download full smartctl -x human-readable text diagnostics")
 
                 async def toggle_bay_action():
                     active_s: BaySlot = bay_action_tracker["slot"]
@@ -144,12 +193,17 @@ def render_dashboard_view(
             mode = getattr(bay, "illumination_mode", IlluminationMode.OOB_SES)
             bay_action_tracker["mode"] = mode
 
+            # Show/hide action and export buttons based on bay state
+            is_populated = bool(bay.device_path)
+            btn_bay_json.set_visibility(is_populated)
+            btn_bay_txt.set_visibility(is_populated)
+
             if mode == IlluminationMode.OOB_SES:
                 action_btn.set_visibility(True)
                 action_btn.set_text("Blink Locate LED (60s)")
                 action_btn.props("color=teal-7 text-color=white icon=lightbulb")
             elif mode == IlluminationMode.INBAND_PIN11:
-                action_btn.set_visibility(bool(bay.device_path))
+                action_btn.set_visibility(is_populated)
                 action_btn.set_text("Strobe Pin 11 Pulse (30s)")
                 action_btn.props("color=teal-7 text-color=white icon=flash_on")
             else:
