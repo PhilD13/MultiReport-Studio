@@ -2,13 +2,15 @@
 tests/test_hardware_pipeline.py
 Automated test suite verifying:
   1. SmartJsonDecoder across Seagate packed quirks, SAS SCSI logs, NVMe logs, and Owen sdm/sdae drives.
-  2. TopologyMapper multi-controller scoring, auto-detection (Owen SC847, Neo CSE829), and expansion shelves.
-  3. Standby expansion shelf power-state lifecycle and zero-false-alarm drift handling.
-  4. Canonical physical hardware address matching (Enc, HBA, AHCI, NVMe).
+  2. Direct ingest of raw smartctl -x --json fixtures (including seagate_ironwolf_6tb_farm.json from multi_report.sh author).
+  3. TopologyMapper multi-controller scoring, auto-detection (Owen SC847, Neo CSE829), and expansion shelves.
+  4. Standby expansion shelf power-state lifecycle and zero-false-alarm drift handling.
+  5. Canonical physical hardware address matching (Enc, HBA, AHCI, NVMe).
 Runs offline with zero hardware dependencies on Fedora, TrueNAS, or CI.
 """
 
 import sys
+import json
 import unittest
 from pathlib import Path
 from typing import Dict, Any
@@ -159,6 +161,38 @@ class TestSmartJsonDecoder(unittest.TestCase):
         self.assertEqual(decoded.wear_level_remaining, 96)  # 100 - percentage_used
         self.assertEqual(decoded.media_errors, 0)
         self.assertFalse(decoded.critical_warning)
+
+    def test_07_seagate_ironwolf_farm_fixture(self):
+        """Ingests raw smartctl JSON fixture from multi_report.sh author (Seagate IronWolf with FARM telemetry)."""
+        fixture_path = PROJECT_ROOT / "tests" / "fixtures" / "smartctl" / "seagate_ironwolf_6tb_farm.json"
+        if not fixture_path.exists():
+            self.skipTest(f"Fixture not found at {fixture_path} (copy drive.json to run this test)")
+
+        with open(fixture_path, "r", encoding="utf-8") as f:
+            raw_data = json.load(f)
+
+        decoded: DecodedSmartTelemetry = SmartJsonDecoder.decode(raw_data, dev_name="sdb")
+
+        # 1. Identity & Protocol
+        self.assertEqual(decoded.serial, "ZR13JRL0")
+        self.assertEqual(decoded.model, "ST6000VN001-2BB186")
+        self.assertEqual(decoded.protocol, "SATA")
+        self.assertEqual(decoded.drive_type, "HDD")
+        self.assertEqual(decoded.smart_status, "PASSED")
+
+        # 2. Operating Runtime & Thermals
+        self.assertEqual(decoded.power_on_hours, 30282)
+        self.assertEqual(decoded.temperature_c, 34)
+
+        # 3. 48-bit Command Timeout Unpacking (219046674483 -> 51)
+        # Matches FARM Page 3: "command_time_out_count_total": 51
+        self.assertEqual(decoded.command_timeouts, 51)
+
+        # 4. Interface & Defect Registers
+        self.assertEqual(decoded.udma_crc_errors, 58)
+        self.assertEqual(decoded.reallocated_sectors, 0)
+        self.assertEqual(decoded.current_pending_sectors, 0)
+        self.assertEqual(decoded.offline_uncorrectable, 0)
 
 
 class TestTopologyAndChassisReconciliation(unittest.TestCase):
