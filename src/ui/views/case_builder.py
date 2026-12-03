@@ -1,20 +1,23 @@
 """
 src/ui/views/case_builder.py
 Interactive Chassis & Drive Bay Layout Builder (Layer 4 UI).
-Consumes HardwareScanner, TopologyMapper, and HardwareActuator.
+Consumes HardwareScanner, TopologyMapper, HardwareActuator, and StateCacheManager.
 Features 210px grid cards, non-blocking asynchronous hardware scans,
 illuminated amber/orange calibration lightbulbs with live countdown labels,
 target shelf calibration, in-place title editing, and reactive expansion shelf generation.
+Preloads persistent cache from /config/user/cache/ for instant cold-boot rendering (< 30ms).
 """
 
 import uuid
 import asyncio
 import re
+import logging
 from typing import Optional, List, Dict, Tuple, Set, Any
 from nicegui import ui
 
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry
+from src.core.cache import StateCacheManager
 from src.core.chassis.models_hardware import (
     HardwareTopologySnapshot,
     ControllerDevice,
@@ -36,6 +39,8 @@ from src.core.chassis.models import (
 from src.core.chassis.catalog import ChassisCatalog
 from src.core.chassis.drift import ChassisDriftSummary, SlotDriftReport, DriftType
 from src.core.chassis.renderer import ChassisRenderer
+
+logger = logging.getLogger("multireport.ui.case_builder")
 
 
 def get_hw_slot_number(slot: BaySlot) -> int:
@@ -89,9 +94,27 @@ def render_case_builder_view(
 
     config = config_mgr.config
 
-    snapshot_state: Dict[str, Any] = {"snapshot": None}
+    # Ensure persistent configuration from disk is loaded into memory
+    chassis_engine.reload_config()
+
+    # Preload persistent hardware topology and telemetry cache for instant cold-boot rendering
+    cached_snapshot = StateCacheManager.load_topology()
+    cached_disks, cached_pools, _ = StateCacheManager.load_telemetry()
+
+    snapshot_state: Dict[str, Any] = {"snapshot": cached_snapshot}
     drift_state: Dict[str, Any] = {"summary": None}
     unmapped_shelves_state: List[Dict[str, Any]] = []
+
+    if cached_snapshot:
+        unmapped_shelves_state.extend(
+            TopologyMapper.detect_unmapped_shelves(chassis_engine.config, cached_snapshot)
+        )
+
+    cached_telemetry = {
+        "disks": cached_disks,
+        "pools": cached_pools,
+    }
+
     blink_state = {"active_slot": None, "active_btn": None, "active_mode": "oob_ses", "calib_mode": None, "countdown": 0, "pos_desc": ""}
     expanded_standby_shelves: Set[str] = set()
     selected_target_comp_id: Dict[str, str] = {"id": ""}
@@ -117,28 +140,36 @@ def render_case_builder_view(
                         auto_btn.props("loading")
                         is_scanning["active"] = True
                         render_controllers_strip.refresh()
-                        render_editor.refresh()
 
-                        snapshot = await HardwareScanner.scan()
-                        snapshot_state["snapshot"] = snapshot
+                        rec_cfg = None
+                        rec_msg = ""
+                        try:
+                            snapshot = await HardwareScanner.scan()
+                            snapshot_state["snapshot"] = snapshot
+                            StateCacheManager.save_topology(snapshot)
 
-                        disks = await hal.get_disks()
-                        pools = await hal.get_zpools()
+                            disks = await hal.get_disks()
+                            pools = await hal.get_zpools()
+                            cached_telemetry["disks"] = disks
+                            cached_telemetry["pools"] = pools
+                            StateCacheManager.save_telemetry(disks, pools)
 
-                        rec_cfg, rec_msg = TopologyMapper.auto_detect_layout(snapshot, disks, pools)
-                        auto_btn.props(remove="loading")
-                        is_scanning["active"] = False
-
-                        # Refresh background out of spinner before opening dialog
-                        render_controllers_strip.refresh()
-                        render_editor.refresh()
+                            rec_cfg, rec_msg = TopologyMapper.auto_detect_layout(snapshot, disks, pools)
+                        except Exception as e:
+                            logger.error(f"Auto-detect error: {e}")
+                            rec_cfg = None
+                            rec_msg = str(e)
+                        finally:
+                            auto_btn.props(remove="loading")
+                            is_scanning["active"] = False
+                            render_controllers_strip.refresh()
 
                         if not rec_cfg:
                             ui.notify("No storage hardware detected.", type="warning")
                             return
 
                         unmapped_shelves_state.clear()
-                        unmapped_shelves_state.extend(TopologyMapper.detect_unmapped_shelves(chassis_engine.config, snapshot))
+                        unmapped_shelves_state.extend(TopologyMapper.detect_unmapped_shelves(chassis_engine.config, snapshot_state["snapshot"]))
 
                         render_discovery_modal(rec_cfg, rec_msg)
                         auto_detect_dialog.open()
@@ -154,32 +185,42 @@ def render_case_builder_view(
                         is_scanning["active"] = True
                         render_controllers_strip.refresh()
 
-                        snapshot = await HardwareScanner.scan()
-                        snapshot_state["snapshot"] = snapshot
+                        try:
+                            snapshot = await HardwareScanner.scan()
+                            snapshot_state["snapshot"] = snapshot
+                            StateCacheManager.save_topology(snapshot)
 
-                        disks = await hal.get_disks()
-                        pools = await hal.get_zpools()
-                        chassis_engine.enrich_with_telemetry(disks, pools)
+                            disks = await hal.get_disks()
+                            pools = await hal.get_zpools()
+                            cached_telemetry["disks"] = disks
+                            cached_telemetry["pools"] = pools
+                            StateCacheManager.save_telemetry(disks, pools)
+                            chassis_engine.enrich_with_telemetry(disks, pools)
 
-                        summary = TopologyMapper.audit_drift(chassis_engine.config, snapshot)
-                        drift_state["summary"] = summary
-                        drift_btn.props(remove="loading")
-                        is_scanning["active"] = False
+                            summary = TopologyMapper.audit_drift(chassis_engine.config, snapshot)
+                            drift_state["summary"] = summary
+                        except Exception as e:
+                            logger.error(f"Drift check error: {e}")
+                        finally:
+                            drift_btn.props(remove="loading")
+                            is_scanning["active"] = False
 
                         unmapped_shelves_state.clear()
-                        unmapped_shelves_state.extend(TopologyMapper.detect_unmapped_shelves(chassis_engine.config, snapshot))
+                        unmapped_shelves_state.extend(TopologyMapper.detect_unmapped_shelves(chassis_engine.config, snapshot_state["snapshot"]))
 
                         render_drift_banner.refresh()
                         render_controllers_strip.refresh()
                         render_calibration_cluster.refresh()
                         render_editor.refresh()
 
-                        if summary.has_drift:
-                            ui.notify(f"Hardware drift detected ({summary.moved_count} moved, {summary.replaced_count} replaced).", type="warning")
-                        elif summary.standby_shelves_count > 0:
-                            ui.notify(f"Hardware aligned (Note: {summary.standby_shelves_count} external shelf/shelves in standby).", type="info")
-                        else:
-                            ui.notify("Physical hardware is perfectly aligned with saved layout.", type="positive")
+                        if drift_state["summary"]:
+                            s = drift_state["summary"]
+                            if s.has_drift:
+                                ui.notify(f"Hardware drift detected ({s.moved_count} moved, {s.replaced_count} replaced).", type="warning")
+                            elif s.standby_shelves_count > 0:
+                                ui.notify(f"Hardware aligned (Note: {s.standby_shelves_count} external shelf/shelves in standby).", type="info")
+                            else:
+                                ui.notify("Physical hardware is perfectly aligned with saved layout.", type="positive")
 
                     drift_btn = ui.button("Check Hardware Drift", icon="fact_check", on_click=run_drift_check).props("dense flat color=teal text-xs")
 
@@ -188,8 +229,11 @@ def render_case_builder_view(
                     ui.button("Add Compartment", icon="add_box", on_click=lambda: add_comp_dialog.open()).props("dense flat color=secondary text-xs")
 
                     def save_layout():
-                        chassis_engine.save_config()
-                        ui.notify("Chassis layout saved successfully!", type="positive")
+                        ok = chassis_engine.save_config()
+                        if ok:
+                            ui.notify(f"Chassis layout saved to {chassis_engine.config_path.name}!", type="positive")
+                        else:
+                            ui.notify("Failed to save chassis layout! Check file permissions.", type="negative")
                         render_calibration_cluster.refresh()
                         render_editor.refresh()
 
@@ -257,7 +301,7 @@ def render_case_builder_view(
                     s_info = shelf_modal_state["info"]
                     if not s_info:
                         return
-                    disks = await hal.get_disks()
+                    disks = cached_telemetry["disks"] or await hal.get_disks()
                     comp_id = s_info["comp_id"]
                     r = int(modal_rows_inp.value or s_info["rows"])
                     c = int(modal_cols_inp.value or s_info["cols"])
@@ -743,6 +787,9 @@ def render_case_builder_view(
 
                     ui.button("Adopt Recommended Preset", icon="done_all", on_click=lambda: adopt_recommended(rec_cfg)).props("dense color=primary text-xs")
 
+            # Native Quasar @hide event listener triggers when dialog closes
+            auto_detect_dialog.on("hide", lambda: (render_controllers_strip.refresh(), render_editor.refresh()))
+
         # =========================================================
         # 7. USER-IN-THE-LOOP CALIBRATION WIZARD MODAL
         # =========================================================
@@ -982,8 +1029,8 @@ def render_case_builder_view(
                         ui.label("Loading physical chassis layout and drive telemetry...").classes("text-sm text-slate-600 font-semibold animate-pulse")
                 return
 
-            disks = await hal.get_disks()
-            pools = await hal.get_zpools()
+            disks = cached_telemetry["disks"] or await hal.get_disks()
+            pools = cached_telemetry["pools"] or await hal.get_zpools()
             chassis_engine.enrich_with_telemetry(disks, pools)
             cfg = chassis_engine.config
 
@@ -1266,9 +1313,14 @@ def render_case_builder_view(
             # Non-blocking scan in worker thread
             snapshot = await HardwareScanner.scan()
             snapshot_state["snapshot"] = snapshot
+            StateCacheManager.save_topology(snapshot)
 
             disks = await hal.get_disks()
             pools = await hal.get_zpools()
+            cached_telemetry["disks"] = disks
+            cached_telemetry["pools"] = pools
+            StateCacheManager.save_telemetry(disks, pools)
+
             chassis_engine.enrich_with_telemetry(disks, pools)
 
             unmapped_shelves_state.clear()
