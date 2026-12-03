@@ -157,12 +157,12 @@ class TestStateCacheManager(unittest.TestCase):
 
     def test_04_cache_age_formatting(self):
         """Verifies get_cache_status_string formats timestamps accurately."""
-        # Save fresh telemetry
+        # 1. Save fresh telemetry
         StateCacheManager.save_telemetry([], [])
         status_fresh = StateCacheManager.get_cache_status_string()
         self.assertEqual(status_fresh, "Cached (< 1m ago)")
 
-        # Mock an older timestamp (5 minutes ago)
+        # 2. Mock an older timestamp (5 minutes ago)
         cache_data = {
             "timestamp": time.time() - 300,
             "disks": [],
@@ -187,6 +187,7 @@ class TestStateCacheManager(unittest.TestCase):
         disks, pools, ts = StateCacheManager.load_telemetry()
         self.assertEqual(disks, [])
         self.assertEqual(pools, [])
+        self.assertIsNone(ts)
 
     def test_06_atomic_write_leaves_no_tmp_files(self):
         """Atomic write must replace target file cleanly and leave no dangling .tmp files."""

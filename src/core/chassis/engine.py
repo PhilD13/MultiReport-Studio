@@ -2,7 +2,8 @@
 src/core/chassis/engine.py
 Manages chassis layout persistence, telemetry enrichment, caddy LED control,
 distinctive in-band Pin 11 activity strobing, and geometric grid transforms.
-Includes real-time hardware WWN power-state auditing for external expansion shelves
+Includes multi-path layout loading, transparent legacy migration, atomic file saves,
+real-time hardware WWN power-state auditing for external expansion shelves,
 and support for acknowledged baselines across reallocated, pending, uncorrectable, and UDMA CRC defects.
 """
 
@@ -93,11 +94,19 @@ class ChassisEngine:
                         if cfg.compartments:
                             self.config_path = p
                             self.is_customized = True
+                            self.config = cfg
                             return cfg
                 except Exception as e:
                     logger.debug(f"Could not load chassis layout from {p}: {e}")
 
-        return ChassisConfig(name="Storage Server", rack_location="", compartments=[])
+        default_cfg = ChassisConfig(name="Storage Server", rack_location="", compartments=[])
+        self.config = default_cfg
+        return default_cfg
+
+    def reload_config(self) -> ChassisConfig:
+        """Forces a clean reload of chassis configuration from persistent disk."""
+        self.config = self.load_config()
+        return self.config
 
     def save_config(self, cfg: Optional[ChassisConfig] = None) -> bool:
         to_save = cfg or self.config

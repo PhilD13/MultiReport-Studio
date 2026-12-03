@@ -126,9 +126,10 @@ class StateCacheManager:
                 disks = [DiskTelemetry.model_validate(d) for d in raw_disks]
                 pools = [PoolTelemetry.model_validate(p) for p in raw_pools]
 
-                if disks or pools:
-                    logger.info(f"Loaded cached telemetry ({len(disks)} disks, {len(pools)} pools) from {TELEMETRY_CACHE_FILE.name}")
-                    return disks, pools, cached_time
+                if cached_time is not None:
+                    if disks or pools:
+                        logger.info(f"Loaded cached telemetry ({len(disks)} disks, {len(pools)} pools) from {TELEMETRY_CACHE_FILE.name}")
+                    return disks, pools, float(cached_time)
             except Exception as e:
                 logger.warning(f"Could not validate cached telemetry snapshot: {e}")
 
