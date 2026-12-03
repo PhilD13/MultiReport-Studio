@@ -33,8 +33,9 @@ services:
       - /etc/os-release:/etc/host-os-release:ro
       - /etc/localtime:/etc/localtime:ro
       - /etc/timezone:/etc/timezone:ro
-      # Native live code, storage, and docs mounts:
+      # Native live code, storage, docs, and test mounts:
       - ./src:/app/src
       - ./config:/config
       - ./reports:/reports
       - ./docs:/app/docs:ro
+      - ./tests:/app/tests:ro

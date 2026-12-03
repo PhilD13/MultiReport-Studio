@@ -2,6 +2,7 @@
 src/core/reporting/collector.py
 Aggregates live storage, SMART, chassis, OpenZFS telemetry, and micro-badges into a report snapshot.
 Auto-annotates GPT partuuids in vdev trees and evaluates custom drive baseline offsets.
+Strictly enforces psutil as a mandatory container dependency.
 """
 
 import os
