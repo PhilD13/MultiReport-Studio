@@ -2,6 +2,7 @@
 src/main.py
 Main application entry point for Multi-Report Storage Manager GUI.
 Initializes NiceGUI, FastAPI endpoints, HAL backends, and background workers.
+Features persistent URL hash routing and session memory across browser refreshes (F5).
 """
 
 import asyncio
@@ -90,6 +91,8 @@ scheduler = AutomatedScheduler(config_mgr, hal)
 telemetry = TelemetryEngine(hal)
 chassis_engine = ChassisEngine()
 
+VALID_TABS = ["dashboard", "diagnostics", "reports", "console", "config", "help"]
+
 
 @app.get("/api/reports/{filename}")
 def serve_report_file(filename: str):
@@ -111,6 +114,11 @@ def start_background_workers():
 def main_page():
     setup_theme()
     banner_updater = None
+
+    # Retrieve last active tab from user session storage or fallback to dashboard
+    initial_tab = app.storage.user.get("active_tab", "dashboard")
+    if initial_tab not in VALID_TABS:
+        initial_tab = "dashboard"
 
     async def handle_mode_change(e):
         global hal
@@ -134,16 +142,16 @@ def main_page():
     with ui.tabs().classes(
         "w-full bg-slate-800 text-white shadow-sm flex-wrap border-b border-slate-700"
     ) as tabs:
-        tab_dashboard = ui.tab("Dashboard", icon="dashboard")
-        tab_diagnostics = ui.tab("Diagnostics & Thermals", icon="monitor_heart")
-        tab_reports = ui.tab("Reports Viewer", icon="article")
-        tab_terminal = ui.tab("Console & Tasks", icon="terminal")
-        tab_config = ui.tab("Configuration", icon="settings")
-        tab_help = ui.tab("Help & Docs", icon="menu_book")
+        tab_dashboard = ui.tab("dashboard", label="Dashboard", icon="dashboard")
+        tab_diagnostics = ui.tab("diagnostics", label="Diagnostics & Thermals", icon="monitor_heart")
+        tab_reports = ui.tab("reports", label="Reports Viewer", icon="article")
+        tab_terminal = ui.tab("console", label="Console & Tasks", icon="terminal")
+        tab_config = ui.tab("config", label="Configuration", icon="settings")
+        tab_help = ui.tab("help", label="Help & Docs", icon="menu_book")
 
-    with ui.tab_panels(tabs, value=tab_dashboard).classes(
+    with ui.tab_panels(tabs, value=initial_tab).classes(
         "w-full p-4 md:p-6 bg-slate-100 min-h-[calc(100vh-120px)]"
-    ):
+    ) as panels:
         with ui.tab_panel(tab_dashboard).classes("gap-4"):
             banner_updater = render_dashboard_view(config_mgr, hal, chassis_engine)
 
@@ -162,6 +170,33 @@ def main_page():
         with ui.tab_panel(tab_help):
             from src.ui.views.help_docs import render_help_view
             render_help_view()
+
+    # Synchronize tab navigation with browser URL hash and persistent user session
+    def on_tab_value_changed(e):
+        selected_name = str(e.value)
+        if selected_name in VALID_TABS:
+            app.storage.user["active_tab"] = selected_name
+            ui.run_javascript(f"history.replaceState(null, '', '#{selected_name}');")
+
+    tabs.on_value_change(on_tab_value_changed)
+
+    # On client mount, inspect URL hash for direct links or bookmarks (e.g. #reports)
+    async def restore_tab_from_url_hash():
+        try:
+            hash_str = await ui.run_javascript("window.location.hash.slice(1);")
+            if hash_str and hash_str in VALID_TABS:
+                tabs.value = hash_str
+                panels.value = hash_str
+                app.storage.user["active_tab"] = hash_str
+            elif initial_tab:
+                tabs.value = initial_tab
+                panels.value = initial_tab
+                ui.run_javascript(f"history.replaceState(null, '', '#{initial_tab}');")
+        except Exception:
+            pass
+
+    ui.timer(0.05, restore_tab_from_url_hash, once=True)
+
 
 if __name__ in {"__main__", "__mp_main__"}:
     ui.run(

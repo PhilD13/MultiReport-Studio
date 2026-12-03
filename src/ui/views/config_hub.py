@@ -1,13 +1,13 @@
 """
 src/ui/views/config_hub.py
-Unified Configuration Hub with slimmed, space-efficient sidebar navigation (w-64),
-dedicated System & Diagnostics management, consolidated Server & Email setup,
-and streamlined Quick-Start.
+Unified Configuration Hub with slimmed sidebar navigation (w-64),
+persistent sub-section memory across page refreshes,
+dedicated System & Diagnostics management, and consolidated Server & Email setup.
 """
 
 import socket
 from typing import Dict, Any, List, Optional
-from nicegui import ui
+from nicegui import ui, app
 
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
@@ -30,15 +30,6 @@ def render_config_hub_view(
     scheduler: AutomatedScheduler,
     chassis_engine: ChassisEngine,
 ):
-    active_nav = {"section": "wizard"}
-    is_dirty = {"modified": False}
-
-    if not config_mgr.config.system.host_display_name or config_mgr.config.system.host_display_name == "TrueNAS":
-        try:
-            config_mgr.config.system.host_display_name = socket.gethostname()
-        except Exception:
-            pass
-
     nav_items = [
         ("wizard", "🚀 Quick-Start Setup", "Initial server configuration"),
         ("server", "🖥️ Server Identity & Email", "Host naming, SMTP & OAuth credentials"),
@@ -50,6 +41,22 @@ def render_config_hub_view(
         ("schedule", "⏱️ S.M.A.R.T. & Multi-Report", "Testing cadence & schedules"),
         ("sysinfo", "ℹ️ System Information", "OS, Kernel, ZFS & DB backup"),
     ]
+
+    valid_sections = [item[0] for item in nav_items]
+
+    # Restore last active sub-section from user session storage
+    saved_section = app.storage.user.get("config_section", "wizard")
+    if saved_section not in valid_sections:
+        saved_section = "wizard"
+
+    active_nav = {"section": saved_section}
+    is_dirty = {"modified": False}
+
+    if not config_mgr.config.system.host_display_name or config_mgr.config.system.host_display_name == "TrueNAS":
+        try:
+            config_mgr.config.system.host_display_name = socket.gethostname()
+        except Exception:
+            pass
 
     with ui.row().classes("w-full items-start gap-4 flex-nowrap"):
 
@@ -76,6 +83,7 @@ def render_config_hub_view(
                         def make_click(nav_key=key):
                             def on_click():
                                 active_nav["section"] = nav_key
+                                app.storage.user["config_section"] = nav_key
                                 render_sidebar.refresh()
                                 render_canvas.refresh()
                             return on_click
@@ -375,6 +383,7 @@ def render_quickstart_wizard(config_mgr: ConfigManager, chassis_engine: ChassisE
                 chassis_engine.save_config()
                 ui.notify("Quick-Start saved! Navigating to Chassis & Bay Layout...", type="positive")
                 active_nav["section"] = "chassis"
+                app.storage.user["config_section"] = "chassis"
                 render_sidebar.refresh()
                 render_canvas.refresh()
 
