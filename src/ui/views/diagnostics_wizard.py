@@ -4,6 +4,7 @@ Disk diagnostics, thermal telemetry charts, protocol-aware failure triage matrix
 full-featured surface testing suite (LBA slamming, badblocks, SMART, NVMe self-test),
 one-click in-browser raw SMART exports (JSON and Text formats),
 serial-number-locked destructive safety verification, and universal OpenZFS pool maintenance.
+Features multi-mode outlier filtering, encapsulated tooltip pills, fullscreen dialog, and density heatmap.
 """
 
 import os
@@ -44,6 +45,13 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
         "nvme_test_type": "short",
     }
 
+    thermal_view_state = {
+        "mode": "outliers",         # "outliers", "all", "envelope"
+        "pool": "all",              # "all" or specific pool name
+        "is_expanded": False,       # False = h-96, True = h-[560px]
+        "show_heatmap": True,       # Toggle thermal density heatmap
+    }
+
     active_blink_dev = {"name": None, "countdown": 0, "mode": "oob_ses"}
     matrix_filter = {"show_all": False}
     zpool_expanded_views: Dict[str, bool] = {}
@@ -66,56 +74,226 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     ).props("dense flat")
 
         # =========================================================
-        # SECTION 1: REAL-TIME THERMAL TELEMETRY (ECHARTS)
+        # SECTION 1: REAL-TIME THERMAL TELEMETRY & DENSITY MATRIX
         # =========================================================
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
-            with ui.row().classes("justify-between items-center w-full mb-2"):
-                with ui.column():
+            with ui.row().classes("justify-between items-center w-full mb-2 flex-wrap gap-2"):
+                with ui.column().classes("gap-0"):
                     ui.label("Real-Time Drive Thermals (°C)").classes("font-bold text-base text-slate-800")
-                    ui.label("Continuous hardware polling with warning and critical threshold bands").classes("text-xs text-slate-500")
+                    ui.label("Continuous hardware polling with warning (45°C) and critical (50°C) threshold bands").classes("text-xs text-slate-500")
 
                 stats_label = ui.label("Gathering thermal metrics...").classes("text-xs font-semibold text-slate-600 bg-slate-100 px-3 py-1 rounded border")
 
+            # Scope & Canvas Control Toolbar
+            with ui.row().classes("w-full items-center justify-between p-2 bg-slate-50 rounded border border-slate-200 flex-wrap gap-2 mb-2"):
+                with ui.row().classes("items-center gap-2 flex-wrap"):
+                    ui.label("Scope:").classes("text-xs font-bold text-slate-700")
+
+                    mode_select = ui.select(
+                        options={
+                            "outliers": "🔥 Top Outliers & Alarms (Recommended)",
+                            "all": "📈 All Monitored Drives",
+                            "envelope": "📊 Fleet Envelope (Min/Avg/Max)",
+                        },
+                        value=thermal_view_state["mode"],
+                        on_change=lambda e: (thermal_view_state.update(mode=e.value), update_chart())
+                    ).classes("w-72").props("dense outlined text-xs bg-white")
+
+                    pool_select = ui.select(
+                        options={"all": "All Storage Pools"},
+                        value=thermal_view_state["pool"],
+                        on_change=lambda e: (thermal_view_state.update(pool=e.value), update_chart())
+                    ).classes("w-44").props("dense outlined text-xs bg-white")
+
+                    ui.checkbox(
+                        "Show Density Heatmap",
+                        value=thermal_view_state["show_heatmap"],
+                        on_change=lambda e: (thermal_view_state.update(show_heatmap=e.value), heatmap_container.set_visibility(e.value))
+                    ).props("dense text-xs")
+
+                with ui.row().classes("items-center gap-1.5"):
+                    def toggle_height():
+                        is_exp = not thermal_view_state["is_expanded"]
+                        thermal_view_state["is_expanded"] = is_exp
+                        chart_classes = "w-full h-[560px] transition-all" if is_exp else "w-full h-96 transition-all"
+                        chart.classes(replace=chart_classes)
+                        btn_expand.props(f"color={'primary' if is_exp else 'slate'}")
+
+                    btn_expand = ui.button(icon="height", on_click=toggle_height).props("dense flat text-xs color=slate").tooltip("Toggle compact (384px) vs expanded (560px) canvas height")
+
+                    def open_fullscreen():
+                        fullscreen_chart_dialog.open()
+                        ui.timer(0.1, update_modal_chart, once=True)
+
+                    ui.button(icon="fullscreen", on_click=open_fullscreen).props("dense flat text-xs color=primary").tooltip("Open high-resolution fullscreen thermal dialog")
+
+            # Main Line Chart Canvas with Encapsulated Pill Cards Tooltip Formatter
             chart = ui.echart({
-                "tooltip": {"trigger": "axis", "axisPointer": {"type": "cross"}},
+                "tooltip": {
+                    "trigger": "axis",
+                    "axisPointer": {"type": "cross"},
+                    "confine": True,
+                    ":formatter": """
+                        (params) => {
+                            if (!params || !params.length) return '';
+                            let time = params[0].axisValueLabel || params[0].name || '';
+                            let sorted = params.slice().sort((a, b) => {
+                                let va = (a.value !== null && a.value !== undefined) ? a.value : -1;
+                                let vb = (b.value !== null && b.value !== undefined) ? b.value : -1;
+                                return vb - va;
+                            });
+                            let cols = sorted.length > 18 ? 3 : (sorted.length > 8 ? 2 : 1);
+                            let colWidth = sorted.length > 18 ? '138px' : (sorted.length > 8 ? '150px' : '170px');
+                            let html = '<div style="font-weight:bold;margin-bottom:6px;border-bottom:1px solid rgba(255,255,255,0.25);padding-bottom:3px;display:flex;justify-content:space-between;align-items:center;">'
+                                     + '<span>Time: ' + time + '</span>'
+                                     + '<span style="color:#38bdf8;margin-left:12px;font-size:10px;">' + sorted.length + ' Series</span></div>';
+                            html += '<div style="display:grid;grid-template-columns:repeat(' + cols + ', ' + colWidth + ');gap:4px 8px;font-size:11px;font-family:monospace;">';
+                            for (let p of sorted) {
+                                let valStr = (p.value !== null && p.value !== undefined) ? p.value + '°C' : '—';
+                                let dotColor = p.color || '#38bdf8';
+                                let valColor = (p.value >= 50) ? '#f87171' : ((p.value >= 45) ? '#fbbf24' : '#e2e8f0');
+                                let pillBorder = (p.value >= 50) ? 'rgba(239, 68, 68, 0.45)' : ((p.value >= 45) ? 'rgba(245, 158, 11, 0.45)' : 'rgba(255, 255, 255, 0.12)');
+                                let pillBg = (p.value >= 50) ? 'rgba(239, 68, 68, 0.15)' : ((p.value >= 45) ? 'rgba(245, 158, 11, 0.12)' : 'rgba(255, 255, 255, 0.05)');
+                                html += '<div style="display:flex;justify-content:space-between;align-items:center;background:' + pillBg + ';border:1px solid ' + pillBorder + ';border-radius:4px;padding:2px 6px;">';
+                                html += '<span style="display:inline-flex;align-items:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:85px;">'
+                                     + '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:' + dotColor + ';margin-right:5px;flex-shrink:0;"></span>'
+                                     + p.seriesName + '</span>';
+                                html += '<span style="font-weight:bold;color:' + valColor + ';margin-left:4px;">' + valStr + '</span>';
+                                html += '</div>';
+                            }
+                            html += '</div>';
+                            return html;
+                        }
+                    """,
+                    "extraCssText": "box-shadow: 0 4px 18px rgba(0,0,0,0.3); border-radius: 8px; font-size: 11px; padding: 10px 14px; background: rgba(15, 23, 42, 0.95); border: 1px solid #334155; z-index: 1000;",
+                },
                 "legend": {"bottom": 0, "type": "scroll", "textStyle": {"fontSize": 11}},
-                "grid": {"left": "3%", "right": "4%", "bottom": "14%", "top": "8%", "containLabel": True},
+                "grid": {"left": "3%", "right": "4%", "bottom": "14%", "top": "10%", "containLabel": True},
                 "xAxis": {"type": "category", "boundaryGap": False, "data": [], "axisLabel": {"fontSize": 10}},
                 "yAxis": {"type": "value", "min": 20, "max": 65, "axisLabel": {"formatter": "{value} °C", "fontSize": 10}},
                 "series": []
-            }).classes("w-full h-80")
+            }).classes("w-full h-96")
+
+            # Thermal Density Heatmap Matrix (Scalable for 26, 60, or 200+ Drives)
+            heatmap_container = ui.column().classes("w-full mt-3")
+
+            @ui.refreshable
+            def render_heatmap_grid():
+                heatmap_container.clear()
+                tiles = telemetry.get_heatmap_summary()
+                if not tiles or not thermal_view_state["show_heatmap"]:
+                    return
+
+                with heatmap_container:
+                    with ui.row().classes("items-center justify-between w-full border-t pt-2 mb-1"):
+                        with ui.row().classes("items-center gap-1.5"):
+                            ui.icon("grid_view", size="1.2rem").classes("text-slate-700")
+                            ui.label("Fleet Thermal Density Matrix").classes("font-bold text-xs text-slate-800")
+                        ui.label(f"{len(tiles)} Total Disks Monitored (Click any tile to inspect)").classes("text-[10px] text-slate-500")
+
+                    with ui.row().classes("w-full gap-2 flex-wrap items-center"):
+                        for t in tiles:
+                            color_cls = {
+                                "green": "bg-green-50 border-green-300 text-green-950",
+                                "blue": "bg-blue-50 border-blue-300 text-blue-950",
+                                "amber": "bg-amber-50 border-amber-400 text-amber-950 font-bold",
+                                "red": "bg-red-50 border-red-500 text-red-950 font-bold",
+                                "grey": "bg-slate-100 border-slate-300 text-slate-400 italic",
+                            }.get(t["color"], "bg-slate-50 border-slate-200")
+
+                            def on_tile_click(dev_name=t["name"]):
+                                target_path = f"/dev/{dev_name}"
+                                if target_path in disk_select.options:
+                                    disk_select.value = target_path
+                                    asyncio.create_task(on_disk_select(target_path))
+                                    ui.notify(f"Selected /dev/{dev_name} for diagnostics", type="info")
+
+                            with ui.card().classes(
+                                f"p-2 border {color_cls} rounded shadow-2xs cursor-pointer hover:border-blue-600 transition-all min-w-[105px] flex-1 max-w-[130px]"
+                            ).on("click", lambda _, name=t["name"]: on_tile_click(name)).tooltip(
+                                f"/dev/{t['name']} ({t['model']})\nSerial: {t['serial']}\nPool: {t['pool']}\nStatus: {t['status']}"
+                            ):
+                                with ui.row().classes("justify-between items-center w-full"):
+                                    ui.label(t["name"]).classes("font-mono font-bold text-xs")
+                                    temp_str = f"{t['temp']}°C" if t['temp'] > 0 else "—"
+                                    ui.label(temp_str).classes("font-bold text-xs")
+
+            render_heatmap_grid()
+
+            # Dedicated Fullscreen Modal Dialog
+            with ui.dialog() as fullscreen_chart_dialog, ui.card().classes("w-[96vw] max-w-[1440px] h-[86vh] p-4 gap-2"):
+                with ui.row().classes("justify-between items-center w-full border-b pb-2"):
+                    with ui.row().classes("items-center gap-2"):
+                        ui.icon("show_chart", size="1.6rem").classes("text-blue-700")
+                        ui.label("Real-Time Fleet Thermal Telemetry (High Resolution)").classes("text-base font-bold text-slate-800")
+                    ui.button(icon="close", on_click=fullscreen_chart_dialog.close).props("flat dense round")
+
+                modal_chart = ui.echart({
+                    "tooltip": chart.options["tooltip"],
+                    "legend": {"bottom": 0, "type": "scroll", "textStyle": {"fontSize": 11}},
+                    "grid": {"left": "2%", "right": "3%", "bottom": "10%", "top": "6%", "containLabel": True},
+                    "xAxis": {"type": "category", "boundaryGap": False, "data": [], "axisLabel": {"fontSize": 11}},
+                    "yAxis": {"type": "value", "min": 20, "max": 65, "axisLabel": {"formatter": "{value} °C", "fontSize": 11}},
+                    "series": []
+                }).classes("w-full flex-1 min-h-[500px]")
+
+            def update_modal_chart():
+                if fullscreen_chart_dialog.value:
+                    modal_chart.options["xAxis"]["data"] = chart.options["xAxis"]["data"]
+                    modal_chart.options["series"] = chart.options["series"]
+                    modal_chart.update()
 
             def update_chart():
-                chart_data = telemetry.get_series_data()
+                warn_t = g_hdd.temp_warn
+                crit_t = g_hdd.temp_crit
+
+                chart_data = telemetry.get_series_data(
+                    mode=thermal_view_state["mode"],
+                    pool_filter=thermal_view_state["pool"],
+                    top_n=10,
+                    warn_temp=warn_t,
+                    crit_temp=crit_t,
+                )
+
                 if not chart_data["timestamps"]:
                     return
 
+                # Update pool options dynamically
                 disks = telemetry.latest_disks
                 if disks:
-                    temps = [d.temperature_c for d in disks if d.temperature_c > 0]
-                    if temps:
-                        max_d = max(disks, key=lambda x: x.temperature_c)
-                        min_d = min(disks, key=lambda x: x.temperature_c)
-                        avg_t = sum(temps) / len(temps)
-                        stats_label.set_text(
-                            f"Peak: /dev/{max_d.name} ({max_d.temperature_c}°C) | "
-                            f"Avg: {avg_t:.1f}°C | "
-                            f"Min: /dev/{min_d.name} ({min_d.temperature_c}°C)"
-                        )
+                    detected_pools = sorted({d.pool for d in disks if d.pool and d.pool not in ("No Pool", "unassigned")})
+                    new_pool_opts = {"all": "All Storage Pools"}
+                    for p in detected_pools:
+                        new_pool_opts[p] = f"Pool: {p}"
+                    if pool_select.options != new_pool_opts:
+                        pool_select.options = new_pool_opts
+                        pool_select.update()
+
+                st = chart_data.get("stats", {})
+                if st:
+                    stats_label.set_text(
+                        f"Peak: {st.get('peak', 0)}°C | Avg: {st.get('avg', 0.0)}°C | Min: {st.get('min', 0)}°C "
+                        f"({st.get('count', 0)} Monitored • {st.get('warning_count', 0)} Warn • {st.get('critical_count', 0)} Crit)"
+                    )
 
                 series = chart_data["series"]
                 if series:
                     series[0]["markLine"] = {
                         "silent": True,
                         "data": [
-                            {"yAxis": g_hdd.temp_warn, "name": "Warn", "lineStyle": {"color": "#f59e0b", "type": "dashed"}},
-                            {"yAxis": g_hdd.temp_crit, "name": "Crit", "lineStyle": {"color": "#ef4444", "type": "solid"}}
+                            {"yAxis": warn_t, "name": "Warn", "lineStyle": {"color": "#f59e0b", "type": "dashed"}},
+                            {"yAxis": crit_t, "name": "Crit", "lineStyle": {"color": "#ef4444", "type": "solid"}}
                         ]
                     }
 
                 chart.options["xAxis"]["data"] = chart_data["timestamps"]
                 chart.options["series"] = series
                 chart.update()
+
+                update_modal_chart()
+
+                if thermal_view_state["show_heatmap"]:
+                    render_heatmap_grid.refresh()
 
             ui.timer(3.0, update_chart)
 
