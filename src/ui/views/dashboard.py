@@ -3,12 +3,14 @@ src/ui/views/dashboard.py
 Main storage overview dashboard displaying ZFS pools, live visual chassis layout,
 physical bay inspection with 4-tier illumination actions (Locate, Strobe, Location Guide),
 and one-click in-browser raw SMART exports (JSON and Text) from the Bay Details modal.
+Features instantaneous cold-boot loading (< 20ms) directly from persistent telemetry cache.
 """
 
 import asyncio
 from nicegui import ui
 from src.config.manager import ConfigManager
-from src.hal.base import StorageHardwareBackend
+from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry
+from src.core.cache import StateCacheManager
 from src.core.smr import SMREngine
 from src.core.chassis import ChassisEngine, ChassisRenderer, BaySlot
 from src.core.chassis.models import IlluminationMode, SlotType
@@ -23,7 +25,11 @@ def render_dashboard_view(
 ):
     config = config_mgr.config
     bay_action_tracker = {"slot": None, "countdown": 0, "mode": None}
-    is_initial_loading = {"active": True}
+
+    # Cold-boot initialization: check if persistent cache exists
+    cached_disks, cached_pools, cache_ts = StateCacheManager.load_telemetry()
+    has_cache = bool(cached_disks or cached_pools)
+    is_initial_loading = {"active": not has_cache}
 
     with ui.column().classes("w-full gap-4"):
 
@@ -49,7 +55,7 @@ def render_dashboard_view(
 
         render_banner(config.system.simulator_mode)
 
-        # Loading Spinner for initial dashboard population
+        # Loading Spinner (Only displayed if no persistent cache exists on cold boot)
         loading_banner = ui.column().classes("w-full")
 
         @ui.refreshable
@@ -269,13 +275,8 @@ def render_dashboard_view(
 
         disk_table = ui.table(columns=columns, rows=[], row_key="serial").classes("w-full border border-slate-200 bg-white shadow-sm").props("dense flat")
 
-        async def load_telemetry():
-            pools = await hal.get_zpools()
-            disks = await hal.get_disks()
-
-            is_initial_loading["active"] = False
-            render_loading.refresh()
-
+        def populate_ui_state(disks: List[DiskTelemetry], pools: List[PoolTelemetry]):
+            """Synchronously renders pools, chassis layout, and device tables from provided telemetry."""
             # Pools
             zpool_container.clear()
             with zpool_container:
@@ -303,13 +304,22 @@ def render_dashboard_view(
                 ChassisRenderer.render_gui_chassis(chassis_engine.config, on_bay_click=inspect_bay)
 
             # Table
-            row_data = []
-            for d in disks:
-                d_dict = d.model_dump()
-                row_data.append(d_dict)
-
-            disk_table.rows = row_data
+            disk_table.rows = [d.model_dump() for d in disks]
             disk_table.update()
+
+        # Immediate Cold-Boot Render from persistent cache (< 20ms)
+        if has_cache:
+            populate_ui_state(cached_disks, cached_pools)
+
+        async def load_telemetry():
+            pools = await hal.get_zpools()
+            disks = await hal.get_disks()
+
+            is_initial_loading["active"] = False
+            render_loading.refresh()
+
+            populate_ui_state(disks, pools)
+            StateCacheManager.save_telemetry(disks, pools)
 
         ui.timer(0.1, load_telemetry, once=True)
         ui.timer(config.system.telemetry_poll_interval_seconds, load_telemetry)

@@ -5,7 +5,7 @@ Supports multi-mode ECharts series generation:
   - 'outliers': Focuses on top N hottest drives and any drive exceeding warning thresholds.
   - 'all': Raw series for every drive on the system.
   - 'envelope': Fleet Min, Average, and Max boundary curves.
-Provides pool-scoped filtering and instantaneous heatmap density telemetry.
+Provides pool-scoped filtering, cold-boot disk cache preloading, and instantaneous heatmap density telemetry.
 """
 
 import asyncio
@@ -15,6 +15,7 @@ from typing import Dict, List, Deque, Any, Optional
 from collections import deque, defaultdict
 
 from src.hal.base import StorageHardwareBackend, DiskTelemetry
+from src.core.cache import StateCacheManager
 
 logger = logging.getLogger("multireport.telemetry")
 
@@ -27,7 +28,10 @@ class TelemetryEngine:
         self.max_history_points = max_history_points
         # History format: { dev_name: deque([{"time": "15:30:05", "temp": 38, "serial": "...", "pool": "..."}, ...]) }
         self.thermal_history: Dict[str, Deque[Dict[str, Any]]] = defaultdict(lambda: deque(maxlen=max_history_points))
-        self.latest_disks: List[DiskTelemetry] = []
+
+        # Cold-boot initialization: Preload latest_disks from persistent cache immediately
+        cached_disks, _, _ = StateCacheManager.load_telemetry()
+        self.latest_disks: List[DiskTelemetry] = cached_disks
         self._running: bool = False
 
     async def start(self, poll_interval_seconds: int = 3):
@@ -40,6 +44,7 @@ class TelemetryEngine:
         while self._running:
             try:
                 disks = await self.hal.get_disks()
+                pools = await self.hal.get_zpools()
                 self.latest_disks = disks
                 now_str = datetime.now().strftime("%H:%M:%S")
 
@@ -51,6 +56,11 @@ class TelemetryEngine:
                             "serial": d.serial,
                             "pool": d.pool or "No Pool",
                         })
+
+                # Persist updated telemetry to disk cache for future instant cold-boots
+                if disks or pools:
+                    StateCacheManager.save_telemetry(disks, pools)
+
             except Exception as e:
                 logger.error(f"Error scraping telemetry: {e}")
 
