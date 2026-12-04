@@ -1,6 +1,7 @@
 """
 src/utils/docs_manager.py
 Scans and parses Markdown documentation files from /app/docs and /config/docs.
+Caches full document content in memory for millisecond full-text search.
 """
 
 import os
@@ -39,7 +40,7 @@ class DocsManager:
     def list_documents(cls) -> List[Dict[str, Any]]:
         """
         Scans all documentation directories and returns a sorted list
-        of documents with extracted titles and categories.
+        of documents with extracted titles, summaries, and full text for search.
         """
         documents: List[Dict[str, Any]] = []
         seen_filenames = set()
@@ -53,20 +54,21 @@ class DocsManager:
                     continue
                 seen_filenames.add(f.name)
 
-                # Extract title from first markdown header if available
                 title = f.stem.replace("_", " ").title()
                 summary = ""
+                content = ""
+
                 try:
-                    with open(f, "r", encoding="utf-8", errors="replace") as fh:
-                        for line in fh:
-                            line_s = line.strip()
-                            if line_s.startswith("# "):
-                                title = line_s[2:].strip()
-                                break
-                            elif line_s and not summary and not line_s.startswith("#"):
-                                summary = line_s[:120]
-                except Exception:
-                    pass
+                    content = f.read_text(encoding="utf-8", errors="replace")
+                    for line in content.splitlines():
+                        line_s = line.strip()
+                        if line_s.startswith("# "):
+                            title = line_s[2:].strip()
+                            break
+                        elif line_s and not summary and not line_s.startswith("#"):
+                            summary = line_s[:120]
+                except Exception as e:
+                    logger.warning(f"Error reading doc {f.name}: {e}")
 
                 documents.append(
                     {
@@ -75,6 +77,7 @@ class DocsManager:
                         "title": title,
                         "path": str(f),
                         "summary": summary,
+                        "content": content,
                         "is_custom": "config" in str(f),
                     }
                 )

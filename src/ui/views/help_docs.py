@@ -1,6 +1,7 @@
 """
 src/ui/views/help_docs.py
 Interactive Help & Documentation browser rendering live Markdown guides.
+Features instantaneous full-text keyword search across chapter titles and document bodies.
 """
 
 from typing import Dict, Any, List
@@ -69,21 +70,20 @@ def render_help_view():
         with ui.row().classes("w-full items-start gap-4 flex-nowrap"):
 
             # -------------------------------------------------------------
-            # LEFT: TABLE OF CONTENTS WITH SEARCH FILTER
+            # LEFT: TABLE OF CONTENTS WITH FULL-TEXT KEYWORD SEARCH
             # -------------------------------------------------------------
             with ui.card().classes(
                 "w-full md:w-80 lg:w-96 p-3 bg-white border border-slate-300 shadow-sm shrink-0"
             ):
                 search_input = ui.input(
-                    placeholder="Search guides...",
-                ).classes("w-full mb-3").props("dense outlined clearable")
+                    placeholder="Search guides, keywords (e.g. 188, FARM, pwenc)...",
+                ).classes("w-full mb-3").props("dense outlined clearable text-xs")
 
-                search_input.on_value_change(
-                    lambda e: (
-                        filter_state.update(query=(e.value or "").strip().lower()),
-                        render_toc.refresh(),
-                    )
-                )
+                def on_search_change(e):
+                    filter_state["query"] = (e.value or "").strip().lower()
+                    render_toc.refresh()
+
+                search_input.on_value_change(on_search_change)
 
                 toc_container = ui.column().classes("w-full gap-1")
 
@@ -92,10 +92,17 @@ def render_help_view():
                     toc_container.clear()
                     q = filter_state["query"]
 
-                    filtered = [
-                        d for d in docs_list
-                        if not q or q in d["title"].lower() or q in d["filename"].lower()
-                    ]
+                    filtered = []
+                    for d in docs_list:
+                        if not q:
+                            filtered.append((d, "all"))
+                        else:
+                            in_title = q in d["title"].lower() or q in d["filename"].lower()
+                            in_body = q in d.get("content", "").lower()
+                            if in_title:
+                                filtered.append((d, "title"))
+                            elif in_body:
+                                filtered.append((d, "body"))
 
                     with toc_container:
                         if not filtered:
@@ -104,7 +111,13 @@ def render_help_view():
                             )
                             return
 
-                        for doc in filtered:
+                        # If active document is not in the filtered search results, auto-select first match
+                        filtered_filenames = [item[0]["filename"] for item in filtered]
+                        if active_doc["filename"] not in filtered_filenames and filtered:
+                            active_doc["filename"] = filtered[0][0]["filename"]
+                            render_article.refresh()
+
+                        for doc, match_type in filtered:
                             is_active = active_doc["filename"] == doc["filename"]
 
                             row_cls = (
@@ -133,14 +146,20 @@ def render_help_view():
                                         f"text-xs {title_col} truncate"
                                     )
 
-                                    doc_tag = (
-                                        "Custom Runbook"
-                                        if doc["is_custom"]
-                                        else doc["filename"]
-                                    )
-                                    ui.label(doc_tag).classes(
-                                        "text-[10px] text-slate-400"
-                                    )
+                                    with ui.row().classes("items-center gap-1.5 mt-0.5"):
+                                        doc_tag = (
+                                            "Custom Runbook"
+                                            if doc["is_custom"]
+                                            else doc["filename"]
+                                        )
+                                        ui.label(doc_tag).classes(
+                                            "text-[10px] text-slate-400"
+                                        )
+
+                                        if q and match_type == "body":
+                                            ui.badge("Matched in text", color="indigo-7").props(
+                                                "text-color=white text-[9px]"
+                                            )
 
                                 if is_active:
                                     ui.icon("chevron_right", size="1.1rem").classes(
