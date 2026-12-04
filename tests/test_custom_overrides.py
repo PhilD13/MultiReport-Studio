@@ -5,9 +5,9 @@ Directly models:
   1. Owen's /dev/sdm drive (90,084 POH, 8 pending sectors, 0 reallocated).
   2. Owen's /dev/sdae drive (3.64TB, 2,336 UltraDMA CRC errors).
 Verifies:
-  1. Default without offset -> evaluates as CRIT, report subject contains '*CRITICAL ERROR*'.
-  2. With pending_sectors_offset=8 -> evaluates as OVERRIDE ('8 [Ack]'), report subject is healthy.
-  3. Incremental delta (+1 sector to 9) -> escalates back to CRIT immediately.
+  1. Default without offset -> 8 pending sectors exceeds warn (1) but is below crit (10), triggering WARN.
+  2. With pending_sectors_offset=8 -> evaluates as OVERRIDE ('8 [Ack]'), report subject is healthy ('All is Good').
+  3. Incremental delta (+1 sector to 9) -> triggers warning delta alert ('9 (+1)'), delta >= 10 triggers CRIT.
   4. With udma_crc_offset=2336 -> transitions from CRITICAL (CRC:2336, red) to OVERRIDE (amber).
   5. Chassis bay LED color reflects amber for acknowledged baseline vs red for unacknowledged.
 """
@@ -76,14 +76,19 @@ class TestCustomDriveOverrides(unittest.TestCase):
             command_timeouts=0,
         )
 
-    def test_01_unacknowledged_pending_sectors_triggers_crit(self):
-        """Without offset, 8 pending sectors must trigger CRIT alert level."""
+    def test_01_unacknowledged_pending_sectors_triggers_warning_or_crit(self):
+        """Without offset, 8 pending sectors exceeds warn (1) but is below crit (10) -> WARN."""
         res = self.evaluator.evaluate_pending_sectors(self.owen_sdm.current_pending_sectors, offset=0)
-        self.assertEqual(res.status, AlertLevel.CRIT)
+        self.assertEqual(res.status, AlertLevel.WARN)
         self.assertEqual(res.display, "8")
 
-        subject = self.evaluator.generate_subject_line(AlertLevel.CRIT, "Owen")
-        self.assertIn("*CRITICAL ERROR*", subject)
+        subject = self.evaluator.generate_subject_line(res.status, "Owen")
+        self.assertIn("*WARNING*", subject)
+
+        # If pending sectors reach or exceed critical threshold (>= 10) -> CRIT
+        res_crit = self.evaluator.evaluate_pending_sectors(12, offset=0)
+        self.assertEqual(res_crit.status, AlertLevel.CRIT)
+        self.assertIn("*CRITICAL ERROR*", self.evaluator.generate_subject_line(res_crit.status, "Owen"))
 
     def test_02_acknowledged_pending_sectors_recovers_to_override_and_healthy(self):
         """With offset=8, 8 pending sectors must display as '8 [Ack]' in OVERRIDE status."""
@@ -96,11 +101,16 @@ class TestCustomDriveOverrides(unittest.TestCase):
         self.assertIn("All is Good", subject)
         self.assertNotIn("CRITICAL", subject)
 
-    def test_03_incremental_pending_defect_triggers_crit_delta(self):
-        """If a drive with offset=8 increases to 9 pending sectors, net delta (+1) must trigger CRIT."""
+    def test_03_incremental_pending_defect_triggers_delta_alert(self):
+        """If a drive with offset=8 increases to 9 pending sectors, net delta (+1) triggers alert."""
         res = self.evaluator.evaluate_pending_sectors(9, offset=8)
-        self.assertEqual(res.status, AlertLevel.CRIT)
+        self.assertEqual(res.status, AlertLevel.WARN)
         self.assertEqual(res.display, "9 (+1)")
+
+        # If net delta reaches or exceeds critical threshold (e.g. 18 with offset 8 -> net 10) -> CRIT
+        res_crit = self.evaluator.evaluate_pending_sectors(18, offset=8)
+        self.assertEqual(res_crit.status, AlertLevel.CRIT)
+        self.assertEqual(res_crit.display, "18 (+10)")
 
     def test_04_chassis_led_turns_amber_when_acknowledged_and_red_when_unacknowledged(self):
         """Chassis bay LED turns amber for acknowledged baseline and red for unacknowledged."""
