@@ -1,15 +1,55 @@
 # Getting Started with MultiReport Studio
 
-Welcome to **MultiReport Studio**, a lightweight, high-performance web appliance and hardware diagnostic suite engineered for TrueNAS SCALE storage systems.
+Welcome to **MultiReport Studio**, a high-performance, containerized storage diagnostic appliance and hardware visualization suite engineered specifically for TrueNAS SCALE and enterprise Linux storage servers.
 
-## Key Features
-- **Pure-Python Native Reporting**: Generates comprehensive ZFS and S.M.A.R.T. status reports in **~9 seconds** with zero shell dependencies.
-- **Physical Chassis Mapping**: Renders interactive server chassis layouts adhering strictly to physical backplane column-and-row geometry.
-- **Hardware Drift Auditor**: Automatically audits hardware controller slots to detect moved, replaced, or missing drives.
-- **Real-Time Thermals**: Continuously logs drive temperatures into rolling Apache ECharts buffers.
+Built with **Python 3.12**, **NiceGUI** (FastAPI + Starlette + Quasar + Vue 3), and **Docker**, it replaces the legacy 15,000-line shell toolchain with an asynchronous, event-driven engine that compiles comprehensive storage reports in **~9 seconds** (compared to ~7 minutes for legacy scripts), while providing real-time Apache ECharts thermal telemetry, physical chassis backplane mapping, and disaster recovery backups.
 
-## Quick Navigation
-- **Dashboard**: High-level overview of active ZFS pools, physical drive health, and visual chassis bays.
-- **Diagnostics & Thermals**: S.M.A.R.T. urgent failure triage matrix, live temperature curves, and direct LBA read slamming.
-- **Reports Viewer**: Standalone HTML archive of all previous storage reports.
-- **Configuration**: Settings suite for ZFS thresholds, drive alarm limits, automated test orchestration, and TrueNAS configuration backups.
+---
+
+## Key Capabilities
+
+- **Pure-Python Native Reporting Engine**: Generates responsive, inline-styled HTML storage reports and dispatches them via SMTP or OAuth 2.0 in ~9 seconds with zero shell dependencies.
+- **Cold-Boot Snapshot Caching (`/config/user/cache/`)**: Automatically caches hardware topology and telemetry snapshots to persistent storage. On container boot or restart, the web GUI renders in **< 30 milliseconds** before background hardware bus scans even begin.
+- **Physical Chassis & Backplane Mapper**: Data-driven chassis catalog with built-in templates for Supermicro (SC847 36-Bay, CSE829 2U 12+4+2, SC836 16-Bay), QNAP (REXP-1220U-RP, TS-879U-RP), Dell PowerEdge R740xd series, and 45Drives.
+- **One-Click In-Browser S.M.A.R.T. Exports**: Download raw machine-readable JSON (`smartctl -x --json`) or human-readable text (`smartctl -x`) directly to your computer with a single click—no SSH or terminal access required.
+- **Hardware Drift Auditor**: Continuously audits physical controller slots to detect moved, replaced, missing, or unassigned drives using immutable physical hardware addresses.
+- **Real-Time Thermal Monitoring**: High-density fleet monitoring featuring outlier filtering (`Top Outliers & Alarms`), full fleet curves, shaded boundary envelopes, and an interactive **Fleet Thermal Density Matrix** designed to scale from 12 to 500+ drives.
+- **Protocol-Aware Failure Triage**: Urgent diagnostic matrix distinguishing SATA ATA registers (05, 188, 194, 197, 198, 199), SAS SCSI Grown Defect Lists and Error Counter Logs, and NVMe health logs.
+- **Persistent Custom Drive Overrides**: Acknowledge historical hardware quirks (latched pending sectors, replaced cable CRC errors) without triggering ongoing alarm emails.
+- **Active Navigation Retention**: Full browser URL hash routing (`/#reports`, `/#diagnostics`, `/#chassis`, etc.) and session memory keep you on your active view across browser refreshes (F5).
+
+---
+
+## Application Navigation Tour
+
+The application is organized into six primary navigation tabs across the top header:
+
+1. **Dashboard**:
+   - High-level overview of active ZFS storage pools (capacity, fragmentation, I/O error counters).
+   - Interactive visual chassis drive bay map with live color-coded health LEDs.
+   - Physical bay inspection modal supporting hardware locate LED actuation, in-band Pin 11 activity strobing, and one-click S.M.A.R.T. downloads.
+   - Discovered block device telemetry table.
+
+2. **Diagnostics & Thermals**:
+   - Real-time rolling thermal curves rendered with Apache ECharts with warning (45°C) and critical (50°C) threshold bands.
+   - Fleet Thermal Density Heatmap Matrix providing at-a-glance status across all drives.
+   - S.M.A.R.T. Health Urgent Failure Matrix with a suspect-drives-only filter toggle.
+   - Diagnostic Testing Suite: Focused LBA read slamming, non-destructive surface read sweeps (`badblocks -sv`), S.M.A.R.T. self-tests, NVMe device self-tests, and two-factor serial-locked destructive burn-in.
+   - Universal OpenZFS Pool Wizard: Start/stop pool scrubs, clear transient checksum errors (`zpool clear`), and inspect live vdev topologies.
+   - One-Click Sanitized Diagnostic Support Dump (`.tar.gz`).
+
+3. **Reports Viewer**:
+   - Standalone archive browser for all historical HTML storage reports.
+   - In-place reactive refresh button that loads newly compiled reports without full browser reloads.
+   - Print to PDF and HTML download buttons.
+
+4. **Console & Tasks**:
+   - Live streaming execution log console supporting both newline and carriage-return (`\r`) progress updates (e.g. `badblocks` percentage and `dd` passes).
+   - Immediate manual trigger for the native Multi-Report compilation and email dispatch pipeline.
+   - Process group abort control (`SIGINT` / `SIGKILL`).
+
+5. **Configuration**:
+   - Unified settings suite: Quick-Start Setup, Server Identity & Email, System & Diagnostics, Chassis & Bay Layout Builder, Zpool / ZFS Thresholds, Global Drive Thresholds & TLER, Custom Drive Overrides, and System Information.
+
+6. **Help & Docs**:
+   - Built-in documentation reader with live search filtering rendering Markdown guides directly from `./docs`.

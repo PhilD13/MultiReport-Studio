@@ -1,23 +1,77 @@
 # Server Identity & Email Setup Guide
 
-Multi-Report delivers automated status reports directly to your inbox via standard SMTP or Google/Microsoft OAuth 2.0.
+MultiReport Studio delivers automated storage status reports and critical hardware failure alerts directly to your inbox via standard SMTP or Google/Microsoft OAuth 2.0 (XOAUTH2).
 
-## 1. TrueNAS Mail Auto-Discovery
+---
+
+## 1. TrueNAS Mail Auto-Discovery (Recommended)
+
 If you already configured outgoing mail in the TrueNAS SCALE Web GUI under **System Settings -> General -> Email**:
-1. Open **Configuration -> Server & Email Setup**.
-2. Click **Auto-Import from TrueNAS**.
-3. The engine will query TrueNAS middlewared via the host socket and automatically populate your outgoing server, port, and security credentials.
 
-## 2. Using Gmail with an App Password (Recommended)
-Google blocks standard account passwords on SMTP. To send emails via Gmail:
+1. In MultiReport Studio, open **Configuration -> Server Identity & Email**.
+2. Click **Auto-Import from TrueNAS** in the top action bar.
+3. The engine connects to TrueNAS middlewared over the host socket (`/var/run/middleware/middlewared.sock`) or namespace bridge.
+4. It automatically imports your outgoing server, port, security encryption mode, credentials, and OAuth tokens.
+5. Click **Save Page**, then click **Send Test Email** to verify delivery.
+
+---
+
+## 2. Using Gmail with an App Password
+
+Google blocks standard account passwords on SMTP connections. To send reports via Gmail:
+
 1. Ensure **2-Step Verification** is enabled on your Google Account.
 2. Go to [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
-3. Create a new App Password (e.g. name it `TrueNAS Monitor`).
+3. Generate a new App Password (name it e.g. `TrueNAS MultiReport`).
 4. Copy the generated 16-character code.
-5. In Multi-Report under **Server & Email Setup**:
+5. In MultiReport under **Server Identity & Email**:
    - **Outgoing SMTP Server**: `smtp.gmail.com`
    - **Port**: `587`
    - **Security**: `TLS`
-   - **Username**: `your_email@gmail.com`
-   - **Password**: `[Your 16-character App Password]`
+   - **Authentication Method**: `Password`
+   - **SMTP Username**: `your_email@gmail.com`
+   - **SMTP Password**: Paste your 16-character App Password (without spaces).
 6. Click **Save Page**, then click **Send Test Email**.
+
+> **Port & Protocol Rule:**
+> - **Port 587** requires **`TLS`** (STARTTLS).
+> - **Port 465** requires **`SSL`** (Implicit TLS).
+> Mismatches between port and security mode will cause connection timeouts.
+
+---
+
+## 3. OAuth 2.0 Authentication (Google & Microsoft 365)
+
+MultiReport Studio features native support for SASL XOAUTH2 token exchange:
+
+1. Under **Authentication Method**, select **OAuth 2.0**.
+2. Enter your:
+   - **Authenticated Email Address**
+   - **OAuth Client ID**
+   - **OAuth Client Secret**
+   - **OAuth Refresh Token**
+3. When dispatching emails, MultiReport securely contacts Google (`https://oauth2.googleapis.com/token`) or Microsoft (`https://login.microsoftonline.com/common/oauth2/v2.0/token`) to exchange the refresh token for a short-lived bearer token, authenticating seamlessly over SASL XOAUTH2.
+
+---
+
+## 4. Notification Routing & Alert Filters
+
+Under **Section 3 & 4: Notification Routing & Filter Conditions**:
+
+* **Primary Recipient Email(s)**: Comma-separated list of email addresses that receive routine scheduled storage reports.
+* **Alert / Warning Recipient Email**: Secondary address designated for critical failure and threshold alerts.
+* **Send on Alarm Only**: 
+  - When **checked**: MultiReport suppresses routine emails when all pools and drives are healthy (`ALL HEALTHY`), emailing you **only** when a drive develops a defect, temperature alert, or pool fault.
+  - When **unchecked**: You receive status reports on every scheduled run regardless of health.
+
+---
+
+## 5. Dynamic Subject Line Templates
+
+Under **Section 5: Dynamic Email Subject Line Templates**, you can customize subject lines for each alert level:
+
+* **Critical**: `*CRITICAL ERROR* SMART Testing Results for {hostname} *CRITICAL ERROR*`
+* **Warning**: `*WARNING* SMART Testing Results for {hostname} *WARNING*`
+* **Normal**: `SMART Testing Results for {hostname} - All is Good`
+
+The placeholder `{hostname}` automatically substitutes your server's configured display name.

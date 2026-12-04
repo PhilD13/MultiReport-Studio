@@ -1,18 +1,84 @@
 # Chassis Mapping & Physical Backplane Geometry
 
-Accurate server rack alignment requires knowing the exact physical bay a failing drive occupies.
+Accurate disk replacement requires knowing the exact physical bay a failing drive occupies. MultiReport Studio pairs a data-driven layout engine with direct hardware actuator commands to eliminate rack-side guesswork.
 
-## Supermicro Column-Major Geometry
-Supermicro enterprise chassis (such as the 36-Bay SC847 and 12-Bay CSE829) number drive bays in **column-major order starting from the bottom-left corner example**:
-- **Bay 00**: Bottom-left corner (Column 1, Row 1).
-- **Bay 01**: The drive directly above Bay 00 (Column 1, Row 2).
-- **Bay 06**: The bottom drive of the second column (Column 2, Row 1).
+---
 
-Multi-Report locks visual grid columns (`repeat(cols, 175px)`) inside horizontal scroll containers to ensure cards never wrap dynamically based on browser width, preserving the spatial relationship between your monitor and your server rack.
+## 1. Locked Grid Geometry (210px Standard)
 
-## Enclosure ID Routing (`Enc: #`) Examples:
-In this example when scanning LSI / Broadcom HBAs in a chassis:
-- **`Enc: 2`**: Front primary hot-swap backplane.
-- **`Enc: 1`**: Mid-chassis internal drive sleds (under the chassis lid).
-- **`Enc: 3`**: Rear hot-swap backplane (e.g. SC847 rear 12-bay array).
-- **`Onboard`**: Direct motherboard SATA headers, SATADOMs, and M.2 NVMe slots.
+Browser responsiveness often breaks server rack mental models: when a browser window is resized, responsive cards wrap unpredictably, breaking column and row relationships.
+
+MultiReport Studio locks all visual drive bay grids inside horizontal scroll containers using fixed **210px column dimensions**:
+
+```css
+display: grid;
+grid-template-columns: repeat(cols, 210px);
+gap: 8px;
+```
+
+Cards never wrap based on browser window width. Column 1 on your screen is always Column 1 on your server, whether viewing on a laptop or a widescreen workstation.
+
+---
+
+## 2. Server Geometry: Row-Major vs. Column-Major
+
+Server manufacturers use different conventions for physical drive bay numbering:
+
+| Specification | Supermicro Standard | QNAP Enterprise Standard | Dell PowerEdge Standard |
+| :--- | :--- | :--- | :--- |
+| **Numbering Progression** | **Column-Major**: Bottom-to-top up the column, then right to Col 2. | **Row-Major**: Left-to-right across the row, then up to Row 2. | **Row-Major**: Left-to-right across the row, then down to Row 2. |
+| **Origin Point** | **Bottom-Left**: Slot 00 is lower-left. | **Bottom-Left**: Bay 01 is lower-left (1-indexed). | **Top-Left**: Bay 00 is upper-left. |
+| **Indexing Base** | `0`-indexed (`Slot 00`) | `1`-indexed (`Bay 01`) | `0`-indexed (`Bay 00`) |
+
+### Quick Grid Transforms
+Under **Configuration -> Chassis & Bay Layout**, each compartment features quick transform buttons:
+* **Flip Row <-> Col (`swap_calls`)**: Transposes matrix orientation between row-major and column-major order.
+* **Invert Top <-> Bottom (`swap_vert`)**: Inverts vertical row origin.
+* **Invert Left <-> Right (`swap_horiz`)**: Inverts horizontal column origin.
+
+---
+
+## 3. 3-Point Orientation Calibration
+
+If you install a server into an unfamiliar rack or JBOD shelf, use the **3-Point Orientation Calibration** tool in the Chassis Builder:
+
+1. Select your target backplane from the **Target Backplane / Shelf** dropdown.
+2. Click **Blink 00 (Origin)**:
+   - MultiReport blinks hardware Slot 0. Look at your server: whichever physical caddy illuminates is your layout origin corner.
+3. Click **Blink 01 (Vector)**:
+   - If the caddy directly *above* Slot 00 illuminates -> your backplane is **Column-Major** (Supermicro).
+   - If the caddy directly to the *right* of Slot 00 illuminates -> your backplane is **Row-Major** (Dell / QNAP).
+4. Click **Blink Last (Corner)**:
+   - Blinks the highest-numbered hardware slot to confirm boundary limits.
+5. Use the quick transform buttons to match your screen layout to the physical server.
+
+Each calibration button illuminates an amber lightbulb icon with a 60-second auto-off countdown timer to prevent leaving locate LEDs blinking permanently in the datacenter.
+
+---
+
+## 4. Immutable Canonical Hardware Addressing
+
+Cosmetic bay labels (`Slot 00`, `Rear Bay 12`) can change, but electrical physical paths do not. MultiReport Studio identifies every slot using immutable canonical hardware addresses:
+
+* **SCSI Enclosure Services (SES)**: `Enc:<WWN_or_ID> Slot:<NUM>`
+  - Example: `Enc:0x5003048001dc1a3f Slot:0` (Identifies expander WWN and physical slot number).
+* **HBA Direct Targets**: `HBA:<PCI_BDF> Target:<NUM>`
+  - Example: `HBA:0000:02:00.0 Target:2` (Mid-chassis internal sled wired to HBA channel).
+* **Motherboard SATA / AHCI**: `AHCI:<PCI_BDF> Port:<NUM>`
+  - Example: `AHCI:0000:00:1f.2 Port:1` (Motherboard SATA header for rear boot caddies).
+* **PCIe NVMe Slots**: `NVMe:<PCI_BDF> NS:<NUM>`
+  - Example: `NVMe:0000:01:00.0 NS:1` (U.2 / M.2 PCIe carrier slot).
+
+---
+
+## 5. Standby Expansion Shelf Lifecycle
+
+External SAS JBOD shelves (e.g. QNAP REXP-1220U-RP, Supermicro SC836) are often powered down when backup archives or secondary pools are idle.
+
+MultiReport Studio continuously monitors expander WWNs on the SCSI bus:
+* **When Powered Off / In Standby**:
+  - The shelf collapses into an informational card displaying its backplane WWN.
+  - The slot drift auditor **skips** auditing the offline shelf, preventing hundreds of false "MISSING DRIVE" alarms.
+  - In email reports, the shelf renders as a clean `[STANDBY SHELF]` row noting that the unit is powered off.
+* **When Powered Back On**:
+  - The shelf is re-detected on the bus and immediately unfolds back into its full interactive grid across the Dashboard and Case Builder.
