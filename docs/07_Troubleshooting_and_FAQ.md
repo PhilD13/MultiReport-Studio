@@ -3,8 +3,8 @@
 ---
 
 ### Q1: The web UI doesn't reactively update when I change a setting.
-- **Cause**: NiceGUI streams UI events over a persistent WebSocket connection. If you access the server through a reverse proxy (e.g. Nginx, Cloudflare, Traefik) that lacks WebSocket headers or has aggressive timeouts, the socket may disconnect.
-- **Resolution**:
+* **Cause**: NiceGUI streams UI events over a persistent WebSocket connection. If you access the server through a reverse proxy (e.g. Nginx, Cloudflare, Traefik, TrueNAS web proxy) that lacks WebSocket headers or has aggressive timeouts, the socket will drop.
+* **Resolution**:
   1. Open Developer Tools (**F12**) -> **Console** tab. Filter by **Errors** only.
   2. If you see `WebSocket connection failed` or `Mixed Content`:
      - In Nginx, ensure `proxy_set_header Upgrade $http_upgrade;` and `proxy_set_header Connection "upgrade";` are enabled.
@@ -14,30 +14,57 @@
 ---
 
 ### Q2: Why does Gmail test email fail with "Connection unexpectedly closed"?
-- **Cause**: Port and security protocol mismatch.
+* **Cause**: Port and security encryption protocol mismatch.
   - **Port 465** requires **`SSL`** (Implicit TLS).
   - **Port 587** requires **`TLS`** (STARTTLS).
-- **Resolution**:
+* **Resolution**:
   - If using `smtp.gmail.com`: Set Port to **587** and Security to **TLS**.
-  - Google requires a 16-character **App Password**; regular account passwords will be rejected.
+  - Google requires a 16-character **App Password**; regular account passwords will be rejected. Generate one at [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
 
 ---
 
 ### Q3: Why does a SAS drive display "—" for Pending and UDMA CRC errors?
-- **Cause**: SAS (SCSI) drives do not have ATA Attributes 197 (Current Pending) or 199 (UDMA CRC).
-- **Explanation**: SAS drives manage pending sectors internally in controller firmware and communicate over serial PHY links rather than UltraDMA. Reallocated sectors are tracked via the **SCSI Grown Defect List**, and read/write errors are tracked via the **SCSI Error Counter Log**. Displaying `—` is accurate for SAS drives.
+* **Cause**: SAS (SCSI) drives do not have ATA Attributes 197 (Current Pending) or 199 (UDMA CRC).
+* **Explanation**: SAS drives manage pending sectors internally in controller firmware and communicate over point-to-point differential serial PHY links rather than UltraDMA. Reallocated sectors are tracked via the **SCSI Grown Defect List (G-List)**, and read/write errors are tracked via the **SCSI Error Counter Log**. Displaying `—` is accurate for SAS drives.
 
 ---
 
-### Q4: How do I verify my OpenZFS userspace matches the TrueNAS host kernel?
-- Open **Configuration -> System Information**.
-- Review **Card 2: OpenZFS Storage Engine Parity**.
-- A green badge reading **`MATCHED 1:1`** confirms that your container's `zfsutils-linux` matches the host kernel module (e.g. `v2.3.9`), preventing ioctl version conflicts.
+### Q4: Why does `smartctl` report 219 billion command timeouts or trillions of hours on Seagate drives?
+* **Cause**: Seagate packs multiple integers into a single 48-bit raw register.
+* **Explanation**: 
+  - **Attribute 188 (`Command_Timeout`)**: A 48-bit integer packing three 16-bit words: Total Timeouts, Timeouts $> 5$s, and Timeouts $> 7$s (e.g. raw `219,046,674,483` = `0x3300330033` = 51 timeouts in each bucket).
+  - **Attribute 9 (`Power_On_Hours`)**: Older firmware packs millisecond timestamps into the high 32 bits.
+* **MultiReport Solution**: The built-in `SmartJsonDecoder` applies bitwise masking (`raw & 0xFFFF`), extracting the true integer count (e.g. 51 timeouts) matching Seagate's onboard FARM telemetry.
 
 ---
 
-### Q5: How do I restore from a TrueNAS configuration backup?
-1. In the web GUI under **Configuration -> System Information**, click **Download TrueNAS Backup (.tar.gz)**.
-2. If your TrueNAS host OS ever fails or you migrate to new hardware, perform a fresh installation of TrueNAS SCALE on the boot device.
-3. In the official TrueNAS Web GUI, navigate to **System Settings -> General -> Manage Configuration -> Upload Config**.
-4. Upload the downloaded `.tar.gz` bundle. TrueNAS will restore all datasets, users, network settings, and encryption keys, and reboot into your configured state.
+### Q5: Why did read-only `badblocks` pass with 0 errors on a drive showing 8 pending sectors?
+* **Cause**: Hard drives **never** reallocate or clear pending sectors during read operations.
+* **Explanation**: 
+  - Attribute 197 (`Current_Pending_Sector`) indicates a weak sector awaiting verification. When `badblocks -sv` reads the disk, it only issues read commands. If the drive recovers the sector via ECC or read retries, Linux sees a successful read, but the drive keeps the sector flagged as pending.
+  - Hard drive microcode requires a **WRITE** command to test and resolve a pending sector.
+  - If the sector is in unallocated ZFS space or in the vendor-reserved System Area, host reads will never find it.
+* **Resolution**: If the drive passes full surface sweeps and long self-tests without error, acknowledge the count in **Configuration -> Custom Drive Overrides** using `pending_sectors_offset`.
+
+---
+
+### Q6: Why does an external expansion chassis show as "Standby / Powered Off"?
+* **Cause**: MultiReport Studio monitors SCSI Enclosure Services (SES) WWNs in `/sys/class/enclosure/`.
+* **Explanation**: When an external JBOD shelf (e.g. QNAP REXP-1220U-RP, Supermicro SC836) is powered down, MultiReport detects the link state and collapses the shelf into an informational standby card. It intentionally **skips** slot drift auditing for that shelf, preventing dozens of false "MISSING DRIVE" alarms.
+
+---
+
+### Q7: How do I export raw SMART data (.json or .txt) without using SSH?
+* Open **Diagnostics & Thermals** -> **Section 3: Drive Surface Sweeps & Diagnostics**.
+* Select your target drive from the dropdown.
+* Click **Export SMART (.json)** for machine-readable telemetry, or **Export SMART (.txt)** for human-readable diagnostics.
+* Your browser will download the file immediately. You can also export directly from the **Bay Details Modal** on the Dashboard.
+
+---
+
+### Q8: How do I run the automated unit test suite inside the container?
+* On your TrueNAS host CLI, run:
+  ```bash
+  sudo docker compose exec multireport-gui python3 -m unittest discover tests
+  ```
+* This executes all 26 automated unit tests against the container's Python 3.12 environment in $\approx 0.02$ seconds.
