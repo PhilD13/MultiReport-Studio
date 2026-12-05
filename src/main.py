@@ -2,9 +2,10 @@
 src/main.py
 Main application entry point for Multi-Report Storage Manager GUI.
 Initializes NiceGUI, FastAPI endpoints, HAL backends, and background workers.
-Features persistent URL hash routing and session memory across browser refreshes (F5).
+Features persistent URL hash routing and host LAN IP binding reporting in bridge mode.
 """
 
+import os
 import asyncio
 import logging
 from pathlib import Path
@@ -72,13 +73,7 @@ from src.hal.simulator import SimulatorBackend
 from src.process.scheduler import AutomatedScheduler
 from src.process.telemetry import TelemetryEngine
 from src.core.chassis import ChassisEngine
-
-from src.ui.layout import setup_theme, render_header
-from src.ui.views.dashboard import render_dashboard_view
-from src.ui.views.diagnostics_wizard import render_diagnostics_view
-from src.ui.views.reports_viewer import render_reports_view
-from src.ui.views.terminal_console import render_terminal_view
-from src.ui.views.config_hub import render_config_hub_view
+from src.utils.system_info import SystemInfoCollector
 
 config_mgr = ConfigManager()
 config = config_mgr.config
@@ -108,6 +103,15 @@ def start_background_workers():
     asyncio.create_task(
         telemetry.start(config.system.telemetry_poll_interval_seconds)
     )
+
+    # Log prominent network access banner for host LAN discovery
+    host_ip = SystemInfoCollector.get_host_lan_ip()
+    host_port = SystemInfoCollector.get_host_port()
+    logger.info("=" * 64)
+    logger.info(f"  MultiReport Studio is online!")
+    logger.info(f"  👉 Web GUI URL (Host LAN): http://{host_ip}:{host_port}")
+    logger.info(f"  👉 Container Port        : 8080 (Bridge Mode)")
+    logger.info("=" * 64)
 
 
 @ui.page("/")
