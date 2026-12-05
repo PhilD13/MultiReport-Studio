@@ -6,14 +6,17 @@ services:
     container_name: multireport-gui
     restart: unless-stopped
     privileged: true
-    network_mode: "host"
     pid: "host"
     security_opt:
       - apparmor:unconfined
+    ports:
+      - "${PORT:-8085}:8080"
     environment:
       - PYTHONUNBUFFERED=1
       - PYTHONPATH=/app
       - CONFIG_FILE=/config/master_config.json
+      - HOST_IP=${HOST_IP:-localhost}
+      - HOST_PORT=${PORT:-8085}
     tmpfs:
       - /tmp:size=512M,mode=1777
     volumes:
