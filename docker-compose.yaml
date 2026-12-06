@@ -1,9 +1,9 @@
 services:
-  multireport-gui:
+  multireport-studio:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: multireport-gui
+    container_name: multireport-studio
     restart: unless-stopped
     privileged: true
     pid: "host"
