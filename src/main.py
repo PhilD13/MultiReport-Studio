@@ -2,7 +2,8 @@
 src/main.py
 Main application entry point for Multi-Report Storage Manager GUI.
 Initializes NiceGUI, FastAPI endpoints, HAL backends, and background workers.
-Features persistent URL hash routing, bridge network port-forwarding, and host LAN IP discovery.
+Features persistent URL hash routing, isolated bridge container port binding (8080),
+and host LAN IP discovery.
 """
 
 import os
@@ -117,7 +118,7 @@ def start_background_workers():
     logger.info("=" * 64)
     logger.info("  MultiReport Studio is online!")
     logger.info(f"  👉 Web GUI URL (Host LAN): http://{host_ip}:{host_port}")
-    logger.info("  👉 Container Port        : 8080 (Bridge Mode)")
+    logger.info("  👉 Network Mode          : Bridge (Isolated)")
     logger.info("=" * 64)
 
 
@@ -210,15 +211,12 @@ def main_page():
 
 
 if __name__ in {"__main__", "__mp_main__"}:
-    # In Bridge mode, container listens on 8080 and Docker forwards HOST_PORT -> 8080.
-    # In Host mode, container binds directly to PORT on the host interfaces.
-    is_host_mode = os.environ.get("HOST_PORT") is None and os.environ.get("PORT") is not None
-    bind_port = int(os.environ.get("PORT", "8080")) if is_host_mode else 8080
-
+    # In Bridge mode, the container web server always listens on internal port 8080.
+    # Docker Compose and deploy.py handle all external host port mapping (e.g. 8085 -> 8080).
     ui.run(
         title="MultiReport Studio",
         host="0.0.0.0",
-        port=bind_port,
+        port=8080,
         reload=False,
         show=False,
         storage_secret="multireport_secret_key_change_in_prod",
