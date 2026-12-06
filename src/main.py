@@ -2,7 +2,7 @@
 src/main.py
 Main application entry point for Multi-Report Storage Manager GUI.
 Initializes NiceGUI, FastAPI endpoints, HAL backends, and background workers.
-Features persistent URL hash routing and host LAN IP binding reporting in bridge mode.
+Features persistent URL hash routing, bridge network port-forwarding, and host LAN IP discovery.
 """
 
 import os
@@ -75,6 +75,13 @@ from src.process.telemetry import TelemetryEngine
 from src.core.chassis import ChassisEngine
 from src.utils.system_info import SystemInfoCollector
 
+from src.ui.layout import setup_theme, render_header
+from src.ui.views.dashboard import render_dashboard_view
+from src.ui.views.diagnostics_wizard import render_diagnostics_view
+from src.ui.views.reports_viewer import render_reports_view
+from src.ui.views.terminal_console import render_terminal_view
+from src.ui.views.config_hub import render_config_hub_view
+
 config_mgr = ConfigManager()
 config = config_mgr.config
 
@@ -108,9 +115,9 @@ def start_background_workers():
     host_ip = SystemInfoCollector.get_host_lan_ip()
     host_port = SystemInfoCollector.get_host_port()
     logger.info("=" * 64)
-    logger.info(f"  MultiReport Studio is online!")
+    logger.info("  MultiReport Studio is online!")
     logger.info(f"  👉 Web GUI URL (Host LAN): http://{host_ip}:{host_port}")
-    logger.info(f"  👉 Container Port        : 8080 (Bridge Mode)")
+    logger.info("  👉 Container Port        : 8080 (Bridge Mode)")
     logger.info("=" * 64)
 
 
@@ -203,10 +210,15 @@ def main_page():
 
 
 if __name__ in {"__main__", "__mp_main__"}:
+    # In Bridge mode, container listens on 8080 and Docker forwards HOST_PORT -> 8080.
+    # In Host mode, container binds directly to PORT on the host interfaces.
+    is_host_mode = os.environ.get("HOST_PORT") is None and os.environ.get("PORT") is not None
+    bind_port = int(os.environ.get("PORT", "8080")) if is_host_mode else 8080
+
     ui.run(
         title="MultiReport Studio",
         host="0.0.0.0",
-        port=8080,
+        port=bind_port,
         reload=False,
         show=False,
         storage_secret="multireport_secret_key_change_in_prod",
