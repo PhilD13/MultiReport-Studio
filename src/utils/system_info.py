@@ -3,7 +3,8 @@ src/utils/system_info.py
 Gathers host TrueNAS appliance metrics, OpenZFS ABI parity, ARC statistics,
 discovers all storage controllers (active/standby HBAs, AHCI, NVMe),
 backplane expanders, and creates TrueNAS configuration database backups.
-Includes generic host LAN IP and mapped port resolution for bridge networking.
+Includes generic host LAN IP, mapped port resolution, and container runtime environment audit.
+Pure backend utility with zero UI code.
 """
 
 import os
@@ -69,7 +70,7 @@ class StorageControllerInfo:
 
 
 class SystemInfoCollector:
-    """Collects platform, kernel, OpenZFS, toolchain, and ARC telemetry."""
+    """Collects platform, kernel, OpenZFS, toolchain, container runtime, and ARC telemetry."""
 
     @classmethod
     def get_host_lan_ip(cls) -> str:
@@ -118,6 +119,25 @@ class SystemInfoCollector:
             if val and val.isdigit():
                 return int(val)
         return 8085
+
+    @classmethod
+    def get_container_environment(cls) -> Dict[str, Any]:
+        """Audits the container runtime, bridge port mappings, and host socket mounts."""
+        host_ip = cls.get_host_lan_ip()
+        host_port = cls.get_host_port()
+        is_host_net = os.environ.get("HOST_PORT") is None and Path("/run/udev").exists()
+
+        return {
+            "python_version": platform.python_version(),
+            "debian_version": "Debian 13 (Trixie)",
+            "network_mode": "Host Network" if is_host_net else "Bridge (Port Mapped)",
+            "host_ip": host_ip,
+            "host_port": host_port,
+            "web_url": f"http://{host_ip}:{host_port}",
+            "middleware_socket": Path("/var/run/middleware/middlewared.sock").exists(),
+            "udev_database": Path("/run/udev").exists(),
+            "tmpfs_isolated": Path("/tmp").exists(),
+        }
 
     @staticmethod
     def get_truenas_release() -> Tuple[str, str]:
@@ -463,4 +483,174 @@ class SystemInfoCollector:
                 except Exception as e:
                     logger.debug(f"Error querying {tool_name} index {idx}: {e}")
 
-        # --------------------------------------
+        # -------------------------------------------------------------
+        # 2. Motherboard SATA/AHCI & NVMe Controllers via lspci
+        # -------------------------------------------------------------
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "lspci", "-vmm",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await proc.communicate()
+            blocks = stdout.decode("utf-8", errors="replace").split("\n\n")
+
+            for blk in blocks:
+                lines = blk.strip().splitlines()
+                pci_entry: Dict[str, str] = {}
+                for l in lines:
+                    if ":" in l:
+                        k, v = l.split(":", 1)
+                        pci_entry[k.strip().lower()] = v.strip()
+
+                cls_str = pci_entry.get("class", "").lower()
+                slot = pci_entry.get("slot", "").lower()
+                dev_name = pci_entry.get("device", "")
+                vendor_name = pci_entry.get("vendor", "")
+
+                is_storage = any(x in cls_str for x in ("sata", "ahci", "non-volatile", "nvme", "storage", "scsi", "raid"))
+                if not is_storage:
+                    continue
+
+                if any(s in slot for s in discovered_pci_slots):
+                    continue
+
+                if "nvme" in cls_str or "non-volatile" in cls_str:
+                    c_type = "PCIe NVMe Host Controller"
+                elif "sata" in cls_str or "ahci" in cls_str:
+                    c_type = "SATA / AHCI Host Controller"
+                elif "raid" in cls_str:
+                    c_type = "Hardware RAID Controller"
+                else:
+                    c_type = "Storage Controller"
+
+                d_count = pcie_drive_counts.get(slot, 0)
+                is_active = (d_count > 0)
+
+                controllers.append(
+                    StorageControllerInfo(
+                        name=f"{vendor_name} {dev_name}".strip(),
+                        controller_type=c_type,
+                        pcie_slot=slot,
+                        driver_tool="kernel_pci",
+                        is_active=is_active,
+                        drive_count=d_count,
+                    )
+                )
+
+        except Exception as e:
+            logger.debug(f"Error parsing lspci for controllers: {e}")
+
+        return controllers
+
+    @classmethod
+    async def generate_truenas_backup(
+        cls,
+        include_secret: bool = True,
+    ) -> Tuple[bool, str, Optional[Path]]:
+        nsenter_bin = shutil.which("nsenter")
+        if not nsenter_bin:
+            return False, "nsenter utility not found in container.", None
+
+        hostname = socket.gethostname() or "truenas"
+        ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        reports_dir = _resolve_reports_dir()
+        target_filename = f"truenas_config_{hostname}_{ts}.tar.gz"
+        target_path = reports_dir / target_filename
+
+        check_proc = await asyncio.create_subprocess_exec(
+            nsenter_bin, "-t", "1", "-m", "test", "-f", "/data/freenas-v1.db"
+        )
+        await check_proc.wait()
+        if check_proc.returncode != 0:
+            return False, "TrueNAS database (/data/freenas-v1.db) was not found on host.", None
+
+        files_to_pack = ["freenas-v1.db"]
+        if include_secret:
+            s_check = await asyncio.create_subprocess_exec(
+                nsenter_bin, "-t", "1", "-m", "test", "-f", "/data/pwenc_secret"
+            )
+            await s_check.wait()
+            if s_check.returncode == 0:
+                files_to_pack.append("pwenc_secret")
+            else:
+                logger.warning("pwenc_secret was not found on host /data/.")
+
+        cmd = [nsenter_bin, "-t", "1", "-m", "tar", "-czf", "-", "-C", "/data"] + files_to_pack
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await proc.communicate()
+
+            if proc.returncode != 0 or not stdout:
+                return False, f"Archive creation failed: {stderr.decode('utf-8', errors='replace')}", None
+
+            with open(target_path, "wb") as f:
+                f.write(stdout)
+
+            size_mb = round(len(stdout) / (1024 * 1024), 2)
+            msg = f"Archive created: {target_filename} ({size_mb} MB, {len(files_to_pack)} files)"
+            logger.info(msg)
+            return True, msg, target_path
+
+        except Exception as e:
+            logger.error(f"Error generating TrueNAS backup: {e}")
+            return False, f"Exception during backup creation: {e}", None
+
+    @classmethod
+    async def build_forum_markdown_summary(cls, config_mgr, hal, chassis_engine) -> str:
+        hostname = config_mgr.config.system.host_display_name or socket.gethostname()
+        release, codename = cls.get_truenas_release()
+        kernel = cls.get_kernel_info()
+        cpu_model, cpu_cores = cls.get_cpu_info()
+        mem = cls.get_memory_info()
+        arc = cls.get_zfs_arc_stats()
+        zfs_parity = await cls.get_zfs_parity_info()
+        tools = await cls.get_tool_versions()
+        ctrls = await cls.get_all_storage_controllers()
+
+        disks = await hal.get_disks()
+        pools = await hal.get_zpools()
+
+        pool_strs = [f"{p.name} ({p.health}, {p.used_human}/{p.size_human})" for p in pools]
+        pool_line = ", ".join(pool_strs) if pool_strs else "None"
+
+        ctrl_summaries = []
+        for c in ctrls:
+            stat = f"Active ({c.drive_count} Disks)" if c.is_active else "Standby / Idle"
+            ctrl_summaries.append(f"{c.name} [{stat}]")
+        ctrl_line = "; ".join(ctrl_summaries) if ctrl_summaries else "AHCI / Onboard SATA"
+
+        exp_list = []
+        for c in ctrls:
+            exp_list.extend(c.expanders)
+        exp_line = ", ".join(exp_list) if exp_list else "Direct Backplane / Caddy Wiring"
+
+        chassis_name = chassis_engine.config.name or "Storage System"
+        rack = f" [{chassis_engine.config.rack_location}]" if chassis_engine.config.rack_location else ""
+        arc_summary = f"{arc['size']} (Hit Ratio: {arc['hit_ratio']})" if arc["available"] else "N/A"
+        web_url = f"http://{cls.get_host_lan_ip()}:{cls.get_host_port()}"
+
+        lines = [
+            "### TrueNAS SCALE System Specifications",
+            f"- **Host System**: `{hostname}` — {release} ({codename})",
+            f"- **Web GUI URL**: `{web_url}`",
+            f"- **Kernel**: `Linux {kernel}` ({platform.machine()})",
+            f"- **Processor**: {cpu_model} ({cpu_cores} Cores)",
+            f"- **System Memory**: {mem['total']} (Used: {mem['used']}, Free: {mem['free']})",
+            f"- **OpenZFS ARC**: {arc_summary}",
+            f"- **OpenZFS Engine**: Userspace `{zfs_parity['userspace']}` | Kernel Module `{zfs_parity['kernel']}` ({zfs_parity['status_text']})",
+            f"- **Diagnostics Suite**: `smartmontools {tools.get('smartmontools', '7.5')}`, `nvme-cli {tools.get('nvme_cli', 'Installed')}`",
+            f"- **Storage Controllers**: {ctrl_line}",
+            f"- **Backplane Expanders**: {exp_line}",
+            f"- **Active Pools**: {pool_line}",
+            f"- **Physical Disks**: {len(disks)} Drives Monitored",
+            f"- **Chassis Layout**: {chassis_name}{rack}",
+            f"- **Reporting Engine**: MultiReport Studio Native Engine (Python {platform.python_version()})",
+        ]
+
+        return "\n".join(lines)

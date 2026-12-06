@@ -2,7 +2,7 @@
 src/ui/views/system_info.py
 Renders the System Information & TrueNAS Configuration Backup view.
 Displays OpenZFS ABI parity, ARC statistics, all storage controllers (active/standby),
-backplane expanders, and enables on-demand TrueNAS database downloads.
+backplane expanders, bridge network mode, host access URLs, and enables on-demand TrueNAS database downloads.
 """
 
 from pathlib import Path
@@ -303,7 +303,7 @@ def render_system_info_view(
                         )
 
                     # -------------------------------------------------------------
-                    # CARD 4: CONTAINER RUNTIME & INTEGRATIONS
+                    # CARD 4: CONTAINER RUNTIME & SOCKETS
                     # -------------------------------------------------------------
                     with ui.card().classes(
                         "w-full p-4 bg-white border border-slate-300 shadow-sm"
@@ -329,6 +329,15 @@ def render_system_info_view(
                         info_row(
                             "Container Base Distribution",
                             container_env["debian_version"],
+                        )
+                        info_row(
+                            "Container Network Mode",
+                            container_env.get("network_mode", "Bridge (Port Mapped)"),
+                        )
+                        info_row(
+                            "Host Web GUI URL",
+                            container_env.get("web_url", "http://localhost:8085"),
+                            is_mono=True,
                         )
                         info_row(
                             "TrueNAS Middleware Socket",
