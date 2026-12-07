@@ -1,5 +1,6 @@
 MultiReport Studio - Access Information
 ======================================
+Service Name  : multireport-studio
 Network Mode  : bridge
 Assigned Port : 8085
 Network URL   : http://192.168.1.120:8085
