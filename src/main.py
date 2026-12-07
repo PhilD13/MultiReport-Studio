@@ -2,11 +2,12 @@
 src/main.py
 Main application entry point for Multi-Report Storage Manager GUI.
 Initializes NiceGUI, FastAPI endpoints, HAL backends, and background workers.
-Features persistent URL hash routing, isolated bridge container port binding (8080),
-and host LAN IP discovery.
+Features dynamic browser tab titles with server name branding, persistent URL hash
+routing, and isolated bridge container port binding (8080).
 """
 
 import os
+import socket
 import asyncio
 import logging
 from pathlib import Path
@@ -115,8 +116,9 @@ def start_background_workers():
     # Log prominent network access banner for host LAN discovery
     host_ip = SystemInfoCollector.get_host_lan_ip()
     host_port = SystemInfoCollector.get_host_port()
+    host_name = config.system.host_display_name or socket.gethostname()
     logger.info("=" * 64)
-    logger.info("  MultiReport Studio is online!")
+    logger.info(f"  MultiReport Studio online for [{host_name}]!")
     logger.info(f"  👉 Web GUI URL (Host LAN): http://{host_ip}:{host_port}")
     logger.info("  👉 Network Mode          : Bridge (Isolated)")
     logger.info("=" * 64)
@@ -125,31 +127,16 @@ def start_background_workers():
 @ui.page("/")
 def main_page():
     setup_theme()
-    banner_updater = None
+    host_name = config.system.host_display_name or socket.gethostname()
+    sim_tag = " (Simulated)" if config.system.simulator_mode else ""
+    ui.page_title(f"[{host_name}] MultiReport Studio{sim_tag}")
 
     # Retrieve last active tab from user session storage or fallback to dashboard
     initial_tab = app.storage.user.get("active_tab", "dashboard")
     if initial_tab not in VALID_TABS:
         initial_tab = "dashboard"
 
-    async def handle_mode_change(e):
-        global hal
-        is_sim = e.value
-        config.system.simulator_mode = is_sim
-        config_mgr.save()
-        hal = SimulatorBackend() if is_sim else HostSystemBackend()
-        telemetry.hal = hal
-        scheduler.hal = hal
-
-        if banner_updater:
-            banner_updater(is_sim)
-
-        ui.notify(
-            f"Hardware backend switched to: {'SIMULATOR' if is_sim else 'LIVE HARDWARE'}",
-            type="info" if is_sim else "warning",
-        )
-
-    render_header(config_mgr, handle_mode_change)
+    render_header(config_mgr)
 
     with ui.tabs().classes(
         "w-full bg-slate-800 text-white shadow-sm flex-wrap border-b border-slate-700"
@@ -165,7 +152,7 @@ def main_page():
         "w-full p-4 md:p-6 bg-slate-100 min-h-[calc(100vh-120px)]"
     ) as panels:
         with ui.tab_panel(tab_dashboard).classes("gap-4"):
-            banner_updater = render_dashboard_view(config_mgr, hal, chassis_engine)
+            render_dashboard_view(config_mgr, hal, chassis_engine)
 
         with ui.tab_panel(tab_diagnostics):
             render_diagnostics_view(config_mgr, hal, telemetry)
@@ -213,8 +200,9 @@ def main_page():
 if __name__ in {"__main__", "__mp_main__"}:
     # In Bridge mode, the container web server always listens on internal port 8080.
     # Docker Compose and deploy.py handle all external host port mapping (e.g. 8085 -> 8080).
+    initial_host = config.system.host_display_name or "Storage System"
     ui.run(
-        title="MultiReport Studio",
+        title=f"[{initial_host}] MultiReport Studio",
         host="0.0.0.0",
         port=8080,
         reload=False,

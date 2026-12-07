@@ -275,6 +275,7 @@ class ThresholdEvaluator:
         return badges
 
     def generate_subject_line(self, highest_alert: AlertLevel, hostname: str) -> str:
+        """Generates dynamic email subject line using {hostname} placeholder without hardcoded server hacks."""
         notif = self.config.notifications
         if highest_alert == AlertLevel.CRIT:
             raw = notif.subject_critical or "*CRITICAL ERROR* SMART Testing Results for {hostname} *CRITICAL ERROR*"
@@ -283,7 +284,4 @@ class ThresholdEvaluator:
         else:
             raw = notif.subject_normal or "SMART Testing Results for {hostname} - All is Good"
 
-        subject = raw.replace("{hostname}", hostname)
-        if hostname.lower() != "neo":
-            subject = subject.replace("for neo", f"for {hostname}").replace("neo —", f"{hostname} —")
-        return subject
+        return raw.replace("{hostname}", hostname)
