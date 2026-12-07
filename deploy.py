@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 deploy.py
-Pre-flight launcher and deployment manager for MultiReport Studio.
+Pre-flight launcher, service orchestrator, and test runner for MultiReport Studio.
 Supports both 'bridge' and 'host' networking modes on TrueNAS SCALE and generic Linux servers.
 
 Usage:
@@ -10,6 +10,8 @@ Usage:
     ./deploy.py restart
     ./deploy.py down
     ./deploy.py logs -f
+    ./deploy.py test         # Runs automated unit tests inside the container
+    ./deploy.py test -v      # Runs unit tests with verbose output
 """
 
 import os
@@ -26,6 +28,7 @@ TXT_INFO_FILE = BASE_DIR / "ACCESS_INFO.txt"
 HTML_INFO_FILE = BASE_DIR / "OPEN_WEB_UI.html"
 
 DEFAULT_PORT = 8085
+STANDARD_SERVICE_NAME = "multireport-studio"
 
 
 def find_compose_file() -> Path:
@@ -50,7 +53,7 @@ def detect_service_name() -> str:
                 return m.group(1).strip()
         except Exception:
             pass
-    return "multireport-gui"
+    return STANDARD_SERVICE_NAME
 
 
 SERVICE_NAME = detect_service_name()
@@ -67,7 +70,7 @@ def check_docker() -> None:
         )
     except FileNotFoundError:
         print("\n[ERROR] 'docker' command was not found on this system.")
-        print("  - If running on TrueNAS, ensure you are on TrueNAS SCALE 24.10+ (Electric Eel) or newer.")
+        print("  - If running on TrueNAS, ensure you are on TrueNAS SCALE 24.10+ or newer.")
         print("  - If running on generic Linux (Debian/Ubuntu/Fedora), install Docker via:")
         print("    curl -fsSL https://get.docker.com | sh\n")
         sys.exit(1)
@@ -127,9 +130,9 @@ def is_port_in_use(port: int) -> bool:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(("0.0.0.0", port))
-            return False  # Successfully bound -> Port is 100% free!
+            return False
         except OSError:
-            return True   # Port is bound by another service on this host
+            return True
 
 
 def get_own_container_id() -> str | None:
@@ -213,6 +216,7 @@ def write_access_files(port: int, host_ip: str, network_mode: str) -> None:
     txt_content = (
         f"MultiReport Studio - Access Information\n"
         f"======================================\n"
+        f"Service Name  : {SERVICE_NAME}\n"
         f"Network Mode  : {network_mode}\n"
         f"Assigned Port : {port}\n"
         f"Network URL   : {network_url}\n"
@@ -251,10 +255,34 @@ def write_access_files(port: int, host_ip: str, network_mode: str) -> None:
             pass
 
 
+def run_container_tests(test_args: list[str]) -> int:
+    """Executes the test suite inside the container environment."""
+    container_id = get_own_container_id()
+    if container_id:
+        cmd = ["docker", "compose", "exec", SERVICE_NAME, "python3", "-m", "unittest", "discover", "tests"]
+        if test_args:
+            cmd.extend(test_args)
+        print(f"[*] Executing unit tests in running container ({SERVICE_NAME})...\n")
+    else:
+        cmd = ["docker", "compose", "run", "--rm", SERVICE_NAME, "python3", "-m", "unittest", "discover", "tests"]
+        if test_args:
+            cmd.extend(test_args)
+        print(f"[*] Executing unit tests in one-shot container ({SERVICE_NAME})...\n")
+
+    return subprocess.call(cmd, cwd=BASE_DIR)
+
+
 def main() -> None:
     check_docker()
 
-    compose_args = sys.argv[1:] if len(sys.argv) > 1 else ["up", "-d"]
+    raw_args = sys.argv[1:] if len(sys.argv) > 1 else ["up", "-d"]
+
+    # Handle './deploy.py test' subcommand
+    if raw_args and raw_args[0] == "test":
+        ret = run_container_tests(raw_args[1:])
+        sys.exit(ret)
+
+    compose_args = raw_args
     network_mode = detect_network_mode()
     host_ip = get_host_ip()
     desired_port = read_env_port()
