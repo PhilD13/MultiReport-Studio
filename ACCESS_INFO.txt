@@ -1,0 +1,9 @@
+MultiReport Studio - Access Information
+======================================
+Network Mode  : bridge
+Assigned Port : 8085
+Network URL   : http://192.168.1.120:8085
+Local URL     : http://localhost:8085
+
+Tip: If accessing this folder over an SMB/NFS share,
+double-click OPEN_WEB_UI.html to open the application directly in your browser.

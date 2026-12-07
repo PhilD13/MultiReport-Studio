@@ -4,9 +4,9 @@ ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1. Enable Debian contrib (for zfsutils-linux OpenZFS 2.3.9)
+# 1. Enable Debian contrib (for zfsutils-linux OpenZFS 2.3.x)
 # 2. Add trixie-backports (for smartmontools 7.5)
-# 3. Install core Linux storage diagnostics suite (including sg3-utils, ledmon, and udev)
+# 3. Install core Linux storage diagnostics suite (including ethtool, ipmitool, lm-sensors, mdadm)
 RUN set -x && \
     if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
         sed -i 's/Components: main/Components: main contrib/' /etc/apt/sources.list.d/debian.sources; \
@@ -41,6 +41,10 @@ RUN set -x && \
         dmidecode \
         hostname \
         net-tools \
+        ethtool \
+        ipmitool \
+        lm-sensors \
+        mdadm \
         tar \
         bzip2 \
         unzip \
@@ -62,9 +66,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ /app/src/
 COPY tests/ /app/tests/
-COPY entrypoint.sh /app/entrypoint.sh
-RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 
 EXPOSE 8080
 
-ENTRYPOINT ["/app/entrypoint.sh"]
+ENTRYPOINT ["python3", "src/main.py"]
