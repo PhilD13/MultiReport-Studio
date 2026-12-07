@@ -2,7 +2,7 @@
 src/core/reporting/collector.py
 Aggregates live storage, SMART, chassis, OpenZFS telemetry, and micro-badges into a report snapshot.
 Auto-annotates GPT partuuids in vdev trees and evaluates custom drive baseline offsets.
-Strictly enforces psutil as a mandatory container dependency with dynamic /proc/meminfo fallbacks.
+Enforces psutil as a core container dependency for authoritative memory telemetry.
 Dynamically resolves OS distribution and release without hardcoded machine fingerprints.
 """
 
@@ -126,7 +126,7 @@ class ReportDataCollector:
 
     @staticmethod
     def _get_memory_stats() -> Tuple[str, str, str]:
-        """Calculates memory metrics via psutil with safe /proc/meminfo fallback."""
+        """Calculates memory metrics via psutil."""
         try:
             mem = psutil.virtual_memory()
             total_gi = f"{round(mem.total / (1024**3))} GiB"
@@ -134,32 +134,7 @@ class ReportDataCollector:
             free_gi = f"{round(mem.available / (1024**3))} GiB"
             return total_gi, used_gi, free_gi
         except Exception:
-            pass
-
-        # Fallback reading /proc/meminfo directly
-        try:
-            meminfo = {}
-            with open("/proc/meminfo", "r") as f:
-                for line in f:
-                    parts = line.split(":")
-                    if len(parts) == 2:
-                        val = parts[1].strip().split()[0]
-                        if val.isdigit():
-                            meminfo[parts[0].strip()] = int(val) * 1024
-
-            if "MemTotal" in meminfo:
-                total_b = meminfo["MemTotal"]
-                free_b = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
-                used_b = max(0, total_b - free_b)
-                return (
-                    f"{round(total_b / (1024**3))} GiB",
-                    f"{round(used_b / (1024**3))} GiB",
-                    f"{round(free_b / (1024**3))} GiB",
-                )
-        except Exception:
-            pass
-
-        return "Unknown", "Unknown", "Unknown"
+            return "Unknown", "Unknown", "Unknown"
 
     @staticmethod
     def _get_dtd_date() -> str:
