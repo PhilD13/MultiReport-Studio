@@ -5,6 +5,7 @@ discovers all storage controllers (active/standby HBAs, AHCI, NVMe),
 backplane expanders, and creates TrueNAS configuration database backups.
 Includes generic host LAN IP, mapped port resolution, and container runtime environment audit.
 Pure backend utility with zero UI code.
+Standardized for MultiReport Studio.
 """
 
 import os
@@ -128,6 +129,8 @@ class SystemInfoCollector:
         is_host_net = os.environ.get("HOST_PORT") is None and Path("/run/udev").exists()
 
         return {
+            "application_name": "MultiReport Studio",
+            "service_name": "multireport-studio",
             "python_version": platform.python_version(),
             "debian_version": "Debian 13 (Trixie)",
             "network_mode": "Host Network" if is_host_net else "Bridge (Port Mapped)",
@@ -690,7 +693,7 @@ class SystemInfoCollector:
         web_url = f"http://{cls.get_host_lan_ip()}:{cls.get_host_port()}"
 
         lines = [
-            "### TrueNAS SCALE System Specifications",
+            "### MultiReport Studio — Storage System Specifications",
             f"- **Host System**: `{hostname}` — {release} ({codename})",
             f"- **Web GUI URL**: `{web_url}`",
             f"- **Kernel**: `Linux {kernel}` ({platform.machine()})",
