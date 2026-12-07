@@ -141,41 +141,67 @@ class SystemInfoCollector:
 
     @staticmethod
     def get_truenas_release() -> Tuple[str, str]:
-        """Resolves TrueNAS release name and codename from host mounts."""
+        """Resolves TrueNAS release name and codename dynamically without hardcoded machine fallbacks."""
         ver_file = Path("/etc/version")
         raw_version = ""
+        is_truenas = False
+
         if ver_file.exists():
             try:
                 raw = ver_file.read_text(encoding="utf-8", errors="replace").strip()
                 if raw:
                     raw_version = raw.replace("TrueNAS-SCALE-", "").strip()
+                    is_truenas = True
             except Exception:
                 pass
 
-        if not raw_version:
-            raw_version = "25.04.2.6"
+        codename = ""
+        host_os_name = ""
 
-        codename = "Fangtooth"
-        for prefix, c_name in TRUENAS_CODENAME_MAP.items():
-            if raw_version.startswith(prefix):
-                codename = c_name
-                break
+        # Probe host OS release files
+        for os_file in (Path("/etc/host-os-release"), Path("/etc/os-release")):
+            if os_file.exists():
+                try:
+                    content = os_file.read_text(encoding="utf-8", errors="replace")
+                    m_code = re.search(r'VERSION_CODENAME="?([^"\n]+)"?', content)
+                    if m_code and m_code.group(1).lower() not in ("trixie", "bookworm", "bullseye", "debian"):
+                        codename = m_code.group(1).capitalize()
 
-        host_os_file = Path("/etc/host-os-release")
-        if host_os_file.exists():
-            try:
-                content = host_os_file.read_text(encoding="utf-8", errors="replace")
-                m = re.search(r'VERSION_CODENAME="?([^"\n]+)"?', content)
-                if m and m.group(1).lower() not in ("trixie", "bookworm", "bullseye", "debian"):
-                    codename = m.group(1).capitalize()
-            except Exception:
-                pass
+                    m_pretty = re.search(r'PRETTY_NAME="?([^"\n]+)"?', content)
+                    if m_pretty:
+                        pretty = m_pretty.group(1).strip()
+                        if "TrueNAS" in pretty:
+                            is_truenas = True
+                        host_os_name = pretty
 
-        return f"TrueNAS SCALE {raw_version}", codename
+                    if not raw_version:
+                        m_ver = re.search(r'VERSION_ID="?([^"\n]+)"?', content)
+                        if m_ver:
+                            raw_version = m_ver.group(1).strip()
+                except Exception:
+                    pass
+
+        if is_truenas:
+            if not codename and raw_version:
+                for prefix, c_name in TRUENAS_CODENAME_MAP.items():
+                    if raw_version.startswith(prefix):
+                        codename = c_name
+                        break
+            final_codename = codename or "SCALE"
+            final_release = f"TrueNAS SCALE {raw_version}".strip() if raw_version else "TrueNAS SCALE"
+            return final_release, final_codename
+
+        # Generic Linux Server fallback (Fedora, Ubuntu, Debian, Proxmox)
+        if host_os_name:
+            final_codename = codename or platform.system()
+            return host_os_name, final_codename
+
+        return f"Linux {platform.system()}", platform.release()
 
     @staticmethod
     def get_kernel_info() -> str:
-        return platform.release() or "6.12.15-production+truenas"
+        """Returns running Linux kernel release string without hardcoded host names."""
+        return platform.release() or "Unknown Kernel"
 
     @staticmethod
     def get_uptime_string() -> str:
@@ -206,6 +232,7 @@ class SystemInfoCollector:
 
     @staticmethod
     def get_memory_info() -> Dict[str, str]:
+        """Calculates memory metrics via psutil with safe /proc/meminfo fallback."""
         import psutil
 
         try:
@@ -217,7 +244,34 @@ class SystemInfoCollector:
                 "percent": f"{mem.percent}%",
             }
         except Exception:
-            return {"total": "—", "used": "—", "free": "—", "percent": "—"}
+            pass
+
+        # Fallback parsing /proc/meminfo directly
+        try:
+            meminfo = {}
+            with open("/proc/meminfo", "r") as f:
+                for line in f:
+                    parts = line.split(":")
+                    if len(parts) == 2:
+                        val = parts[1].strip().split()[0]
+                        if val.isdigit():
+                            meminfo[parts[0].strip()] = int(val) * 1024
+
+            if "MemTotal" in meminfo:
+                total_b = meminfo["MemTotal"]
+                free_b = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+                used_b = max(0, total_b - free_b)
+                pct = round((used_b / total_b * 100), 1) if total_b > 0 else 0
+                return {
+                    "total": f"{round(total_b / (1024**3), 1)} GiB",
+                    "used": f"{round(used_b / (1024**3), 1)} GiB",
+                    "free": f"{round(free_b / (1024**3), 1)} GiB",
+                    "percent": f"{pct}%",
+                }
+        except Exception:
+            pass
+
+        return {"total": "—", "used": "—", "free": "—", "percent": "—"}
 
     @staticmethod
     def get_zfs_arc_stats() -> Dict[str, Any]:
@@ -322,7 +376,7 @@ class SystemInfoCollector:
             )
             stdout, _ = await proc.communicate()
             m = re.search(r"smartctl\s+([0-9\.]+)\s+([0-9\-]+)", stdout.decode("utf-8", errors="replace"))
-            tools["smartmontools"] = f"v{m.group(1)} (r{m.group(2)})" if m else "7.5 (Trixie)"
+            tools["smartmontools"] = f"v{m.group(1)} (r{m.group(2)})" if m else "Installed"
         except Exception:
             tools["smartmontools"] = "Not found"
 
