@@ -39,3 +39,4 @@ venv/
 .vscode/
 .idea/
 .DS_Store
+ACCESS_INFO.txt
