@@ -3,8 +3,10 @@ src/core/chassis/locator.py
 Enterprise Hardware & Backplane Scanner matching map_disks.py logic.
 Scans SCSI Enclosure Services (SES), cascaded SAS2/SAS3 expanders,
 internal sleds, direct motherboard storage, and manages physical bay LED blinking.
-Updated to prioritize direct SCSI SEND DIAGNOSTIC (sg_ses) execution on /dev/sgX
-over inert sysfs writes (fixing QNAP REXP-1220U-RP caddy locate LEDs).
+Prioritizes direct SCSI SEND DIAGNOSTIC (sg_ses) execution on /dev/sgX
+over inert sysfs writes (fixing QNAP REXP-1220U-RP and expander caddy locate LEDs).
+Dynamically discovers PCIe AHCI controllers and correlates front/rear expander topologies
+without hardcoded server-specific host numbers or PCI addresses.
 """
 
 import os
@@ -114,6 +116,20 @@ def resolve_block_serial(dev_name: str) -> str:
         return normalize_serial(out.strip().splitlines()[0])
 
     return ""
+
+
+def detect_primary_ahci_pci_bdf() -> str:
+    """
+    Dynamically identifies the primary motherboard AHCI SATA controller PCI address
+    by scanning sysfs PCI drivers. Replaces hardcoded motherboard PCI addresses.
+    """
+    ahci_driver_dir = Path("/sys/bus/pci/drivers/ahci")
+    if ahci_driver_dir.exists():
+        for entry in sorted(ahci_driver_dir.iterdir()):
+            if re.match(r'^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$', entry.name):
+                return entry.name
+
+    return "onboard"
 
 
 @dataclass
@@ -378,7 +394,7 @@ class ChassisLocator:
                     if target_slot_dir:
                         break
 
-        # 4. RESOLVE SCSI GENERIC NODE (/dev/sgX) FOR SG_SES (PRIORITY 1)
+        # 4. Resolve SCSI Generic Node (/dev/sgX) for sg_ses (Priority 1)
         sg_bin = cls.find_tool("sg_ses")
         sg_node = ""
 
@@ -391,14 +407,13 @@ class ChassisLocator:
                         sg_node = f"/dev/{f.name}"
                         break
 
-        # B. Resolve via SCSI host correlation in lsscsi -g (Resolves QNAP /dev/sg21 on host 14)
+        # B. Resolve via SCSI host correlation in lsscsi -g
         if not sg_node and (dev_host_num >= 0 or target_enc_id) and shutil.which("lsscsi"):
             rc, out = subprocess.getstatusoutput("lsscsi -g")
             if rc == 0:
                 host_str = f"[{dev_host_num}:" if dev_host_num >= 0 else ""
                 for line in out.splitlines():
                     if "enclosu" in line.lower() or "enclosure" in line.lower():
-                        # Direct SCSI host match (e.g. [14:0:9:0] matches [14:)
                         if host_str and host_str in line:
                             m = re.search(r'(/dev/sg[0-9]+)', line)
                             if m:
@@ -410,7 +425,7 @@ class ChassisLocator:
                                 sg_node = m.group(1)
                                 break
 
-        # C. Resolve via QNAP or SAS expander model search in lsscsi -g
+        # C. Resolve via vendor expander model search in lsscsi -g
         if not sg_node and shutil.which("lsscsi"):
             rc, out = subprocess.getstatusoutput("lsscsi -g")
             if rc == 0:
@@ -422,7 +437,7 @@ class ChassisLocator:
                                 sg_node = m.group(1)
                                 break
 
-        # EXECUTE SG_SES DIRECTLY IF SCSI GENERIC NODE IS FOUND (BYPASSES INERT SYSFS)
+        # Execute sg_ses directly if SCSI generic node is found
         if sg_node and sg_bin:
             set_flag = "--set=ident" if state else "--clear=ident"
             cmd = [sg_bin, f"--dev-slot-num={target_slot_num}", set_flag, sg_node]
@@ -439,7 +454,7 @@ class ChassisLocator:
             except Exception as e:
                 logger.error(f"sg_ses execution failed on {sg_node}: {e}")
 
-        # 5. FALLBACK TO SYSFS LOCATE WRITE ONLY IF SG_SES FAILED OR UNAVAILABLE
+        # 5. Fallback to sysfs locate write if sg_ses was unavailable or failed
         if target_slot_dir:
             locate_file = target_slot_dir / "locate"
             if locate_file.exists():
@@ -465,8 +480,7 @@ class ChassisLocator:
     def scan_sysfs_ses_enclosures(cls) -> Tuple[List[DiscoveredHardwareSlot], Set[str]]:
         """
         Authoritative backplane scanner reading /sys/class/enclosure/.
-        Processes real physical SAS expanders (BPN-, SAS2X, SAS3X) and LSI direct sleds.
-        Parses actual backplane capacity and distinguishes primary internal host from secondary expansion hosts.
+        Processes physical SAS expanders and direct sleds dynamically without hardcoded host IDs.
         """
         discovered: List[DiscoveredHardwareSlot] = []
         seen_serials: Set[str] = set()
@@ -496,7 +510,11 @@ class ChassisLocator:
                         pass
 
         saved_front_serials: Set[str] = set()
-        for cfg_path in [Path("/config/user/chassis_layout.json"), Path("/config/chassis_layout.json"), PROJECT_ROOT / "config" / "user" / "chassis_layout.json"]:
+        for cfg_path in [
+            Path("/config/user/chassis_layout.json"),
+            Path("/config/chassis_layout.json"),
+            PROJECT_ROOT / "config" / "user" / "chassis_layout.json"
+        ]:
             if cfg_path.exists():
                 try:
                     with open(cfg_path, "r", encoding="utf-8") as f:
@@ -535,6 +553,9 @@ class ChassisLocator:
 
         primary_host = max(host_scores.keys(), key=lambda h: host_scores[h]) if host_scores else -1
 
+        # Track whether an internal front compartment has already been assigned on the primary host
+        has_assigned_front = False
+
         for enc_dir in sorted(enc_root.iterdir()):
             if not enc_dir.is_dir():
                 continue
@@ -570,6 +591,14 @@ class ChassisLocator:
             components_cnt = int((enc_dir / "components").read_text().strip()) if (enc_dir / "components").exists() else 0
             illum_mode = IlluminationMode.OOB_SES
 
+            # Check if this enclosure represents a secondary/rear backplane dynamically
+            is_rear_expander = (
+                "rear" in model.lower()
+                or "rear" in enc_id.lower()
+                or "back" in model.lower()
+                or (components_cnt == 12 and has_assigned_front and not is_secondary_host)
+            )
+
             if is_secondary_host:
                 c_id = f"shelf_host{host_num}_{enc_id}"
                 is_ext = True
@@ -599,7 +628,8 @@ class ChassisLocator:
                 is_ext = False
                 rows, cols = 6, 4
                 capacity = 24
-            elif components_cnt == 12 and ("30" in enc_id or "expander" in enc_id or host_num == 8):
+                has_assigned_front = True
+            elif components_cnt == 12 and is_rear_expander:
                 c_id, c_name = "rear", "Rear Hot-Swap (12 Bays)"
                 is_ext = False
                 rows, cols = 3, 4
@@ -609,6 +639,7 @@ class ChassisLocator:
                 is_ext = False
                 rows, cols = 3, 4
                 capacity = 12
+                has_assigned_front = True
             else:
                 c_id, c_name = f"enc_{enc_id}", f"Enclosure {model or enc_id}"
                 is_ext = False
@@ -686,8 +717,11 @@ class ChassisLocator:
                         )
                     )
 
-        # Direct-attached internal LSI sleds (Neo 4 inside sleds on targets 0..3)
-        lsi_expander_hosts = {s.controller_index for s in discovered if s.controller_tool == "ses" and ("SAS" in s.model or "front" in s.compartment_id)}
+        # Direct-attached internal LSI sleds (e.g. Mid-chassis sleds on targets 0..3)
+        lsi_expander_hosts = {
+            s.controller_index for s in discovered
+            if s.controller_tool == "ses" and ("SAS" in s.model or "front" in s.compartment_id)
+        }
         for key, (dev_name, pci_bdf) in dev_hbtl_map.items():
             h_str, t_str = key.split(":")
             h_num = int(h_str)
@@ -734,7 +768,7 @@ class ChassisLocator:
         """
         Scans LSI/Broadcom controllers using sas2ircu/sas3ircu/storcli.
         Parses Logical ID (WWN) and Numslots directly from enclosure blocks,
-        using multi-factor scoring to prevent primary/expansion controller inversion.
+        using capacity-aware multi-factor scoring to prevent controller inversion.
         """
         discovered: List[DiscoveredHardwareSlot] = []
         hba_serials: Set[str] = set()
@@ -752,7 +786,11 @@ class ChassisLocator:
         seen_keys: Set[str] = set()
 
         saved_front_serials: Set[str] = set()
-        for cfg_path in [Path("/config/user/chassis_layout.json"), Path("/config/chassis_layout.json"), PROJECT_ROOT / "config" / "user" / "chassis_layout.json"]:
+        for cfg_path in [
+            Path("/config/user/chassis_layout.json"),
+            Path("/config/chassis_layout.json"),
+            PROJECT_ROOT / "config" / "user" / "chassis_layout.json"
+        ]:
             if cfg_path.exists():
                 try:
                     with open(cfg_path, "r", encoding="utf-8") as f:
@@ -927,9 +965,16 @@ class ChassisLocator:
                     enc_tag = exp_wwn_str if exp_wwn_str else f"ctrl{ctrl_idx}_enc{enc}"
                     canonical_addr = f"Enc:{enc_tag} Slot:{raw_slot}"
 
-                    # Primary Head Chassis
+                    # Primary Head Chassis - Capacity-Aware Classification
                     if is_primary:
-                        if enc == "2":
+                        # 1. Check if enclosure represents internal mid-chassis sleds
+                        is_internal_tray = (
+                            parsed_capacity == 4
+                            or enc == "1"
+                            or (raw_slot <= 3 and any("inside" in c.lower() for c in pdata.get("enclosures", set())))
+                        )
+
+                        if parsed_capacity >= 24 or (enc == "2" and not is_internal_tray):
                             is_24bay = any(s > 11 for s in raw_slots_found if s != 24) or parsed_capacity >= 24
                             rows = 6 if is_24bay else 3
                             col_num = (raw_slot // rows) + 1
@@ -960,7 +1005,7 @@ class ChassisLocator:
                                 address=canonical_addr,
                             )
 
-                        elif enc == "1":
+                        elif is_internal_tray:
                             internal_idx = (raw_slot - 4) if raw_slot >= 4 else raw_slot
                             slot_obj = DiscoveredHardwareSlot(
                                 serial=serial,
@@ -988,7 +1033,7 @@ class ChassisLocator:
                                 address=f"HBA:{ctrl_bdf} Target:{internal_idx}",
                             )
 
-                        elif enc == "3":
+                        elif parsed_capacity == 12 or enc == "3":
                             rows = 3
                             col_num = (raw_slot // rows) + 1
                             row_num = (raw_slot % rows) + 1
@@ -1043,7 +1088,7 @@ class ChassisLocator:
                                 address=canonical_addr,
                             )
 
-                    # Secondary External Controller (Owen Controller 0 with SC836, Neo Controller 0 with QNAP)
+                    # Secondary External Controller (e.g. SC836, QNAP REXP shelves)
                     else:
                         shelf_id = f"shelf_ctrl{ctrl_idx}_enc{enc}"
 
@@ -1108,13 +1153,15 @@ class ChassisLocator:
     def scan_motherboard_direct_drives(cls, hba_serials: Set[str]) -> List[DiscoveredHardwareSlot]:
         """
         Discovers motherboard-attached SATA drives, SATADOMs, and PCIe NVMe devices.
-        Maps slot_raw to physical SATA port numbers (e.g. 1, 2) while normalizing
-        slot_normalized to 0-indexed compartment positions (0, 1) to prevent duplicate mapping.
+        Maps slot_raw to physical SATA port numbers while normalizing slot_normalized
+        to 0-indexed compartment positions. Uses dynamic AHCI PCI BDF discovery.
         """
         discovered: List[DiscoveredHardwareSlot] = []
         block_dir = Path("/sys/block")
         if not block_dir.exists():
             return discovered
+
+        primary_ahci_bdf = detect_primary_ahci_pci_bdf()
 
         satadom_idx = 0
         m2_idx = 0
@@ -1171,7 +1218,7 @@ class ChassisLocator:
                 continue
 
             pci_m = re.search(r'/([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])/', real_path_str)
-            pci_bdf = pci_m.group(1) if pci_m else "0000:00:1f.2"
+            pci_bdf = pci_m.group(1) if pci_m else primary_ahci_bdf
 
             if "nvme" in dev_name:
                 ns_m = re.search(r'nvme\d+n(\d+)', dev_name)
@@ -1261,7 +1308,7 @@ class ChassisLocator:
         """
         Master authoritative multi-controller hardware scanner.
         Intelligently merges SES backplane slots and LSI controller slots, guaranteeing that
-        secondary controllers and external expansion shelves are NEVER discarded.
+        secondary controllers and external expansion shelves are preserved.
         """
         ses_slots, ses_serials = cls.scan_sysfs_ses_enclosures()
         lsi_slots, hba_serials, controllers = cls.scan_lsi_controllers()
@@ -1294,7 +1341,7 @@ class ChassisLocator:
                 DiscoveredController(
                     tool="ahci",
                     index=0,
-                    name="Intel SATA Controller [AHCI]",
+                    name="Intel/AMD SATA Controller [AHCI]",
                     is_active=True,
                     drive_count=onboard_sata_cnt,
                     enclosures={"Motherboard SATA (Rear Boot)"}
@@ -1514,7 +1561,6 @@ class ChassisLocator:
         top_candidates = [s for s in hw_slots if s.compartment_id == "top" and not s.is_external]
         top_candidates.sort(key=lambda x: x.slot_raw)
 
-        # Rear candidates: check SES expander rear slots, or fallback to sequential motherboard SATA rear slots
         rear_candidates = [s for s in hw_slots if s.compartment_id == "rear" and not s.is_external]
         if not rear_candidates:
             rear_candidates = [s for s in onboard_slots if s.compartment_id == "rear"]
@@ -1536,7 +1582,7 @@ class ChassisLocator:
             all_nums = [int(m.group(0)) for s in comp.slots if (m := re.search(r'\d+', s.slot_id))]
             is_zero_indexed = (min(all_nums) == 0) if all_nums else True
 
-            # 1. FRONT COMPARTMENT (1:1 Hardware slot index binding)
+            # 1. Front Compartment (1:1 Hardware slot index binding)
             if comp.id == "front":
                 for slot_pos, slot in enumerate(comp.slots):
                     m = re.search(r'\d+', slot.slot_id)
@@ -1548,7 +1594,7 @@ class ChassisLocator:
                     else:
                         cls._clear_slot(slot)
 
-            # 2. MID-CHASSIS INTERNAL COMPARTMENT (Sequential physical port mapping)
+            # 2. Mid-Chassis Internal Compartment (Sequential physical port mapping)
             elif comp.id == "top":
                 for idx, slot in enumerate(comp.slots):
                     if idx < len(top_candidates):
@@ -1557,7 +1603,7 @@ class ChassisLocator:
                     else:
                         cls._clear_slot(slot)
 
-            # 3. REAR COMPARTMENT (Sequential or slot index mapping)
+            # 3. Rear Compartment (Sequential or slot index mapping)
             elif comp.id == "rear":
                 if len(comp.slots) > 4 and all_nums:
                     for slot_pos, slot in enumerate(comp.slots):
@@ -1577,7 +1623,7 @@ class ChassisLocator:
                         else:
                             cls._clear_slot(slot)
 
-            # 4. INTERNAL BOOT COMPARTMENT (M.2 NVMe / SATADOM)
+            # 4. Internal Boot Compartment (M.2 NVMe / SATADOM)
             elif comp.id in ("boot", "dom"):
                 for idx, slot in enumerate(comp.slots):
                     if idx < len(boot_candidates):
@@ -1586,7 +1632,7 @@ class ChassisLocator:
                     else:
                         cls._clear_slot(slot)
 
-            # 5. EXTERNAL EXPANSION SHELVES (QNAP / SC836 / JBODs)
+            # 5. External Expansion Shelves (QNAP / SC836 / JBODs)
             elif comp.is_external or comp.id.startswith("shelf_"):
                 for slot_pos, slot in enumerate(comp.slots):
                     m = re.search(r'\d+', slot.slot_id)
