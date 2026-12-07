@@ -1,15 +1,17 @@
 """
 src/config/manager.py
 Manages two-tier configuration, schema reconciliation, and persistence.
-Exclusively manages single monolithic master_config.json under /config/user/.
+Exclusively manages single monolithic master_config.json under /config/user/
+with automated .bak snapshots and corrupted JSON failover recovery.
 """
 
 import os
 import json
+import time
 import shutil
 import logging
 from pathlib import Path
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, Tuple, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 logger = logging.getLogger("multireport.config.manager")
@@ -52,26 +54,33 @@ def _resolve_config_paths() -> Tuple[Path, Path]:
     return base_file, user_file
 
 
-BASE_FILE, USER_FILE = _resolve_config_paths()
+DEFAULT_BASE_FILE, DEFAULT_USER_FILE = _resolve_config_paths()
 
 from src.config.models import MasterConfig
 
 
 class ConfigManager:
-    """Manages two-tier configuration and safe additive reconciliation."""
+    """Manages two-tier configuration, safe additive reconciliation, and .bak recovery."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        user_file: Optional[Path] = None,
+        base_file: Optional[Path] = None,
+    ):
+        self.user_file: Path = user_file or DEFAULT_USER_FILE
+        self.base_file: Path = base_file or DEFAULT_BASE_FILE
+        self.bak_file: Path = self.user_file.with_suffix(".json.bak")
         self.is_first_run: bool = False
         self.config: MasterConfig = self.load()
 
     def _load_base_blueprint(self) -> Dict[str, Any]:
         """Loads the read-only base blueprint shipped with the application."""
-        if BASE_FILE.exists():
+        if self.base_file.exists():
             try:
-                with open(BASE_FILE, "r", encoding="utf-8") as f:
+                with open(self.base_file, "r", encoding="utf-8") as f:
                     return json.load(f)
             except Exception as e:
-                logger.error(f"Error loading base template from {BASE_FILE}: {e}")
+                logger.error(f"Error loading base template from {self.base_file}: {e}")
         return MasterConfig().model_dump()
 
     def _reconcile_dictionaries(self, user_dict: dict, base_dict: dict) -> bool:
@@ -89,19 +98,55 @@ class ConfigManager:
         return modified
 
     def load(self) -> MasterConfig:
+        """Loads, reconciles, and validates user configuration with automatic .bak recovery."""
         base_data = self._load_base_blueprint()
 
-        if not USER_FILE.exists():
-            logger.info(f"User config not found at {USER_FILE}. Initializing from base blueprint.")
+        if not self.user_file.exists():
+            # Check if a .bak exists (in case user_file was accidentally deleted)
+            if self.bak_file.exists():
+                try:
+                    shutil.copy(str(self.bak_file), str(self.user_file))
+                    logger.warning("Restored master_config.json from existing .bak file.")
+                except Exception as e:
+                    logger.error(f"Failed to restore from .bak file: {e}")
+
+        if not self.user_file.exists():
+            logger.info(f"User config not found at {self.user_file}. Initializing from base blueprint.")
             self.is_first_run = True
             self.config = MasterConfig.model_validate(base_data)
             self.save()
             return self.config
 
+        user_data = None
         try:
-            with open(USER_FILE, "r", encoding="utf-8") as f:
+            with open(self.user_file, "r", encoding="utf-8") as f:
                 user_data = json.load(f)
+        except (json.JSONDecodeError, OSError) as decode_err:
+            logger.error(f"Syntax error reading {self.user_file}: {decode_err}")
+            # Quarantine the corrupted file so user changes are not permanently lost
+            corrupt_target = self.user_file.with_name(
+                f"{self.user_file.stem}_corrupted_{int(time.time())}.json"
+            )
+            try:
+                shutil.copy(str(self.user_file), str(corrupt_target))
+                logger.warning(f"Quarantined corrupted configuration to {corrupt_target}")
+            except Exception:
+                pass
 
+            # Attempt recovery from .bak file
+            if self.bak_file.exists():
+                try:
+                    with open(self.bak_file, "r", encoding="utf-8") as f:
+                        user_data = json.load(f)
+                    logger.warning(f"Successfully recovered configuration from backup: {self.bak_file}")
+                except Exception as bak_err:
+                    logger.error(f"Backup file {self.bak_file} also invalid: {bak_err}")
+
+            if user_data is None:
+                logger.warning("Falling back to base blueprint defaults.")
+                user_data = base_data
+
+        try:
             new_keys_added = self._reconcile_dictionaries(user_data, base_data)
             user_data["version"] = base_data.get("version", "5.0.0")
 
@@ -118,22 +163,30 @@ class ConfigManager:
             return self.config
 
         except Exception as e:
-            logger.error(f"Failed to load {USER_FILE}, falling back to base template: {e}")
+            logger.error(f"Failed to validate config model, falling back to base template: {e}")
             self.config = MasterConfig.model_validate(base_data)
             return self.config
 
     def save(self) -> bool:
-        """Atomically saves user configuration to config/user/master_config.json."""
+        """Atomically saves configuration to master_config.json with .bak snapshotting."""
         try:
-            USER_FILE.parent.mkdir(parents=True, exist_ok=True)
-            temp_json = USER_FILE.with_suffix(".tmp")
+            self.user_file.parent.mkdir(parents=True, exist_ok=True)
+
+            # Snapshot existing good configuration to .bak prior to replacing
+            if self.user_file.exists():
+                try:
+                    shutil.copy(str(self.user_file), str(self.bak_file))
+                except Exception as e:
+                    logger.debug(f"Could not create .bak file: {e}")
+
+            temp_json = self.user_file.with_suffix(".tmp")
             with open(temp_json, "w", encoding="utf-8") as f:
                 f.write(self.config.model_dump_json(indent=2))
             try:
-                temp_json.replace(USER_FILE)
+                temp_json.replace(self.user_file)
             except OSError:
-                shutil.move(str(temp_json), str(USER_FILE))
-            logger.info(f"Saved master configuration to {USER_FILE}")
+                shutil.move(str(temp_json), str(self.user_file))
+            logger.info(f"Saved master configuration to {self.user_file}")
             return True
         except Exception as e:
             logger.error(f"Save failed: {e}")

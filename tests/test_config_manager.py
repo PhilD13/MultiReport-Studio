@@ -1,10 +1,11 @@
 """
 tests/test_config_manager.py
-Automated test suite verifying:
-  1. Transparent migration from legacy monolithic master_config.json to modular stores.
-  2. Loading and schema validation across modular JSON files (server, system, thresholds, overrides).
-  3. Targeted sub-file saves (e.g. save_custom_overrides only writes custom_overrides.json).
-  4. Automatic pruning of all-zero override entries on disk.
+Automated test suite verifying the monolithic ConfigManager engine:
+  1. Cold-boot default initialization from base blueprint.
+  2. Loading existing master_config.json and preserving custom settings.
+  3. Additive schema reconciliation of missing keys from base blueprint.
+  4. Atomic saving (.tmp cleanup) and automated .bak snapshotting.
+  5. Corrupted JSON quarantine and automatic fallback to .bak / base defaults.
 Runs offline in isolated temporary directories.
 """
 
@@ -22,41 +23,41 @@ from src.config.manager import ConfigManager
 from src.config.models import MasterConfig, CustomDriveOverride
 
 
-class TestModularConfigManager(unittest.TestCase):
+class TestConfigManager(unittest.TestCase):
 
     def setUp(self):
         self.test_dir = Path(tempfile.mkdtemp(prefix="multireport_cfg_test_"))
         self.user_dir = self.test_dir / "user"
         self.user_dir.mkdir(parents=True, exist_ok=True)
 
+        self.user_file = self.user_dir / "master_config.json"
         self.base_file = self.test_dir / "base_config.json"
+
+        # Create clean base blueprint
         base_data = MasterConfig().model_dump()
+        base_data["system"]["host_display_name"] = "BaseDefaultHost"
         with open(self.base_file, "w", encoding="utf-8") as f:
             json.dump(base_data, f, indent=2)
 
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
-    def test_01_first_boot_creates_all_modular_files(self):
-        """When no configuration exists, ConfigManager must initialize all modular JSON stores."""
-        mgr = ConfigManager(user_dir=self.user_dir, base_file=self.base_file)
+    def test_01_cold_boot_initializes_from_base_blueprint(self):
+        """When master_config.json does not exist, ConfigManager initializes it from base blueprint."""
+        self.assertFalse(self.user_file.exists())
+
+        mgr = ConfigManager(user_file=self.user_file, base_file=self.base_file)
         self.assertTrue(mgr.is_first_run)
+        self.assertTrue(self.user_file.exists())
+        self.assertEqual(mgr.config.system.host_display_name, "BaseDefaultHost")
 
-        # Verify all modular files are created on disk
-        self.assertTrue((self.user_dir / "system.json").exists())
-        self.assertTrue((self.user_dir / "server.json").exists())
-        self.assertTrue((self.user_dir / "thresholds.json").exists())
-        self.assertTrue((self.user_dir / "selftest.json").exists())
-        self.assertTrue((self.user_dir / "custom_overrides.json").exists())
-
-    def test_02_legacy_master_config_migration(self):
-        """A legacy monolithic master_config.json must migrate seamlessly into modular files."""
-        legacy_file = self.user_dir / "master_config.json"
-        legacy_data = MasterConfig().model_dump()
-        legacy_data["system"]["host_display_name"] = "MigratedServerOwen"
-        legacy_data["notifications"]["from_address"] = "owen@example.com"
-        legacy_data["custom_drives"] = {
-            "SDM_SERIAL_OWEN": {
+    def test_02_load_existing_config_retains_custom_values(self):
+        """Existing user settings and custom drive overrides must be loaded intact."""
+        existing_data = MasterConfig().model_dump()
+        existing_data["system"]["host_display_name"] = "CustomServerOwen"
+        existing_data["notifications"]["from_address"] = "owen@example.com"
+        existing_data["custom_drives"] = {
+            "SDM_SERIAL": {
                 "reallocated_sectors_offset": 0,
                 "pending_sectors_offset": 8,
                 "offline_unc_offset": 0,
@@ -64,60 +65,96 @@ class TestModularConfigManager(unittest.TestCase):
                 "command_timeouts_offset": 0,
             }
         }
+        with open(self.user_file, "w", encoding="utf-8") as f:
+            json.dump(existing_data, f, indent=2)
 
-        with open(legacy_file, "w", encoding="utf-8") as f:
-            json.dump(legacy_data, f, indent=2)
-
-        # Initialize manager: should trigger transparent migration
-        mgr = ConfigManager(user_dir=self.user_dir, base_file=self.base_file)
-
-        # Verify memory values migrated
-        self.assertEqual(mgr.config.system.host_display_name, "MigratedServerOwen")
+        mgr = ConfigManager(user_file=self.user_file, base_file=self.base_file)
+        self.assertEqual(mgr.config.system.host_display_name, "CustomServerOwen")
         self.assertEqual(mgr.config.notifications.from_address, "owen@example.com")
-        self.assertEqual(mgr.config.custom_drives["SDM_SERIAL_OWEN"].pending_sectors_offset, 8)
+        self.assertIn("SDM_SERIAL", mgr.config.custom_drives)
+        self.assertEqual(mgr.config.custom_drives["SDM_SERIAL"].pending_sectors_offset, 8)
 
-        # Verify modular files were created on disk with exact values
-        with open(self.user_dir / "server.json", "r") as f:
-            server_disk = json.load(f)
-            self.assertEqual(server_disk.get("from_address"), "owen@example.com")
+    def test_03_reconciliation_adds_missing_keys_from_base(self):
+        """Missing sections or new defaults must be added additively without overwriting existing settings."""
+        partial_data = {
+            "version": "4.0.0",
+            "system": {
+                "host_display_name": "Neo",
+                "schedule_mode": "Daily",
+            },
+        }
+        with open(self.user_file, "w", encoding="utf-8") as f:
+            json.dump(partial_data, f, indent=2)
 
-        with open(self.user_dir / "custom_overrides.json", "r") as f:
-            overrides_disk = json.load(f)
-            self.assertEqual(overrides_disk["SDM_SERIAL_OWEN"]["pending_sectors_offset"], 8)
+        mgr = ConfigManager(user_file=self.user_file, base_file=self.base_file)
 
-        # Verify legacy file was archived
-        self.assertTrue((self.user_dir / "master_config.json.migrated").exists())
-        self.assertFalse(legacy_file.exists())
+        # Existing values preserved
+        self.assertEqual(mgr.config.system.host_display_name, "Neo")
+        # Missing keys reconciled from base
+        self.assertIsNotNone(mgr.config.notifications)
+        self.assertIsNotNone(mgr.config.zpool_settings)
+        self.assertIsNotNone(mgr.config.tler)
+        self.assertTrue(mgr.config.tler.alert_on_disabled)
 
-    def test_03_targeted_sub_file_save(self):
-        """Calling save_custom_overrides must only rewrite custom_overrides.json."""
-        mgr = ConfigManager(user_dir=self.user_dir, base_file=self.base_file)
+    def test_04_save_creates_bak_file_and_atomic_tmp_cleanup(self):
+        """Saving must snapshot the previous configuration to .bak and leave no dangling .tmp files."""
+        mgr = ConfigManager(user_file=self.user_file, base_file=self.base_file)
 
-        # Modify override in memory
-        mgr.config.custom_drives["SDAE_SERIAL_OWEN"] = CustomDriveOverride(udma_crc_offset=2336)
-        ok = mgr.save_custom_overrides()
-        self.assertTrue(ok)
+        # First save creates user_file
+        mgr.config.system.host_display_name = "Version1"
+        mgr.save()
+        self.assertTrue(self.user_file.exists())
 
-        # Verify custom_overrides.json was updated
-        with open(self.user_dir / "custom_overrides.json", "r") as f:
-            disk_data = json.load(f)
-            self.assertIn("SDAE_SERIAL_OWEN", disk_data)
-            self.assertEqual(disk_data["SDAE_SERIAL_OWEN"]["udma_crc_offset"], 2336)
+        # Second save must snapshot Version1 to .bak
+        mgr.config.system.host_display_name = "Version2"
+        mgr.save()
 
-    def test_04_custom_overrides_prunes_empty_zero_entries_on_disk(self):
-        """Only drives with active non-zero offsets should be saved to custom_overrides.json."""
-        mgr = ConfigManager(user_dir=self.user_dir, base_file=self.base_file)
+        bak_file = self.user_file.with_suffix(".json.bak")
+        self.assertTrue(bak_file.exists())
 
-        # Add one drive with offsets, and one drive with all zeros
-        mgr.config.custom_drives["DRIVE_WITH_DEFECT"] = CustomDriveOverride(pending_sectors_offset=8)
-        mgr.config.custom_drives["HEALTHY_DRIVE"] = CustomDriveOverride()
+        with open(bak_file, "r") as f:
+            bak_data = json.load(f)
+            self.assertEqual(bak_data["system"]["host_display_name"], "Version1")
 
-        mgr.save_custom_overrides()
+        with open(self.user_file, "r") as f:
+            live_data = json.load(f)
+            self.assertEqual(live_data["system"]["host_display_name"], "Version2")
 
-        with open(self.user_dir / "custom_overrides.json", "r") as f:
-            disk_data = json.load(f)
-            self.assertIn("DRIVE_WITH_DEFECT", disk_data)
-            self.assertNotIn("HEALTHY_DRIVE", disk_data)  # All-zero entry must not be on disk!
+        # Atomic temp file must be cleaned up
+        tmp_file = self.user_file.with_suffix(".tmp")
+        self.assertFalse(tmp_file.exists())
+
+    def test_05_corrupted_json_recovers_from_bak_and_quarantines(self):
+        """If master_config.json contains syntax errors, it must quarantine and recover from .bak."""
+        mgr = ConfigManager(user_file=self.user_file, base_file=self.base_file)
+        mgr.config.system.host_display_name = "GoodBackupHost"
+        mgr.save()  # Creates live file and .bak on next save
+
+        mgr.config.system.host_display_name = "SecondGoodState"
+        mgr.save()
+
+        # Simulate user making a syntax error when hand-editing master_config.json
+        with open(self.user_file, "w", encoding="utf-8") as f:
+            f.write("{\n  \"system\": { invalid json trailing comma,\n}")
+
+        # Manager must not crash; must recover from .bak
+        recovered_mgr = ConfigManager(user_file=self.user_file, base_file=self.base_file)
+        self.assertEqual(recovered_mgr.config.system.host_display_name, "GoodBackupHost")
+
+        # Verify corrupted file was quarantined
+        corrupt_files = list(self.user_dir.glob("*_corrupted_*.json"))
+        self.assertEqual(len(corrupt_files), 1)
+
+    def test_06_corrupted_json_without_bak_falls_back_to_base(self):
+        """If master_config.json is corrupted and no .bak exists, fallback to base blueprint."""
+        with open(self.user_file, "w", encoding="utf-8") as f:
+            f.write("corrupted data not json")
+
+        mgr = ConfigManager(user_file=self.user_file, base_file=self.base_file)
+        self.assertEqual(mgr.config.system.host_display_name, "BaseDefaultHost")
+
+        corrupt_files = list(self.user_dir.glob("*_corrupted_*.json"))
+        self.assertEqual(len(corrupt_files), 1)
 
 
 if __name__ == "__main__":
