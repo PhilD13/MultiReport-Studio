@@ -2,7 +2,8 @@
 src/core/reporting/collector.py
 Aggregates live storage, SMART, chassis, OpenZFS telemetry, and micro-badges into a report snapshot.
 Auto-annotates GPT partuuids in vdev trees and evaluates custom drive baseline offsets.
-Strictly enforces psutil as a mandatory container dependency.
+Strictly enforces psutil as a mandatory container dependency with dynamic /proc/meminfo fallbacks.
+Dynamically resolves OS distribution and release without hardcoded machine fingerprints.
 """
 
 import os
@@ -52,13 +53,17 @@ class ReportDataCollector:
 
     @staticmethod
     def _get_os_info() -> Tuple[str, str]:
-        os_name = "TrueNAS SCALE"
+        """Dynamically identifies OS name and release from host files without hardcoded fallbacks."""
+        os_name = "Linux"
         release_str = ""
 
         ver_file = Path("/etc/version")
         if ver_file.exists():
             try:
-                release_str = ver_file.read_text(encoding="utf-8", errors="replace").strip()
+                raw_ver = ver_file.read_text(encoding="utf-8", errors="replace").strip()
+                if raw_ver:
+                    os_name = "TrueNAS SCALE"
+                    release_str = raw_ver
             except Exception:
                 pass
 
@@ -68,7 +73,7 @@ class ReportDataCollector:
                 try:
                     content = p.read_text(encoding="utf-8", errors="replace")
                     m_code = re.search(r'VERSION_CODENAME="?([^"\n]+)"?', content)
-                    if m_code:
+                    if m_code and m_code.group(1).lower() not in ("trixie", "bookworm", "bullseye", "debian"):
                         codename = m_code.group(1).capitalize()
                     elif "Fangtooth" in content:
                         codename = "Fangtooth"
@@ -76,15 +81,34 @@ class ReportDataCollector:
                         codename = "Dragonfish"
                     elif "Cobia" in content:
                         codename = "Cobia"
+                    elif "Electric Eel" in content:
+                        codename = "Electric Eel"
+                    elif "Goldeye" in content:
+                        codename = "Goldeye"
+
+                    if not release_str:
+                        m_pretty = re.search(r'PRETTY_NAME="?([^"\n]+)"?', content)
+                        if m_pretty:
+                            release_str = m_pretty.group(1).strip()
+                            if "TrueNAS" in release_str:
+                                os_name = "TrueNAS SCALE"
+                        else:
+                            m_name = re.search(r'NAME="?([^"\n]+)"?', content)
+                            if m_name:
+                                os_name = m_name.group(1).strip()
+                            m_ver = re.search(r'VERSION="?([^"\n]+)"?', content)
+                            if m_ver:
+                                release_str = m_ver.group(1).strip()
                 except Exception:
                     pass
 
-        if codename and release_str:
-            full_release = f"{codename} {release_str.replace('TrueNAS-SCALE-', '')}"
+        if codename and release_str and codename.lower() not in release_str.lower():
+            clean_rel = release_str.replace("TrueNAS-SCALE-", "").replace("TrueNAS SCALE ", "").strip()
+            full_release = f"{codename} {clean_rel}".strip()
         elif release_str:
-            full_release = release_str.replace("TrueNAS-SCALE-", "")
+            full_release = release_str.replace("TrueNAS-SCALE-", "").strip()
         else:
-            full_release = "Fangtooth 25.04.2"
+            full_release = "Generic Linux"
 
         return os_name, full_release
 
@@ -102,6 +126,7 @@ class ReportDataCollector:
 
     @staticmethod
     def _get_memory_stats() -> Tuple[str, str, str]:
+        """Calculates memory metrics via psutil with safe /proc/meminfo fallback."""
         try:
             mem = psutil.virtual_memory()
             total_gi = f"{round(mem.total / (1024**3))} GiB"
@@ -109,7 +134,32 @@ class ReportDataCollector:
             free_gi = f"{round(mem.available / (1024**3))} GiB"
             return total_gi, used_gi, free_gi
         except Exception:
-            return "128 GiB", "64 GiB", "64 GiB"
+            pass
+
+        # Fallback reading /proc/meminfo directly
+        try:
+            meminfo = {}
+            with open("/proc/meminfo", "r") as f:
+                for line in f:
+                    parts = line.split(":")
+                    if len(parts) == 2:
+                        val = parts[1].strip().split()[0]
+                        if val.isdigit():
+                            meminfo[parts[0].strip()] = int(val) * 1024
+
+            if "MemTotal" in meminfo:
+                total_b = meminfo["MemTotal"]
+                free_b = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+                used_b = max(0, total_b - free_b)
+                return (
+                    f"{round(total_b / (1024**3))} GiB",
+                    f"{round(used_b / (1024**3))} GiB",
+                    f"{round(free_b / (1024**3))} GiB",
+                )
+        except Exception:
+            pass
+
+        return "Unknown", "Unknown", "Unknown"
 
     @staticmethod
     def _get_dtd_date() -> str:
