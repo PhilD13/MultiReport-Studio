@@ -4,6 +4,8 @@ Single-Responsibility Hardware Probe for TrueNAS SCALE and Linux storage servers
 Gathers hardware controllers, SAS expander backplanes, and block devices into an immutable,
 strongly typed HardwareTopologySnapshot without touching UI code or modifying layout state.
 Supports both synchronous probing and non-blocking execution via asyncio.to_thread().
+Dynamically discovers PCIe AHCI controllers and correlates front/rear expander topologies
+without hardcoded server-specific host numbers or PCI addresses.
 """
 
 import os
@@ -160,6 +162,20 @@ class HardwareScanner:
         return enc_map
 
     @classmethod
+    def detect_primary_ahci_pci_bdf(cls) -> str:
+        """
+        Dynamically identifies the primary motherboard AHCI SATA controller PCI address
+        by scanning sysfs PCI drivers. Replaces hardcoded motherboard PCI addresses.
+        """
+        ahci_driver_dir = Path("/sys/bus/pci/drivers/ahci")
+        if ahci_driver_dir.exists():
+            for entry in sorted(ahci_driver_dir.iterdir()):
+                if re.match(r'^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$', entry.name):
+                    return entry.name
+
+        return "onboard"
+
+    @classmethod
     def scan_sync(cls) -> HardwareTopologySnapshot:
         """
         Executes synchronous hardware enumeration across all kernel, HBA, and SCSI buses.
@@ -172,6 +188,7 @@ class HardwareScanner:
         lsscsi_enc_map = cls.build_lsscsi_enclosure_map()
         enc_root = Path("/sys/class/enclosure")
         block_dir = Path("/sys/block")
+        primary_ahci_bdf = cls.detect_primary_ahci_pci_bdf()
 
         # Map block devices to SCSI H:B:T:L and PCI BDF
         dev_hbtl_map: Dict[str, Tuple[str, str, int]] = {}  # { "host:target": (dev_name, pci_bdf, host_num) }
@@ -215,6 +232,9 @@ class HardwareScanner:
 
             primary_host = max(host_component_counts.keys(), key=lambda h: host_component_counts[h]) if host_component_counts else -1
 
+            # Track whether an internal front compartment has already been assigned on the primary host
+            has_assigned_front = False
+
             for enc_dir in sorted(enc_root.iterdir()):
                 if not enc_dir.is_dir():
                     continue
@@ -257,6 +277,14 @@ class HardwareScanner:
                 if "SGPIO" in full_title and "AHCI" in full_title:
                     continue
 
+                # Check if this enclosure represents a secondary/rear backplane dynamically
+                is_rear_expander = (
+                    "rear" in model.lower()
+                    or "rear" in enc_id.lower()
+                    or "back" in model.lower()
+                    or (components_cnt == 12 and has_assigned_front and not is_secondary_host)
+                )
+
                 # Determine geometry and compartment name
                 if is_secondary_host:
                     c_id = f"shelf_host{host_num}_{enc_id}"
@@ -287,7 +315,8 @@ class HardwareScanner:
                     is_ext = False
                     rows, cols = 6, 4
                     capacity = 24
-                elif components_cnt == 12 and ("30" in enc_id or "expander" in enc_id or host_num == 8):
+                    has_assigned_front = True
+                elif components_cnt == 12 and is_rear_expander:
                     c_id, c_name = "rear", "Rear Hot-Swap (12 Bays)"
                     is_ext = False
                     rows, cols = 3, 4
@@ -297,6 +326,7 @@ class HardwareScanner:
                     is_ext = False
                     rows, cols = 3, 4
                     capacity = 12
+                    has_assigned_front = True
                 else:
                     c_id, c_name = f"enc_{enc_id}", f"Enclosure {model or enc_id}"
                     is_ext = False
@@ -570,9 +600,15 @@ class HardwareScanner:
                         enc_tag = exp_wwn_str if exp_wwn_str else f"ctrl{ctrl_idx}_enc{enc}"
                         canonical_addr = f"Enc:{enc_tag} Slot:{raw_slot}"
 
-                        # Primary Head Chassis
+                        # Primary Head Chassis - Capacity-Aware Classification
                         if is_primary:
-                            if enc == "2":
+                            is_internal_tray = (
+                                parsed_capacity == 4
+                                or enc == "1"
+                                or (raw_slot <= 3 and any("inside" in c.lower() for c in pdata.get("enclosures", set())))
+                            )
+
+                            if parsed_capacity >= 24 or (enc == "2" and not is_internal_tray):
                                 is_24bay = any(s > 11 for s in raw_slots_found if s != 24) or parsed_capacity >= 24
                                 rows = 6 if is_24bay else 3
                                 col_num = (raw_slot // rows) + 1
@@ -598,7 +634,7 @@ class HardwareScanner:
                                     illumination_mode=IlluminationMode.OOB_SES,
                                 )
 
-                            elif enc == "1":
+                            elif is_internal_tray:
                                 internal_idx = (raw_slot - 4) if raw_slot >= 4 else raw_slot
                                 slot_obj = DiscoveredDrive(
                                     name="",
@@ -622,7 +658,7 @@ class HardwareScanner:
                                     location_guide=f"Chassis Zone: Mid-Chassis Internal Tray | Sled {internal_idx:02d}",
                                 )
 
-                            elif enc == "3":
+                            elif parsed_capacity == 12 or enc == "3":
                                 rows = 3
                                 col_num = (raw_slot // rows) + 1
                                 row_num = (raw_slot % rows) + 1
@@ -667,7 +703,7 @@ class HardwareScanner:
                                     illumination_mode=IlluminationMode.OOB_SES,
                                 )
 
-                        # Secondary External Controller (Owen Controller 0 with SC836, Neo Controller 0 with QNAP)
+                        # Secondary External Controller (e.g. SC836, QNAP REXP shelves)
                         else:
                             shelf_id = f"shelf_ctrl{ctrl_idx}_enc{enc}"
 
@@ -742,7 +778,7 @@ class HardwareScanner:
                     continue
 
                 pci_m = re.search(r'/([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])/', real_path_str)
-                pci_bdf = pci_m.group(1) if pci_m else "0000:00:1f.2"
+                pci_bdf = pci_m.group(1) if pci_m else primary_ahci_bdf
 
                 if "nvme" in dev_name:
                     ns_m = re.search(r'nvme\d+n(\d+)', dev_name)
@@ -842,7 +878,6 @@ class HardwareScanner:
 
             for key, (b_name, _, h_idx) in dev_hbtl_map.items():
                 if h_idx == d.controller_index and not d.device_path:
-                    # Match block serial
                     bsn = cls.resolve_block_serial(b_name)
                     if bsn and bsn.upper() == d_sn:
                         d.name = b_name
@@ -867,7 +902,7 @@ class HardwareScanner:
                 ControllerDevice(
                     tool="ahci",
                     index=0,
-                    name="Intel SATA Controller [AHCI]",
+                    name="Intel/AMD SATA Controller [AHCI]",
                     is_active=True,
                     drive_count=onboard_sata_cnt,
                     enclosure_ids=["Motherboard SATA (Rear Boot)"],
