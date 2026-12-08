@@ -4,7 +4,8 @@ Interactive Chassis & Drive Bay Layout Builder (Layer 4 UI).
 Consumes HardwareScanner, TopologyMapper, HardwareActuator, and StateCacheManager.
 Features 210px grid cards, non-blocking asynchronous hardware scans,
 illuminated amber/orange calibration lightbulbs with live countdown labels,
-target shelf calibration, in-place title editing, and reactive expansion shelf generation.
+interactive auto-discovery preset selector, guided custom layout creation from discovered hardware,
+enhanced compartment builder, and pre-stamped canonical address binding.
 Preloads persistent cache from /config/user/cache/ for instant cold-boot rendering (< 30ms).
 """
 
@@ -240,7 +241,7 @@ def render_case_builder_view(
                     ui.button("Save Chassis Layout", icon="save", on_click=save_layout).props("color=primary dense")
 
         # =========================================================
-        # 2. PERMANENT CONTROLLER TOPOLOGY & UNMAPPED SHELF ASSISTANT
+        # 2. CONTROLLER TOPOLOGY & UNMAPPED SHELF ASSISTANT
         # =========================================================
         controllers_container = ui.column().classes("w-full")
 
@@ -441,7 +442,7 @@ def render_case_builder_view(
         render_controllers_strip()
 
         # =========================================================
-        # 3. CHASSIS ORIENTATION CALIBRATION CLUSTER (ILLUMINATED LIGHTBULBS)
+        # 3. 3-POINT CALIBRATION CLUSTER (ILLUMINATED LIGHTBULBS)
         # =========================================================
         calibration_container = ui.column().classes("w-full")
 
@@ -552,7 +553,7 @@ def render_case_builder_view(
                         # Button 00
                         icon_00_col = "text-amber-400" if is_00_on else "text-white"
                         text_00 = f"Blinking 00 ({blink_state['countdown']}s)" if is_00_on else "Blink 00 (Origin)"
-                        with ui.button(on_click=lambda: blink_calibration_slot("00")).props("dense color=indigo text-xs text-white").tooltip("Blinks HW Slot 0. Look at the server: verify which corner illuminates"):
+                        with ui.button(on_click=lambda: blink_calibration_slot("00")).props("dense color=indigo text-xs text-white").tooltip("Blinks HW Slot 0. Look at server to verify origin corner"):
                             ui.icon("lightbulb", size="1.1rem").classes(f"{icon_00_col} mr-1")
                             ui.label(text_00)
 
@@ -669,7 +670,7 @@ def render_case_builder_view(
         render_drift_banner()
 
         # =========================================================
-        # 5. CHASSIS METADATA & PRESETS
+        # 5. CHASSIS METADATA & PRESET CATALOG SELECTOR
         # =========================================================
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
             ui.label("Chassis Metadata & Vendor Preset Catalog").classes("font-bold text-base text-slate-800 mb-2")
@@ -717,9 +718,9 @@ def render_case_builder_view(
                     ui.button("Apply Preset", icon="view_quilt", on_click=apply_catalog_preset).props("dense flat color=secondary")
 
         # =========================================================
-        # 6. MODAL: AUTO-DISCOVERY REVIEW
+        # 6. ENHANCED AUTO-DISCOVERY MODAL (PRESET DROPDOWN + WIZARD)
         # =========================================================
-        with ui.dialog() as auto_detect_dialog, ui.card().classes("w-[820px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
+        with ui.dialog() as auto_detect_dialog, ui.card().classes("w-[840px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
             with ui.row().classes("items-center justify-between border-b pb-2 w-full"):
                 with ui.row().classes("items-center gap-2"):
                     ui.icon("auto_fix_high", size="1.8rem").classes("text-indigo-600")
@@ -738,6 +739,26 @@ def render_case_builder_view(
                 discovery_modal_body.clear()
                 snapshot: Optional[HardwareTopologySnapshot] = snapshot_state["snapshot"]
 
+                # Build dictionary of all available presets (custom user presets at top)
+                all_catalog_presets = ChassisCatalog.list_presets()
+                preset_options: Dict[str, str] = {}
+
+                # 1. Top recommendation
+                if rec_cfg:
+                    preset_options["__rec__"] = f"⭐ Recommended Match: {rec_cfg.model_name}"
+
+                # 2. Custom User Presets
+                custom_presets = [p for p in all_catalog_presets if p.is_custom]
+                for cp in custom_presets:
+                    preset_options[cp.id] = f"⭐ [Custom User Preset] {cp.model_name} ({cp.total_drives_capacity} Bays)"
+
+                # 3. Built-in presets
+                builtins = [p for p in all_catalog_presets if not p.is_custom]
+                for bp in builtins:
+                    preset_options[bp.id] = f"{bp.vendor}: {bp.model_name} [{bp.form_factor}]"
+
+                modal_selected_preset = {"id": "__rec__" if rec_cfg else list(preset_options.keys())[0]}
+
                 with discovery_modal_body:
                     ui.label("Detected Storage Controllers:").classes("font-bold text-xs text-slate-700")
                     with ui.row().classes("w-full gap-2 flex-wrap"):
@@ -750,10 +771,10 @@ def render_case_builder_view(
                                     with ui.row().classes("justify-between items-center w-full"):
                                         ui.label(f"{ctrl.name}").classes("font-bold text-xs text-slate-800")
                                         ui.badge(stat_txt, color=badge_c).props("text-color=white text-[10px]")
-                                    enc_str = ", ".join(f"Enc {e}" for e in sorted(ctrl.enclosure_ids)) if ctrl.enclosure_ids else "Direct Breakout"
+                                    enc_str = ", ".join(f"Enc {e}" for e in sorted(ctrl.enclosure_ids)) if ctrl.enclosure_ids else "Direct Breakout / Onboard"
                                     ui.label(f"Channels: {enc_str}").classes("text-[10px] text-slate-500 font-mono mt-1")
                         else:
-                            ui.label("No discrete SAS/RAID controllers enumerated.").classes("text-xs text-slate-500 italic")
+                            ui.label("No discrete SAS/RAID controllers enumerated (Onboard SATA / NVMe only).").classes("text-xs text-slate-500 italic")
 
                     ui.separator().classes("my-1")
 
@@ -766,32 +787,212 @@ def render_case_builder_view(
                         if len(snapshot.drives) > 12:
                             ui.label(f"... and {len(snapshot.drives) - 12} more physical slots").classes("text-xs text-slate-400 italic")
 
-                    with ui.card().classes("w-full p-3 bg-indigo-50 border border-indigo-200 rounded mt-2"):
-                        ui.label("Catalog Recommendation:").classes("font-bold text-xs text-indigo-950")
+                    with ui.card().classes("w-full p-4 bg-indigo-50 border border-indigo-200 rounded mt-2 gap-2"):
+                        ui.label("Hardware Topology Assessment & Recommendation:").classes("font-bold text-xs text-indigo-950")
                         ui.label(rec_msg).classes("text-xs text-indigo-800 font-semibold")
 
-                with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2"):
-                    ui.button("Cancel", on_click=close_auto_dialog).props("flat dense")
+                        ui.separator().classes("my-1")
 
-                    def adopt_recommended(cfg_to_adopt=rec_cfg):
-                        if cfg_to_adopt:
-                            cfg_to_adopt.name = chassis_engine.config.name or cfg_to_adopt.name
-                            cfg_to_adopt.rack_location = chassis_engine.config.rack_location
-                            chassis_engine.config = cfg_to_adopt
-                            chassis_engine.save_config()
+                        ui.label("Choose Layout to Adopt:").classes("text-xs font-bold text-slate-700 mt-1")
+                        preset_dropdown = ui.select(
+                            options=preset_options,
+                            value=modal_selected_preset["id"],
+                            label="Preset or Custom Layout to Apply",
+                            on_change=lambda e: modal_selected_preset.update(id=e.value)
+                        ).classes("w-full bg-white").props("dense outlined text-xs")
+
+                with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2 flex-wrap gap-2"):
+                    ui.button("Cancel", on_click=close_auto_dialog).props("flat dense text-xs")
+
+                    with ui.row().classes("gap-2 items-center"):
+                        def launch_custom_wizard():
                             auto_detect_dialog.close()
-                            ui.notify(f"Adopted {cfg_to_adopt.model_name}!", type="positive")
-                            render_controllers_strip.refresh()
-                            render_calibration_cluster.refresh()
-                            render_editor.refresh()
+                            open_custom_layout_wizard()
 
-                    ui.button("Adopt Recommended Preset", icon="done_all", on_click=lambda: adopt_recommended(rec_cfg)).props("dense color=primary text-xs")
+                        ui.button(
+                            "Build Custom Layout from Discovered Hardware",
+                            icon="handyman",
+                            on_click=launch_custom_wizard
+                        ).props("dense flat color=purple-8 text-xs").tooltip(
+                            "Create an exact custom layout tailored to your specific laptop, desktop, or server"
+                        )
 
-            # Native Quasar @hide event listener triggers when dialog closes
+                        def adopt_selected():
+                            sel_id = modal_selected_preset["id"]
+                            target_cfg: Optional[ChassisConfig] = None
+
+                            if sel_id == "__rec__":
+                                target_cfg = rec_cfg
+                            else:
+                                target_cfg = ChassisCatalog.get_preset_by_id(sel_id)
+
+                            if target_cfg:
+                                target_cfg.name = chassis_engine.config.name or target_cfg.name
+                                target_cfg.rack_location = chassis_engine.config.rack_location
+
+                                # Populate with snapshot drives
+                                if snapshot_state["snapshot"]:
+                                    disks = cached_telemetry["disks"]
+                                    TopologyMapper.populate_chassis_from_snapshot(target_cfg, snapshot_state["snapshot"], disks)
+
+                                chassis_engine.config = target_cfg
+                                chassis_engine.save_config()
+                                auto_detect_dialog.close()
+                                ui.notify(f"Adopted layout: '{target_cfg.model_name}'!", type="positive")
+                                render_controllers_strip.refresh()
+                                render_calibration_cluster.refresh()
+                                render_editor.refresh()
+
+                        ui.button("Adopt Selected Preset", icon="done_all", on_click=adopt_selected).props("dense color=primary text-xs")
+
             auto_detect_dialog.on("hide", lambda: (render_controllers_strip.refresh(), render_editor.refresh()))
 
         # =========================================================
-        # 7. USER-IN-THE-LOOP CALIBRATION WIZARD MODAL
+        # 7. GUIDED WIZARD: CREATE CUSTOM LAYOUT FROM DISCOVERED HARDWARE
+        # =========================================================
+        with ui.dialog() as custom_wizard_dialog, ui.card().classes("w-[740px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
+            with ui.row().classes("items-center justify-between w-full border-b pb-2"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.icon("handyman", size="1.6rem").classes("text-purple-700")
+                    ui.label("Build Custom Layout from Discovered Drives").classes("text-lg font-bold text-slate-800")
+                ui.button(icon="close", on_click=custom_wizard_dialog.close).props("flat dense round")
+
+            wizard_body = ui.column().classes("w-full gap-3 my-1")
+
+            def open_custom_layout_wizard():
+                wizard_body.clear()
+                snapshot: Optional[HardwareTopologySnapshot] = snapshot_state["snapshot"]
+                drives = [d for d in snapshot.drives if not d.is_external] if snapshot else []
+                num_drives = len(drives)
+
+                is_all_nvme = all(d.slot_type == SlotType.M2_NVME for d in drives) if drives else False
+                default_name = "Internal M.2 NVMe Storage" if is_all_nvme else "Main Drive Compartment"
+                default_cols = min(num_drives, 4) if num_drives > 0 else 2
+                default_rows = (num_drives + default_cols - 1) // default_cols if default_cols > 0 else 1
+
+                with wizard_body:
+                    ui.label("Discovered Host Storage Devices:").classes("font-bold text-xs text-slate-700")
+                    with ui.card().classes("w-full p-3 bg-slate-50 border rounded gap-1 max-h-36 overflow-y-auto"):
+                        if drives:
+                            for idx, d in enumerate(drives):
+                                ui.label(f"• Drive {idx+1}: /dev/{d.name} ({d.model}) — S/N: {d.serial} — <{d.canonical_address}>").classes("font-mono text-xs text-slate-700")
+                        else:
+                            ui.label("No active drives enumerated.").classes("text-xs text-slate-400 italic")
+
+                    ui.separator().classes("my-1")
+
+                    with ui.row().classes("w-full gap-4"):
+                        wiz_name_inp = ui.input(label="Compartment Name", value=default_name).classes("flex-1").props("dense outlined text-xs")
+                        wiz_model_inp = ui.input(label="Custom Model / Chassis Name", value=chassis_engine.config.name or "Custom Storage").classes("flex-1").props("dense outlined text-xs")
+
+                    with ui.row().classes("w-full gap-4"):
+                        wiz_rows_inp = ui.number(label="Grid Rows", value=default_rows, min=1, max=12).classes("flex-1").props("dense outlined text-xs")
+                        wiz_cols_inp = ui.number(label="Grid Columns", value=default_cols, min=1, max=16).classes("flex-1").props("dense outlined text-xs")
+
+                    with ui.row().classes("w-full gap-4"):
+                        slot_type_options = {
+                            SlotType.M2_NVME.value: "M.2 NVMe (PCIe Carrier / Motherboard)",
+                            SlotType.HOTSWAP_BAY.value: "Hot-Swap Drive Caddy (3.5\" / 2.5\")",
+                            SlotType.INTERNAL_SLED.value: "Internal Drive Sled (Mid-Chassis / Floor)",
+                            SlotType.SATADOM.value: "SATADOM (Flash Disk-On-Module)",
+                        }
+                        default_st_val = SlotType.M2_NVME.value if is_all_nvme else SlotType.HOTSWAP_BAY.value
+                        wiz_slot_type = ui.select(options=slot_type_options, value=default_st_val, label="Default Slot Type").classes("flex-1").props("dense outlined text-xs")
+
+                        illum_options = {
+                            IlluminationMode.NONE.value: "None (Internal / Motherboard - No LEDs)",
+                            IlluminationMode.OOB_SES.value: "Out-of-Band (SES / SGPIO Locate LED)",
+                            IlluminationMode.INBAND_PIN11.value: "In-Band Pin 11 Activity Strobe",
+                        }
+                        default_il_val = IlluminationMode.NONE.value if is_all_nvme else IlluminationMode.OOB_SES.value
+                        wiz_illum = ui.select(options=illum_options, value=default_il_val, label="Chassis Illumination Mode").classes("flex-1").props("dense outlined text-xs")
+
+                    wiz_autopop_cb = ui.checkbox(
+                        "Auto-populate discovered drives in order with pre-stamped hardware addresses",
+                        value=True
+                    ).props("dense text-xs")
+
+                with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2"):
+                    ui.button("Cancel", on_click=custom_wizard_dialog.close).props("flat dense text-xs")
+
+                    def confirm_create_custom_layout():
+                        r = int(wiz_rows_inp.value or 1)
+                        c = int(wiz_cols_inp.value or 1)
+                        total_slots = r * c
+                        st_enum = SlotType(wiz_slot_type.value)
+                        il_enum = IlluminationMode(wiz_illum.value)
+
+                        slots = []
+                        for idx in range(total_slots):
+                            if wiz_autopop_cb.value and idx < len(drives):
+                                d = drives[idx]
+                                s_label = f"M.2 Slot {idx + 1}" if st_enum == SlotType.M2_NVME else f"Slot {idx:02d}"
+                                slots.append(
+                                    BaySlot(
+                                        slot_id=s_label,
+                                        slot_type=st_enum,
+                                        serial=d.serial,
+                                        model=d.model,
+                                        device_path=d.device_path,
+                                        address=d.canonical_address,
+                                        has_led=(il_enum != IlluminationMode.NONE),
+                                        illumination_mode=il_enum,
+                                    )
+                                )
+                            else:
+                                slots.append(
+                                    BaySlot(
+                                        slot_id=f"Slot {idx:02d}",
+                                        slot_type=st_enum,
+                                        has_led=(il_enum != IlluminationMode.NONE),
+                                        illumination_mode=il_enum,
+                                    )
+                                )
+
+                        new_comp = Compartment(
+                            id="main_custom_bays",
+                            name=wiz_name_inp.value.strip() or "Custom Drive Bays",
+                            rows=r,
+                            cols=c,
+                            slots=slots,
+                            illumination_mode=il_enum,
+                        )
+
+                        custom_chassis = ChassisConfig(
+                            id=f"custom_{uuid.uuid4().hex[:6]}",
+                            name=wiz_model_inp.value.strip() or "Custom Storage Chassis",
+                            vendor="Custom",
+                            model_name=wiz_model_inp.value.strip() or "Custom Layout",
+                            form_factor="Custom",
+                            description=f"Tailored layout with {len(slots)} slots and pre-stamped hardware addresses.",
+                            compartments=[new_comp],
+                            is_custom=True,
+                        )
+
+                        # Save as user preset permanently so future auto-detects recognize it
+                        ChassisCatalog.save_user_preset(
+                            config=custom_chassis,
+                            preset_id=custom_chassis.id,
+                            vendor="Custom User Presets",
+                            model_name=custom_chassis.model_name,
+                            form_factor="Custom",
+                        )
+
+                        chassis_engine.config = custom_chassis
+                        chassis_engine.save_config()
+                        custom_wizard_dialog.close()
+
+                        ui.notify(f"Created custom layout '{custom_chassis.model_name}' ({r}x{c}) with pre-stamped addresses!", type="positive")
+                        render_controllers_strip.refresh()
+                        render_calibration_cluster.refresh()
+                        render_editor.refresh()
+
+                    ui.button("Create & Apply Custom Layout", icon="check", on_click=confirm_create_custom_layout).props("dense color=purple-8 text-xs")
+
+                custom_wizard_dialog.open()
+
+        # =========================================================
+        # 8. MODAL: CALIBRATION WIZARD
         # =========================================================
         calib_state = {
             "groups": [],
@@ -937,7 +1138,7 @@ def render_case_builder_view(
                 calib_dialog.open()
 
         # =========================================================
-        # 8. MODALS: SAVE AS NEW PRESET & ADD COMPARTMENT
+        # 9. MODALS: SAVE AS NEW PRESET & ENHANCED ADD COMPARTMENT
         # =========================================================
         with ui.dialog() as save_preset_dialog, ui.card().classes("w-[500px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
             with ui.row().classes("items-center justify-between w-full border-b pb-2"):
@@ -946,10 +1147,10 @@ def render_case_builder_view(
                     ui.label("Save Current Layout as Preset").classes("text-lg font-bold text-slate-800")
                 ui.button(icon="close", on_click=save_preset_dialog.close).props("flat dense round")
 
-            preset_vendor_inp = ui.input(label="Vendor / Category", value="Custom").classes("w-full").props("dense outlined")
-            preset_model_inp = ui.input(label="Chassis Model Name", placeholder="e.g. My Storage Server").classes("w-full").props("dense outlined")
-            preset_ff_inp = ui.select(options=["1U", "2U", "3U", "4U", "JBOD Shelf", "Custom"], value="4U", label="Form Factor").classes("w-full").props("dense outlined")
-            preset_id_inp = ui.input(label="Preset Identifier (Slug)", placeholder="e.g. my_custom_server").classes("w-full").props("dense outlined")
+            preset_vendor_inp = ui.input(label="Vendor / Category", value="Custom User Presets").classes("w-full").props("dense outlined")
+            preset_model_inp = ui.input(label="Chassis Model Name", placeholder="e.g. ThinkPad Laptop P73").classes("w-full").props("dense outlined")
+            preset_ff_inp = ui.select(options=["Laptop / Desktop", "1U", "2U", "3U", "4U", "JBOD Shelf", "Custom"], value="Laptop / Desktop", label="Form Factor").classes("w-full").props("dense outlined")
+            preset_id_inp = ui.input(label="Preset Identifier (Slug)", placeholder="e.g. thinkpad_p73_2nvme").classes("w-full").props("dense outlined")
 
             with ui.row().classes("justify-end w-full gap-2 mt-2"):
                 ui.button("Cancel", on_click=save_preset_dialog.close).props("flat dense")
@@ -962,7 +1163,7 @@ def render_case_builder_view(
                     ok, msg = ChassisCatalog.save_user_preset(
                         config=chassis_engine.config,
                         preset_id=clean_slug,
-                        vendor=preset_vendor_inp.value.strip() or "Custom",
+                        vendor=preset_vendor_inp.value.strip() or "Custom User Presets",
                         model_name=preset_model_inp.value.strip(),
                         form_factor=preset_ff_inp.value,
                     )
@@ -974,7 +1175,8 @@ def render_case_builder_view(
 
                 ui.button("Save Preset", icon="save", on_click=do_save_preset).props("dense color=purple-8")
 
-        with ui.dialog() as add_comp_dialog, ui.card().classes("w-[500px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
+        # Enhanced Add Chassis Compartment Modal
+        with ui.dialog() as add_comp_dialog, ui.card().classes("w-[560px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
             with ui.row().classes("items-center justify-between w-full border-b pb-2"):
                 with ui.row().classes("items-center gap-2"):
                     ui.icon("add_box", size="1.6rem").classes("text-teal-700")
@@ -983,19 +1185,73 @@ def render_case_builder_view(
 
             c_name_inp = ui.input(label="Compartment Name", value="Front Bays").classes("w-full").props("dense outlined")
             with ui.row().classes("w-full gap-4"):
-                c_rows_inp = ui.number(label="Rows", value=6, min=1, max=24).classes("flex-1").props("dense outlined")
+                c_rows_inp = ui.number(label="Rows", value=1, min=1, max=24).classes("flex-1").props("dense outlined")
                 c_cols_inp = ui.number(label="Columns", value=4, min=1, max=24).classes("flex-1").props("dense outlined")
-            c_external_cb = ui.checkbox("External JBOD Expansion Shelf", value=False).props("dense")
-            c_internal_cb = ui.checkbox("Internal Bracket / Lid Required", value=False).props("dense")
 
-            with ui.row().classes("justify-end w-full gap-2 mt-2"):
+            with ui.row().classes("w-full gap-4"):
+                add_st_options = {
+                    SlotType.HOTSWAP_BAY.value: "Hot-Swap 3.5\" / 2.5\" Caddy",
+                    SlotType.M2_NVME.value: "M.2 NVMe (PCIe Carrier / Motherboard)",
+                    SlotType.INTERNAL_SLED.value: "Internal Drive Sled (Mid-Chassis / Floor)",
+                    SlotType.SATADOM.value: "SATADOM (Flash Module)",
+                }
+                c_slot_type_select = ui.select(options=add_st_options, value=SlotType.HOTSWAP_BAY.value, label="Default Slot Type").classes("flex-1").props("dense outlined text-xs")
+
+                add_il_options = {
+                    IlluminationMode.OOB_SES.value: "Out-of-Band (SES / SGPIO Locate LED)",
+                    IlluminationMode.INBAND_PIN11.value: "In-Band Pin 11 Activity Pulse",
+                    IlluminationMode.NONE.value: "None (Internal / Motherboard - No LEDs)",
+                }
+                c_illum_select = ui.select(options=add_il_options, value=IlluminationMode.OOB_SES.value, label="Illumination Mode").classes("flex-1").props("dense outlined text-xs")
+
+            c_auto_populate_cb = ui.checkbox("Auto-populate with unassigned discovered drives in sequence", value=True).props("dense text-xs")
+            with ui.row().classes("gap-4"):
+                c_external_cb = ui.checkbox("External JBOD Expansion Shelf", value=False).props("dense text-xs")
+                c_internal_cb = ui.checkbox("Internal Bracket / Lid Required", value=False).props("dense text-xs")
+
+            with ui.row().classes("justify-end w-full gap-2 mt-2 border-t pt-2"):
                 ui.button("Cancel", on_click=add_comp_dialog.close).props("flat dense")
 
                 def do_add_comp():
                     new_id = f"comp_{uuid.uuid4().hex[:6]}"
                     r = int(c_rows_inp.value or 1)
                     c = int(c_cols_inp.value or 1)
-                    slots = [BaySlot(slot_id=f"Slot {i:02d}") for i in range(r * c)]
+                    total_bays = r * c
+                    st_enum = SlotType(c_slot_type_select.value)
+                    il_enum = IlluminationMode(c_illum_select.value)
+
+                    # Find unassigned drives from live snapshot
+                    snapshot = snapshot_state.get("snapshot")
+                    assigned_serials = {s.serial for comp in chassis_engine.config.compartments for s in comp.slots if s.serial}
+                    unassigned_drives = [d for d in snapshot.drives if d.serial not in assigned_serials] if snapshot else []
+
+                    slots = []
+                    for i in range(total_bays):
+                        if c_auto_populate_cb.value and i < len(unassigned_drives):
+                            d = unassigned_drives[i]
+                            s_label = f"M.2 Slot {i + 1}" if st_enum == SlotType.M2_NVME else f"Slot {i:02d}"
+                            slots.append(
+                                BaySlot(
+                                    slot_id=s_label,
+                                    slot_type=st_enum,
+                                    serial=d.serial,
+                                    model=d.model,
+                                    device_path=d.device_path,
+                                    address=d.canonical_address,
+                                    has_led=(il_enum != IlluminationMode.NONE),
+                                    illumination_mode=il_enum,
+                                )
+                            )
+                        else:
+                            slots.append(
+                                BaySlot(
+                                    slot_id=f"Slot {i:02d}",
+                                    slot_type=st_enum,
+                                    has_led=(il_enum != IlluminationMode.NONE),
+                                    illumination_mode=il_enum,
+                                )
+                            )
+
                     comp = Compartment(
                         id=new_id,
                         name=c_name_inp.value.strip() or "Compartment",
@@ -1003,7 +1259,8 @@ def render_case_builder_view(
                         cols=c,
                         is_external=c_external_cb.value,
                         is_internal=c_internal_cb.value,
-                        slots=slots
+                        slots=slots,
+                        illumination_mode=il_enum,
                     )
                     chassis_engine.config.compartments.append(comp)
                     chassis_engine.save_config()
@@ -1012,10 +1269,10 @@ def render_case_builder_view(
                     render_calibration_cluster.refresh()
                     render_editor.refresh()
 
-                ui.button("Create Compartment", icon="add", on_click=do_add_comp).props("dense color=teal-8")
+                ui.button("Create Compartment", icon="add", on_click=do_add_comp).props("dense color=teal-8 text-xs")
 
         # =========================================================
-        # 9. INTERACTIVE DRIVE ASSIGNMENT & PER-BAY BLINK EDITOR (210px)
+        # 10. INTERACTIVE DRIVE ASSIGNMENT & PER-BAY BLINK EDITOR
         # =========================================================
         editor_container = ui.column().classes("w-full gap-4")
 
@@ -1164,7 +1421,7 @@ def render_case_builder_view(
 
                                 ui.button("Hide Grid", icon="visibility_off", on_click=toggle_collapse).props("dense flat text-xs color=slate")
 
-                        # Render the physical grid with widened 210px columns
+                        # Render physical grid with widened 210px columns
                         with ui.column().classes("w-full overflow-x-auto pb-2"):
                             with ui.element("div").style(f"display: grid; grid-template-columns: repeat({comp.cols}, 210px); gap: 8px; justify-content: start; min-width: fit-content;"):
                                 for slot in comp.slots:
@@ -1262,6 +1519,7 @@ def render_case_builder_view(
                                         else:
                                             ui.label("Address Unassigned").classes("text-[9px] text-slate-400 italic")
 
+                                        # Drive Assignment with Canonical Address Pre-Stamping
                                         def assign_drive(selected_serial: str, target_slot: BaySlot = slot):
                                             clean = normalize_serial(selected_serial)
                                             target_slot.serial = clean
@@ -1273,19 +1531,37 @@ def render_case_builder_view(
                                                     target_slot.capacity = d.capacity_human
                                                     target_slot.temp = d.temperature_c if d.temperature_c > 0 else None
                                                     target_slot.pool = d.pool
+
+                                                # Pre-stamp canonical hardware address and slot type from live snapshot
+                                                snapshot = snapshot_state.get("snapshot")
+                                                if snapshot:
+                                                    snap_d = next((x for x in snapshot.drives if serials_match(x.serial, clean)), None)
+                                                    if snap_d:
+                                                        target_slot.address = snap_d.canonical_address or target_slot.address
+                                                        target_slot.slot_type = snap_d.slot_type or target_slot.slot_type
+                                                        target_slot.has_led = snap_d.has_led
+                                                        target_slot.illumination_mode = snap_d.illumination_mode
+                                                        if snap_d.location_guide:
+                                                            target_slot.location_guide = snap_d.location_guide
                                             else:
                                                 target_slot.device_path = ""
                                                 target_slot.model = ""
                                                 target_slot.capacity = ""
                                                 target_slot.pool = ""
                                                 target_slot.temp = None
+                                                target_slot.address = ""
 
                                         slot_selected = normalize_serial(slot.serial)
                                         if slot_selected not in disk_options:
                                             matched_k = next((k for k in disk_options if k and serials_match(k, slot_selected)), "")
                                             slot_selected = matched_k if matched_k in disk_options else ""
 
-                                        ui.select(options=disk_options, value=slot_selected, label="Drive", on_change=lambda e, s=slot: assign_drive(e.value, s)).classes("w-full mt-1").props("dense outlined text-xs")
+                                        ui.select(
+                                            options=disk_options,
+                                            value=slot_selected,
+                                            label="Drive",
+                                            on_change=lambda e, s=slot: assign_drive(e.value, s)
+                                        ).classes("w-full mt-1").props("dense outlined text-xs")
 
                                         # Device Node & Temperature Line
                                         with ui.row().classes("justify-between items-center w-full text-[11px] text-slate-500 mt-1"):
@@ -1304,7 +1580,7 @@ def render_case_builder_view(
                 ui.label("Live Layout Preview").classes("text-lg font-bold text-slate-800 mt-4")
                 ChassisRenderer.render_gui_chassis(cfg)
 
-        # Initial controller & layout probe on mount with smooth non-blocking loading spinner
+        # Initial controller & layout probe on mount with non-blocking loading spinner
         async def initial_chassis_probe():
             is_scanning["active"] = True
             render_controllers_strip.refresh()
