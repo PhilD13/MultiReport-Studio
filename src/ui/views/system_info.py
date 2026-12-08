@@ -2,7 +2,9 @@
 src/ui/views/system_info.py
 Renders the System Information & TrueNAS Configuration Backup view.
 Displays OpenZFS ABI parity, ARC statistics, all storage controllers (active/standby),
-backplane expanders, bridge network mode, host access URLs, and enables on-demand TrueNAS database downloads.
+backplane expanders, bridge network mode, and host access URLs.
+Dynamically conditions TrueNAS-specific features (such as Card 6 database backup
+and middleware socket status) so generic Linux servers and developer laptops remain clean.
 """
 
 from pathlib import Path
@@ -30,7 +32,7 @@ def render_system_info_view(
     with ui.column().classes("w-full gap-4"):
 
         # =========================================================
-        # MODAL: FORUM SPECIFICATIONS & DOWNLOAD DIALOG (A + B)
+        # MODAL: FORUM SPECIFICATIONS & DOWNLOAD DIALOG
         # =========================================================
         with ui.dialog() as forum_dialog, ui.card().classes(
             "w-[760px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"
@@ -102,7 +104,7 @@ def render_system_info_view(
                             "System Information & Environment Audit"
                         ).classes("text-xl font-bold text-slate-800")
                         ui.label(
-                            "TrueNAS platform telemetry, OpenZFS parity, and disaster recovery."
+                            "Platform telemetry, OpenZFS parity, and storage topology audit."
                         ).classes("text-xs text-slate-500")
 
                 with ui.row().classes("items-center gap-2"):
@@ -138,6 +140,7 @@ def render_system_info_view(
             cards_container.clear()
 
             release, codename = SystemInfoCollector.get_truenas_release()
+            is_truenas = "TrueNAS" in release
             kernel = SystemInfoCollector.get_kernel_info()
             uptime = SystemInfoCollector.get_uptime_string()
             cpu_model, cpu_cores = SystemInfoCollector.get_cpu_info()
@@ -156,7 +159,7 @@ def render_system_info_view(
                 ):
 
                     # -------------------------------------------------------------
-                    # CARD 1: TRUENAS HOST & ARCHITECTURE
+                    # CARD 1: HOST SYSTEM & PLATFORM
                     # -------------------------------------------------------------
                     with ui.card().classes(
                         "w-full p-4 bg-white border border-slate-300 shadow-sm"
@@ -165,7 +168,7 @@ def render_system_info_view(
                             "items-center gap-2 mb-3 pb-2 border-b w-full"
                         ):
                             ui.icon("dns", size="1.4rem").classes("text-blue-700")
-                            ui.label("TrueNAS Host & Platform").classes(
+                            ui.label("Host System & Platform").classes(
                                 "font-bold text-base text-slate-800"
                             )
                             ui.badge(codename, color="blue-8").props(
@@ -190,7 +193,7 @@ def render_system_info_view(
                                     f"{val_cls} truncate max-w-[280px]"
                                 )
 
-                        info_row("TrueNAS Release", f"{release} ({codename})")
+                        info_row("Operating System", f"{release} ({codename})")
                         info_row("Host Linux Kernel", kernel, is_mono=True)
                         info_row(
                             "Processor (CPU)", f"{cpu_model} ({cpu_cores} Cores)"
@@ -339,12 +342,13 @@ def render_system_info_view(
                             container_env.get("web_url", "http://localhost:8085"),
                             is_mono=True,
                         )
-                        info_row(
-                            "TrueNAS Middleware Socket",
-                            "Connected (/var/run/middleware)"
-                            if container_env["middleware_socket"]
-                            else "Disconnected",
-                        )
+                        if is_truenas:
+                            info_row(
+                                "TrueNAS Middleware Socket",
+                                "Connected (/var/run/middleware)"
+                                if container_env["middleware_socket"]
+                                else "Disconnected",
+                            )
                         info_row(
                             "Host Udev Database",
                             "Accessible (/run/udev)"
@@ -473,82 +477,84 @@ def render_system_info_view(
 
                 # =========================================================
                 # CARD 6: TRUENAS CONFIGURATION & SECRET SEED BACKUP
+                # (Rendered exclusively on TrueNAS hosts)
                 # =========================================================
-                with ui.card().classes(
-                    "w-full p-5 bg-white border border-slate-300 shadow-sm gap-3 mt-2"
-                ):
-                    with ui.row().classes(
-                        "items-center justify-between w-full border-b pb-3"
+                if is_truenas:
+                    with ui.card().classes(
+                        "w-full p-5 bg-white border border-slate-300 shadow-sm gap-3 mt-2"
                     ):
-                        with ui.row().classes("items-center gap-2"):
-                            ui.icon("vpn_key", size="1.6rem").classes(
-                                "text-amber-600"
+                        with ui.row().classes(
+                            "items-center justify-between w-full border-b pb-3"
+                        ):
+                            with ui.row().classes("items-center gap-2"):
+                                ui.icon("vpn_key", size="1.6rem").classes(
+                                    "text-amber-600"
+                                )
+                                with ui.column().classes("gap-0"):
+                                    ui.label(
+                                        "TrueNAS Configuration & Security Keys Backup"
+                                    ).classes("font-bold text-base text-slate-800")
+                                    ui.label(
+                                        "Disaster recovery archive containing database and encryption seed."
+                                    ).classes("text-xs text-slate-500")
+
+                            ui.badge("Disaster Recovery", color="amber-9").props(
+                                "text-color=white text-xs"
                             )
+
+                        ui.label(
+                            "This tool packages your TrueNAS configuration database (/data/freenas-v1.db) and "
+                            "the master encryption seed (/data/pwenc_secret) into a compressed .tar.gz bundle. "
+                            "If your boot pool or motherboard ever fails, restoring this file returns your system "
+                            "to full operation with all pool encryption keys and credentials intact."
+                        ).classes("text-xs text-slate-600 leading-relaxed")
+
+                        with ui.row().classes(
+                            "w-full items-center justify-between p-3 bg-slate-50 rounded border border-slate-200 mt-2 flex-wrap gap-4"
+                        ):
                             with ui.column().classes("gap-0"):
+                                ui.checkbox(
+                                    "Include Password Encryption Seed (pwenc_secret)",
+                                    value=state["include_secret"],
+                                ).bind_value(state, "include_secret").props(
+                                    "dense text-xs"
+                                )
+
                                 ui.label(
-                                    "TrueNAS Configuration & Security Keys Backup"
-                                ).classes("font-bold text-base text-slate-800")
-                                ui.label(
-                                    "Disaster recovery archive containing database and encryption seed."
-                                ).classes("text-xs text-slate-500")
+                                    "Warning: Including pwenc_secret contains keys that can decrypt passwords and datasets. Store safely."
+                                ).classes("text-[11px] text-amber-800 italic mt-1")
 
-                        ui.badge("Disaster Recovery", color="amber-9").props(
-                            "text-color=white text-xs"
-                        )
-
-                    ui.label(
-                        "This tool packages your TrueNAS configuration database (/data/freenas-v1.db) and "
-                        "the master encryption seed (/data/pwenc_secret) into a compressed .tar.gz bundle. "
-                        "If your boot pool or motherboard ever fails, restoring this file returns your system "
-                        "to full operation with all pool encryption keys and credentials intact."
-                    ).classes("text-xs text-slate-600 leading-relaxed")
-
-                    with ui.row().classes(
-                        "w-full items-center justify-between p-3 bg-slate-50 rounded border border-slate-200 mt-2 flex-wrap gap-4"
-                    ):
-                        with ui.column().classes("gap-0"):
-                            ui.checkbox(
-                                "Include Password Encryption Seed (pwenc_secret)",
-                                value=state["include_secret"],
-                            ).bind_value(state, "include_secret").props(
-                                "dense text-xs"
-                            )
-
-                            ui.label(
-                                "Warning: Including pwenc_secret contains keys that can decrypt passwords and datasets. Store safely."
-                            ).classes("text-[11px] text-amber-800 italic mt-1")
-
-                        async def trigger_backup_download():
-                            btn_backup.props("loading")
-                            success, msg, backup_path = (
-                                await SystemInfoCollector.generate_truenas_backup(
-                                    include_secret=state["include_secret"]
+                            async def trigger_backup_download():
+                                btn_backup.props("loading")
+                                success, msg, backup_path = (
+                                    await SystemInfoCollector.generate_truenas_backup(
+                                        include_secret=state["include_secret"]
+                                    )
                                 )
-                            )
-                            btn_backup.props(remove="loading")
+                                btn_backup.props(remove="loading")
 
-                            if success and backup_path:
-                                state["last_backup_status"] = msg
-                                status_label.set_text(msg)
-                                ui.notify(msg, type="positive")
-                                ui.download(
-                                    backup_path, filename=backup_path.name
-                                )
-                            else:
-                                state["last_backup_status"] = f"Failed: {msg}"
-                                status_label.set_text(f"Failed: {msg}")
-                                ui.notify(
-                                    f"Backup Error: {msg}", type="negative"
-                                )
+                                if success and backup_path:
+                                    state["last_backup_status"] = msg
+                                    status_label.set_text(msg)
+                                    ui.notify(msg, type="positive")
+                                    ui.download(
+                                        backup_path, filename=backup_path.name
+                                    )
+                                else:
+                                    state["last_backup_status"] = f"Failed: {msg}"
+                                    status_label.set_text(f"Failed: {msg}")
+                                    ui.notify(
+                                        f"Backup Error: {msg}", type="negative"
+                                    )
 
-                        btn_backup = ui.button(
-                            "Download TrueNAS Backup (.tar.gz)",
-                            icon="download",
-                            on_click=trigger_backup_download,
-                        ).props("dense color=primary text-xs")
+                            btn_backup = ui.button(
+                                "Download TrueNAS Backup (.tar.gz)",
+                                icon="download",
+                                on_click=trigger_backup_download,
+                            ).props("dense color=primary text-xs")
 
-                    status_label = ui.label(
-                        state["last_backup_status"]
-                    ).classes("text-xs text-slate-500 font-mono italic mt-1")
+                        status_label = ui.label(
+                            state["last_backup_status"]
+                        ).classes("text-xs text-slate-500 font-mono italic mt-1")
 
         ui.timer(0.2, render_metrics_cards, once=True)
