@@ -1,8 +1,8 @@
 """
 src/core/chassis/drift.py
 Audits physical controller slots against saved layouts using immutable hardware addresses
-and drive serial numbers. Includes live-drive sanity checks for external expansion shelves
-and 0-indexed sequential caddy resolution for motherboard boot drives.
+and drive serial numbers. Includes live-drive sanity checks for external expansion shelves,
+serial-matching fallback for onboard/laptop systems, and 0-indexed sequential caddy resolution.
 """
 
 import sys
@@ -120,9 +120,34 @@ def addresses_match(addr1: str, addr2: str) -> bool:
         m1_ns = re.search(r'NS:(\d+)', n1)
         m2_ns = re.search(r'NS:(\d+)', n2)
         if m1_ns and m2_ns and m1_ns.group(1) == m2_ns.group(1):
-            return True
+            m1_bdf = re.search(r'NVME:([0-9a-fA-F:\.]+)', n1)
+            m2_bdf = re.search(r'NVME:([0-9a-fA-F:\.]+)', n2)
+            if m1_bdf and m2_bdf and m1_bdf.group(1) == m2_bdf.group(1):
+                return True
 
     return False
+
+
+def get_hw_slot_from_slot(slot: BaySlot, fallback: int = 0) -> int:
+    """Extracts numeric hardware slot number from slot address or slot_id."""
+    if slot.address:
+        m_slot = re.search(r'Slot:(\d+)', slot.address, re.IGNORECASE)
+        if m_slot:
+            return int(m_slot.group(1))
+        m_port = re.search(r'Port:(\d+)', slot.address, re.IGNORECASE)
+        if m_port:
+            return int(m_port.group(1))
+        m_tgt = re.search(r'Target:(\d+)', slot.address, re.IGNORECASE)
+        if m_tgt:
+            return int(m_tgt.group(1))
+        m_ns = re.search(r'NS:(\d+)', slot.address, re.IGNORECASE)
+        if m_ns:
+            return int(m_ns.group(1))
+
+    m_id = re.search(r'\d+', slot.slot_id)
+    if m_id:
+        return int(m_id.group(0))
+    return fallback
 
 
 class ChassisDriftAuditor:
@@ -150,6 +175,8 @@ class ChassisDriftAuditor:
                     live_by_serial[clean_sn] = s
 
         active_enclosure_wwns = {normalize_wwn(s.enclosure_wwn) for s in live_slots if s.enclosure_wwn}
+        has_discrete_hba = any(s.controller_tool in ("sas2ircu", "sas3ircu", "storcli") for s in live_slots)
+        is_onboard_system = (not has_discrete_hba and not any(bool(s.enclosure_wwn) for s in live_slots))
 
         for comp in saved_config.compartments:
             is_shelf_offline = False
@@ -164,7 +191,6 @@ class ChassisDriftAuditor:
                 )
 
                 if has_live_drives:
-                    # If drives in this shelf are actively online, the shelf is definitively ONLINE
                     is_shelf_offline = False
                 elif comp_wwn:
                     is_shelf_offline = (comp_wwn not in active_enclosure_wwns)
@@ -211,9 +237,15 @@ class ChassisDriftAuditor:
                                 break
 
                     if live_location_of_drive:
-                        is_same_address = addresses_match(live_location_of_drive.address, slot_addr) if slot_addr else (
-                            live_location_of_drive.compartment_id == comp.id and live_location_of_drive.slot_raw == get_hw_slot_from_slot(slot)
-                        )
+                        if slot_addr:
+                            is_same_address = addresses_match(live_location_of_drive.address, slot_addr)
+                        else:
+                            # Slot has no address stamped yet: check if compartment matches
+                            # or if the machine is an onboard/laptop system where the drive is present and accounted for
+                            is_same_address = (
+                                live_location_of_drive.compartment_id == comp.id
+                                or (is_onboard_system and not any(s.serial == exp_sn for c in saved_config.compartments for s in c.slots if s != slot))
+                            )
 
                         if is_same_address:
                             summary.aligned_count += 1
@@ -309,9 +341,10 @@ class ChassisDriftAuditor:
     ) -> bool:
         """
         Updates the saved configuration to match actual live hardware locations using physical addresses.
-        Maps motherboard SATA boot drives by sequential 0-indexed position within the compartment.
+        Matches by canonical address, drive serial, and sequential position within compartments.
         """
         live_by_address = {normalize_address(s.address): s for s in live_slots if s.address}
+        live_by_serial = {normalize_serial(s.serial): s for s in live_slots if s.serial}
         live_by_comp_and_idx: Dict[Tuple[str, int], DiscoveredHardwareSlot] = {
             (s.compartment_id, s.slot_normalized): s for s in live_slots
         }
@@ -333,11 +366,21 @@ class ChassisDriftAuditor:
                                 matched_live = l_slot
                                 break
 
-                # 2. Sequential fallback within compartment (resolves Neo rear boot caddies 0 and 1)
+                # 2. Match by serial if slot was assigned a serial
+                if not matched_live and slot.serial:
+                    clean_sn = normalize_serial(slot.serial)
+                    matched_live = live_by_serial.get(clean_sn)
+                    if not matched_live:
+                        for k, v in live_by_serial.items():
+                            if serials_match(clean_sn, k):
+                                matched_live = v
+                                break
+
+                # 3. Sequential fallback within compartment (resolves rear boot caddies 0 and 1)
                 if not matched_live:
                     matched_live = live_by_comp_and_idx.get((comp.id, slot_pos))
 
-                # 3. Numeric slot index fallback
+                # 4. Numeric slot index fallback
                 if not matched_live:
                     hw_num = get_hw_slot_from_slot(slot, fallback=slot_pos)
                     matched_live = live_by_comp_and_idx.get((comp.id, hw_num))
@@ -354,22 +397,3 @@ class ChassisDriftAuditor:
                         slot.location_guide = matched_live.location_guide
 
         return True
-
-
-def get_hw_slot_from_slot(slot: BaySlot, fallback: int = 0) -> int:
-    """Extracts numeric hardware slot number from slot address or slot_id."""
-    if slot.address:
-        m_slot = re.search(r'Slot:(\d+)', slot.address, re.IGNORECASE)
-        if m_slot:
-            return int(m_slot.group(1))
-        m_port = re.search(r'Port:(\d+)', slot.address, re.IGNORECASE)
-        if m_port:
-            return int(m_port.group(1))
-        m_tgt = re.search(r'Target:(\d+)', slot.address, re.IGNORECASE)
-        if m_tgt:
-            return int(m_tgt.group(1))
-
-    m_id = re.search(r'\d+', slot.slot_id)
-    if m_id:
-        return int(m_id.group(0))
-    return fallback
