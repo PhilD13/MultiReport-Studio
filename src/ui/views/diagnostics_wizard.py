@@ -4,7 +4,8 @@ Disk diagnostics, thermal telemetry charts, protocol-aware failure triage matrix
 full-featured surface testing suite (LBA slamming, badblocks, SMART, NVMe self-test),
 one-click in-browser raw SMART exports (JSON and Text formats),
 serial-number-locked destructive safety verification, and universal OpenZFS pool maintenance.
-Features multi-mode outlier filtering, encapsulated tooltip pills, fullscreen dialog, and density heatmap.
+Features multi-mode outlier filtering, encapsulated tooltip pills, fullscreen dialog,
+density heatmap, and dedicated safeguards for RAM disks (zram) and hypervisor virtual disks.
 """
 
 import os
@@ -298,7 +299,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
             ui.timer(3.0, update_chart)
 
         # =========================================================
-        # SECTION 2: SMART HEALTH URGENT FAILURE MATRIX (SUSPECT FILTER)
+        # SECTION 2: SMART HEALTH URGENT FAILURE MATRIX
         # =========================================================
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
             with ui.row().classes("justify-between items-center w-full mb-3 flex-wrap gap-2"):
@@ -329,8 +330,8 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         ui.label("Polling disk hardware metrics...").classes("text-sm text-slate-500 italic p-3")
                         return
 
-                    # Filter suspect drives
-                    suspect_drives: List[Tuple[DiskTelemetry, str, str, int, int, int]] = []
+                    # Filter suspect drives with RAM and Virtual device discrimination
+                    suspect_drives: List[Tuple[DiskTelemetry, str, str, int, int, int, bool]] = []
                     healthy_count = 0
 
                     for d in disks:
@@ -361,21 +362,29 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         warn_udma = getattr(g_hdd, "udma_crc_warn", 1) or 1
                         crit_udma = getattr(g_hdd, "udma_crc_crit", 10) or 10
 
+                        is_virtual_or_ram = d.drive_type in ("RAM", "VIRTUAL")
+
                         has_unack_critical = (
-                            net_realloc > 0
-                            or net_pending > 0
-                            or net_unc > 0
-                            or net_udma >= crit_udma
-                            or net_to >= crit_to
-                            or (d.media_errors or 0) > 0
-                            or d.smart_status != "PASSED"
+                            not is_virtual_or_ram and (
+                                net_realloc > 0
+                                or net_pending > 0
+                                or net_unc > 0
+                                or net_udma >= crit_udma
+                                or net_to >= crit_to
+                                or (d.media_errors or 0) > 0
+                                or d.smart_status not in ("PASSED", "VALID", "VALID (VIRTUAL)")
+                            )
                         )
                         has_warning = (
-                            not has_unack_critical
+                            not is_virtual_or_ram and not has_unack_critical
                             and (net_udma >= warn_udma or net_to >= warn_to or d.temperature_c >= g_hdd.temp_warn)
                         )
 
-                        if has_unack_critical:
+                        if is_virtual_or_ram:
+                            status_label = "RAM DISK" if d.drive_type == "RAM" else "VIRTUAL"
+                            status_color = "slate" if d.drive_type == "RAM" else "blue-8"
+                            healthy_count += 1
+                        elif has_unack_critical:
                             status_label, status_color = "FAILING", "negative"
                         elif has_warning:
                             status_label, status_color = "ATTENTION", "warning"
@@ -385,8 +394,9 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             status_label, status_color = "HEALTHY", "positive"
                             healthy_count += 1
 
-                        if matrix_filter["show_all"] or status_label != "HEALTHY":
-                            suspect_drives.append((d, status_label, status_color, net_realloc, realloc_offset, is_ack_realloc))
+                        # In filtered view (show_all=False), only include true hardware faults/warnings
+                        if matrix_filter["show_all"] or status_label not in ("HEALTHY", "RAM DISK", "VIRTUAL"):
+                            suspect_drives.append((d, status_label, status_color, net_realloc, realloc_offset, is_ack_realloc, is_virtual_or_ram))
 
                     if not suspect_drives and not matrix_filter["show_all"]:
                         with ui.card().classes("w-full p-6 bg-green-50 border border-green-200 text-center"):
@@ -411,50 +421,60 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         ui.label("Status").classes("w-24 text-center")
                         ui.label("Identify").classes("w-14 text-center")
 
-                    for (d, status_label, status_color, net_realloc, realloc_offset, is_ack_realloc) in suspect_drives:
+                    for (d, status_label, status_color, net_realloc, realloc_offset, is_ack_realloc, is_virtual_or_ram) in suspect_drives:
                         is_sas = getattr(d, "interface_type", "") == "SAS"
 
                         with ui.row().classes("w-full items-center justify-between py-1.5 px-2 border-b border-slate-100 text-xs hover:bg-slate-50 transition-colors"):
                             ui.label(f"/dev/{d.name}").classes("w-16 font-bold text-slate-800 font-mono")
                             ui.label(d.serial).classes("w-32 font-mono text-slate-600 truncate")
                             ui.label(d.model).classes("flex-1 min-w-[140px] text-slate-700 truncate")
-                            ui.badge(d.interface_type, color="indigo-9" if is_sas else "slate").classes("w-14 text-center").props("text-color=white text-[9px]")
+                            proto_color = "indigo-9" if is_sas else ("blue-9" if is_virtual_or_ram else "slate")
+                            ui.badge(d.interface_type, color=proto_color).classes("w-14 text-center").props("text-color=white text-[9px]")
 
-                            temp_color = "text-red-600 font-bold" if d.temperature_c >= g_hdd.temp_crit else ("text-amber-600 font-semibold" if d.temperature_c >= g_hdd.temp_warn else "text-slate-700")
-                            ui.label(f"{d.temperature_c}°C").classes(f"w-14 text-center {temp_color}")
-
-                            if is_ack_realloc:
-                                realloc_str, realloc_style = f"{d.reallocated_sectors} [Ack]", "text-amber-600 font-bold"
-                            elif net_realloc > 0:
-                                realloc_str, realloc_style = f"{d.reallocated_sectors} (+{net_realloc})" if realloc_offset > 0 else str(d.reallocated_sectors), "text-red-600 font-bold"
-                            else:
-                                realloc_str, realloc_style = "0", "text-slate-500"
-                            ui.label(realloc_str).classes(f"w-24 text-center {realloc_style}")
-
-                            if is_sas:
+                            if is_virtual_or_ram:
+                                ui.label("—").classes("w-14 text-center text-slate-400 italic")
+                                ui.label("—").classes("w-24 text-center text-slate-400 italic")
                                 ui.label("—").classes("w-20 text-center text-slate-400 italic")
-                            else:
-                                pending_color = "text-red-600 font-bold" if d.current_pending_sectors > 0 else "text-slate-500"
-                                ui.label(str(d.current_pending_sectors)).classes(f"w-20 text-center {pending_color}")
-
-                            if is_sas:
                                 ui.label("—").classes("w-20 text-center text-slate-400 italic")
+                                ui.label("—").classes("w-32 text-center text-slate-400 italic")
                             else:
-                                udma_color = "text-amber-600 font-semibold" if d.udma_crc_errors > 0 else "text-slate-500"
-                                ui.label(str(d.udma_crc_errors)).classes(f"w-20 text-center {udma_color}")
+                                temp_color = "text-red-600 font-bold" if d.temperature_c >= g_hdd.temp_crit else ("text-amber-600 font-semibold" if d.temperature_c >= g_hdd.temp_warn else "text-slate-700")
+                                ui.label(f"{d.temperature_c}°C").classes(f"w-14 text-center {temp_color}")
 
-                            tler_disp = getattr(d, "tler_status", "N/A")
-                            tler_col = "text-green-700 font-semibold" if "ACTIVE" in tler_disp or "SAS" in tler_disp else ("text-amber-600 font-bold" if "DISABLED" in tler_disp else "text-slate-400")
-                            ui.label(tler_disp).classes(f"w-32 text-center font-mono text-[10px] truncate {tler_col}")
+                                if is_ack_realloc:
+                                    realloc_str, realloc_style = f"{d.reallocated_sectors} [Ack]", "text-amber-600 font-bold"
+                                elif net_realloc > 0:
+                                    realloc_str, realloc_style = f"{d.reallocated_sectors} (+{net_realloc})" if realloc_offset > 0 else str(d.reallocated_sectors), "text-red-600 font-bold"
+                                else:
+                                    realloc_str, realloc_style = "0", "text-slate-500"
+                                ui.label(realloc_str).classes(f"w-24 text-center {realloc_style}")
+
+                                if is_sas:
+                                    ui.label("—").classes("w-20 text-center text-slate-400 italic")
+                                else:
+                                    pending_color = "text-red-600 font-bold" if d.current_pending_sectors > 0 else "text-slate-500"
+                                    ui.label(str(d.current_pending_sectors)).classes(f"w-20 text-center {pending_color}")
+
+                                if is_sas:
+                                    ui.label("—").classes("w-20 text-center text-slate-400 italic")
+                                else:
+                                    udma_color = "text-amber-600 font-semibold" if d.udma_crc_errors > 0 else "text-slate-500"
+                                    ui.label(str(d.udma_crc_errors)).classes(f"w-20 text-center {udma_color}")
+
+                                tler_disp = getattr(d, "tler_status", "N/A")
+                                tler_col = "text-green-700 font-semibold" if "ACTIVE" in tler_disp or "SAS" in tler_disp else ("text-amber-600 font-bold" if "DISABLED" in tler_disp else "text-slate-400")
+                                ui.label(tler_disp).classes(f"w-32 text-center font-mono text-[10px] truncate {tler_col}")
 
                             with ui.row().classes("w-24 justify-center"):
                                 ui.badge(status_label, color=status_color).props("text-color=white text-[10px]")
 
-                            # Discriminate between OOB SES Lightbulb vs. In-Band Pin 11 Lightning Bolt
+                            # Locate LED & Activity Strobe Actions (Disabled for RAM & Virtual Disks)
                             illum_mode = getattr(d, "illumination_mode", "oob_ses" if getattr(d, "has_led", False) else "none")
 
                             with ui.row().classes("w-14 justify-center"):
-                                if illum_mode == "oob_ses":
+                                if is_virtual_or_ram or illum_mode == "none":
+                                    ui.label("—").classes("text-slate-300 italic text-center w-full").tooltip("Virtual storage / RAM disk (No physical LED)")
+                                elif illum_mode == "oob_ses":
                                     def blink_matrix_ses(disk_name=d.name):
                                         is_active = (active_blink_dev["name"] == disk_name and active_blink_dev["mode"] == "oob_ses")
                                         active_blink_dev["name"] = None if is_active else disk_name
@@ -483,9 +503,6 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                     ui.button(icon="flash_on", on_click=lambda _, name=d.name: strobe_matrix_pin11(name)).props(
                                         f"dense flat round text-xs color={btn_color}"
                                     ).tooltip("Strobe Pin 11 activity heartbeat pulse (30s)")
-
-                                else:
-                                    ui.label("—").classes("text-slate-300 italic text-center w-full").tooltip("Blind internal / M.2 header (No physical LED)")
 
             render_matrix()
             ui.timer(5.0, render_matrix.refresh)
@@ -542,12 +559,15 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         on_change=lambda e: on_disk_select(e.value) if e.value else None
                     ).classes("w-full").props("outlined dense")
 
-                    # One-Click In-Browser Raw SMART Export Buttons
+                    # One-Click In-Browser Raw SMART Export Buttons (Safeguarded for Virtual/RAM Disks)
                     with ui.row().classes("w-full gap-2 items-center"):
                         async def download_smart_json():
                             d = test_state["selected_disk"]
                             if not d:
                                 ui.notify("Please select a target drive first.", type="warning")
+                                return
+                            if d.drive_type in ("RAM", "VIRTUAL"):
+                                ui.notify("S.M.A.R.T. telemetry is not applicable to virtual/RAM disks.", type="info")
                                 return
                             btn_export_json.props("loading")
                             if hasattr(hal, "export_raw_smart"):
@@ -565,6 +585,9 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             d = test_state["selected_disk"]
                             if not d:
                                 ui.notify("Please select a target drive first.", type="warning")
+                                return
+                            if d.drive_type in ("RAM", "VIRTUAL"):
+                                ui.notify("S.M.A.R.T. telemetry is not applicable to virtual/RAM disks.", type="info")
                                 return
                             btn_export_txt.props("loading")
                             if hasattr(hal, "export_raw_smart"):
@@ -606,7 +629,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
 
                     ui.separator()
                     ui.label("Hardware Safety Verification").classes("text-xs font-bold text-slate-700")
-                    ui.label("Multi-tier check auditing GPT PartUUIDs, ZFS pool allocations, and OS mountpoints.").classes("text-[11px] text-slate-500 leading-tight")
+                    ui.label("Multi-tier check auditing GPT PartUUIDs, ZFS pool allocations, OS mountpoints, and virtual storage.").classes("text-[11px] text-slate-500 leading-tight")
 
                 # Column 2: Test Methodology Parameters
                 with ui.card().classes("flex-1 p-4 bg-slate-50 border border-slate-200 gap-3"):
@@ -618,11 +641,17 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     def render_methodology_selector():
                         methodology_container.clear()
                         target: Optional[DiskTelemetry] = test_state["selected_disk"]
+                        is_ram = target and target.drive_type == "RAM"
+                        is_virtual = target and target.drive_type == "VIRTUAL"
                         is_flash = target and (target.drive_type in ("SSD", "NVME") or "DOM" in target.model.upper())
                         is_nvme = target and target.drive_type == "NVME"
 
                         # Methodology list adapts to storage media
-                        if is_flash:
+                        if is_ram:
+                            options = ["RAM Disk: Diagnostics Not Applicable"]
+                        elif is_virtual:
+                            options = ["Non-Destructive Surface Sweep (badblocks -sv)", "Virtual Disk: S.M.A.R.T. Not Supported"]
+                        elif is_flash:
                             options = ["SMART Self-Test (smartctl)"]
                             if is_nvme:
                                 options.append("NVMe Device Self-Test (nvme-cli)")
@@ -653,8 +682,20 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                 mode = test_state["mode"]
 
                                 with params_container:
+                                    # RAM DISK GUARD
+                                    if "RAM Disk" in mode:
+                                        with ui.card().classes("w-full p-3 bg-slate-100 border border-slate-300 gap-1"):
+                                            ui.label("Kernel Virtual Memory / Swap (/dev/zram)").classes("font-bold text-xs text-slate-800")
+                                            ui.label("Hardware sector sweeps and S.M.A.R.T. self-tests are not applicable to volatile RAM disks.").classes("text-[11px] text-slate-600")
+
+                                    # VIRTUAL DISK NOTICE
+                                    elif "Virtual Disk" in mode:
+                                        with ui.card().classes("w-full p-3 bg-blue-50 border border-blue-200 gap-1"):
+                                            ui.label("Hypervisor-Backed Virtual Storage").classes("font-bold text-xs text-blue-900")
+                                            ui.label("Underlying physical storage must be monitored and tested from the hypervisor host.").classes("text-[11px] text-blue-700")
+
                                     # LBA SLAMMING
-                                    if "LBA Slamming" in mode:
+                                    elif "LBA Slamming" in mode:
                                         with ui.row().classes("w-full gap-3 items-center flex-wrap"):
                                             ui.number("Target LBA", value=test_state["lba_start"], min=0).bind_value(
                                                 test_state, "lba_start"
@@ -735,6 +776,10 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             d = test_state["selected_disk"]
                             if not d:
                                 ui.notify("No disk selected.", type="warning")
+                                return
+
+                            if d.drive_type == "RAM":
+                                ui.notify("Diagnostics routines cannot be executed on volatile RAM disks.", type="warning")
                                 return
 
                             mode = test_state["mode"]
