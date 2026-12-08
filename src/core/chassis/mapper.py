@@ -3,6 +3,8 @@ src/core/chassis/mapper.py
 Topology Mapper & Hardware Reconciliation Engine.
 Reconciles HardwareTopologySnapshot objects against ChassisConfig layouts.
 Audits hardware drift, manages expansion shelf lifecycles, and auto-detects chassis geometry.
+Supports enterprise servers (Supermicro, Dell, QNAP), user-saved custom presets,
+and onboard-only systems (laptops, NUCs, desktops) with pre-stamped canonical addresses.
 Zero UI code, zero blocking subprocess calls.
 """
 
@@ -90,7 +92,10 @@ def addresses_match(addr1: str, addr2: str) -> bool:
         m1_ns = re.search(r'NS:(\d+)', n1)
         m2_ns = re.search(r'NS:(\d+)', n2)
         if m1_ns and m2_ns and m1_ns.group(1) == m2_ns.group(1):
-            return True
+            m1_bdf = re.search(r'NVME:([0-9a-fA-F:\.]+)', n1)
+            m2_bdf = re.search(r'NVME:([0-9a-fA-F:\.]+)', n2)
+            if m1_bdf and m2_bdf and m1_bdf.group(1) == m2_bdf.group(1):
+                return True
 
     return False
 
@@ -107,6 +112,9 @@ def get_hw_slot_from_slot(slot: BaySlot, fallback: int = 0) -> int:
         m_tgt = re.search(r'Target:(\d+)', slot.address, re.IGNORECASE)
         if m_tgt:
             return int(m_tgt.group(1))
+        m_ns = re.search(r'NS:(\d+)', slot.address, re.IGNORECASE)
+        if m_ns:
+            return int(m_ns.group(1))
 
     m_id = re.search(r'\d+', slot.slot_id)
     if m_id:
@@ -141,6 +149,8 @@ class TopologyMapper:
                     live_by_serial[clean_sn] = d
 
         active_enclosure_wwns = {normalize_wwn(enc.wwn) for enc in snapshot.enclosures if enc.wwn}
+        has_discrete_hba = any(c.tool in ("sas2ircu", "sas3ircu", "storcli") for c in snapshot.controllers)
+        is_onboard_system = (not has_discrete_hba and not snapshot.enclosures)
 
         for comp in saved_config.compartments:
             is_shelf_offline = False
@@ -195,9 +205,15 @@ class TopologyMapper:
                 if exp_sn:
                     live_location_of_drive = live_by_serial.get(exp_sn)
                     if live_location_of_drive:
-                        is_same_address = addresses_match(live_location_of_drive.canonical_address, slot_addr) if slot_addr else (
-                            live_location_of_drive.compartment_id == comp.id and live_location_of_drive.slot_raw == get_hw_slot_from_slot(slot)
-                        )
+                        if slot_addr:
+                            is_same_address = addresses_match(live_location_of_drive.canonical_address, slot_addr)
+                        else:
+                            # If slot has no address stamped yet, check if it resides in the same compartment
+                            # or if the machine is an onboard/laptop system where the drive is present and accounted for
+                            is_same_address = (
+                                live_location_of_drive.compartment_id == comp.id
+                                or (is_onboard_system and not any(s.serial == exp_sn for c in saved_config.compartments for s in c.slots if s != slot))
+                            )
 
                         if is_same_address:
                             summary.aligned_count += 1
@@ -284,9 +300,11 @@ class TopologyMapper:
     ) -> bool:
         """
         Updates saved configuration to match live snapshot hardware locations.
-        Preserves user-customized bay names (slot_id) while stamping canonical addresses.
+        Preserves user-customized bay names (slot_id) while stamping canonical addresses
+        and aligning matching drive serials.
         """
         live_by_address = {normalize_address(d.canonical_address): d for d in snapshot.drives if d.canonical_address}
+        live_by_serial = {normalize_serial(d.serial): d for d in snapshot.drives if d.serial}
         live_by_comp_and_idx: Dict[Tuple[str, int], DiscoveredDrive] = {
             (d.compartment_id, d.slot_normalized): d for d in snapshot.drives
         }
@@ -308,11 +326,15 @@ class TopologyMapper:
                                 matched_live = l_drive
                                 break
 
-                # 2. Sequential fallback within compartment (resolves Neo rear boot caddies 0 and 1)
+                # 2. Match by serial if slot was assigned a serial
+                if not matched_live and slot.serial:
+                    matched_live = live_by_serial.get(normalize_serial(slot.serial))
+
+                # 3. Sequential fallback within compartment (resolves rear boot caddies 0 and 1)
                 if not matched_live:
                     matched_live = live_by_comp_and_idx.get((comp.id, slot_pos))
 
-                # 3. Numeric slot index fallback
+                # 4. Numeric slot index fallback
                 if not matched_live:
                     hw_num = get_hw_slot_from_slot(slot, fallback=slot_pos)
                     matched_live = live_by_comp_and_idx.get((comp.id, hw_num))
@@ -361,7 +383,6 @@ class TopologyMapper:
             ctrl_idx = drives[0].controller_index if drives else 0
             shelf_name = drives[0].compartment_name if drives else f"External JBOD (Controller {ctrl_idx})"
 
-            # Lookup matching enclosure device for authoritative capacity
             enc_dev = next((e for e in snapshot.enclosures if e.enclosure_id == drives[0].enclosure_id), None)
             detected_cap = enc_dev.components_count if enc_dev and enc_dev.components_count > 0 else 0
 
@@ -421,7 +442,11 @@ class TopologyMapper:
         disks: List[DiskTelemetry],
         pools: List[PoolTelemetry]
     ) -> Tuple[Optional[ChassisConfig], str]:
-        """Auto-detects the head unit server chassis preset and appends discovered expansion shelves."""
+        """
+        Auto-detects the server chassis layout based on physical bus reality.
+        Checks custom user presets, distinguishes rackmount backplanes from onboard/laptops,
+        and appends discovered expansion shelves.
+        """
         if not snapshot.drives:
             return None, "No hardware storage controllers or drives detected."
 
@@ -429,33 +454,119 @@ class TopologyMapper:
         front_count = sum(1 for d in primary_drives if d.compartment_id == "front")
         rear_count = sum(1 for d in primary_drives if d.compartment_id == "rear")
         top_count = sum(1 for d in primary_drives if d.compartment_id == "top")
+        nvme_count = sum(1 for d in primary_drives if d.slot_type == SlotType.M2_NVME)
 
-        # Head Unit Selection
+        has_discrete_hba = any(c.tool in ("sas2ircu", "sas3ircu", "storcli") for c in snapshot.controllers)
+        has_enclosures = bool(snapshot.enclosures)
+        is_onboard_only = (not has_discrete_hba and not has_enclosures)
+
+        cfg: Optional[ChassisConfig] = None
         rec_msg = ""
-        if front_count > 12 and rear_count > 0:
-            cfg = ChassisCatalog.get_preset_by_id("supermicro_sc847_36bay")
-            rec_msg = "Detected Supermicro 36-Bay 4U Chassis (SC847: 24 Front + 12 Rear)."
-        elif top_count > 0 or (front_count <= 12 and rear_count >= 2):
-            cfg = ChassisCatalog.get_preset_by_id("supermicro_cse829_12_4_2")
-            rec_msg = "Detected Supermicro CSE829 2U Chassis (12 Front + 4 Mid Sleds + 2 Rear Boot)."
-        else:
-            total = len(primary_drives)
-            if total <= 8:
-                cfg = ChassisCatalog.get_preset_by_id("generic_8bay_2u")
-            elif total <= 16:
-                cfg = ChassisCatalog.get_preset_by_id("generic_16bay_3u")
+
+        # -------------------------------------------------------------
+        # STEP 1: Check Custom User Presets (/config/user/presets/)
+        # -------------------------------------------------------------
+        all_presets = ChassisCatalog.list_presets()
+        custom_presets = [p for p in all_presets if p.is_custom]
+
+        if custom_presets:
+            total_prim = len(primary_drives)
+            # Find closest user preset matching drive count
+            matching_custom = next((p for p in custom_presets if p.total_drives_capacity == total_prim), None)
+            if not matching_custom and is_onboard_only:
+                matching_custom = custom_presets[0]
+
+            if matching_custom:
+                cfg = matching_custom.model_copy(deep=True)
+                rec_msg = f"Matched saved Custom User Preset: '{cfg.model_name}' ({cfg.total_drives_capacity} Bays)."
+
+        # -------------------------------------------------------------
+        # STEP 2: Onboard-Only Systems (Laptops, NUCs, Custom Desktops)
+        # -------------------------------------------------------------
+        if not cfg and is_onboard_only:
+            num_drives = len(primary_drives)
+            cols = min(num_drives, 4) if num_drives > 0 else 1
+            rows = (num_drives + cols - 1) // cols if cols > 0 else 1
+
+            is_all_nvme = all(d.slot_type == SlotType.M2_NVME for d in primary_drives)
+            comp_name = "Motherboard Storage (M.2 NVMe)" if is_all_nvme else "Onboard System Storage"
+            default_slot_type = SlotType.M2_NVME if is_all_nvme else SlotType.HOTSWAP_BAY
+
+            slots = []
+            for idx in range(rows * cols):
+                if idx < len(primary_drives):
+                    d = primary_drives[idx]
+                    slot_name = f"M.2 Slot {idx + 1}" if is_all_nvme else f"Bay {idx + 1}"
+                    slots.append(
+                        BaySlot(
+                            slot_id=slot_name,
+                            slot_type=d.slot_type or default_slot_type,
+                            serial=d.serial,
+                            model=d.model,
+                            device_path=d.device_path,
+                            address=d.canonical_address,
+                            has_led=False,
+                            illumination_mode=IlluminationMode.NONE,
+                        )
+                    )
+                else:
+                    slots.append(
+                        BaySlot(
+                            slot_id=f"Slot {idx + 1}",
+                            slot_type=default_slot_type,
+                            has_led=False,
+                            illumination_mode=IlluminationMode.NONE,
+                        )
+                    )
+
+            cfg = ChassisConfig(
+                id="onboard_system_layout",
+                name="Onboard System Storage",
+                vendor="Custom",
+                model_name=f"Onboard Storage ({num_drives} Drives)",
+                form_factor="Desktop / Laptop",
+                description=f"Auto-generated onboard layout for {num_drives} drive(s) with pre-stamped hardware addresses.",
+                compartments=[
+                    Compartment(
+                        id="onboard",
+                        name=comp_name,
+                        rows=rows,
+                        cols=cols,
+                        slots=slots,
+                        illumination_mode=IlluminationMode.NONE,
+                    )
+                ]
+            )
+            rec_msg = f"Detected Onboard Storage System with {num_drives} drive(s) (M.2 NVMe / Motherboard SATA)."
+
+        # -------------------------------------------------------------
+        # STEP 3: Enterprise Rackmount Servers (Supermicro, Dell, QNAP)
+        # -------------------------------------------------------------
+        if not cfg:
+            if front_count > 12 and rear_count > 0:
+                cfg = ChassisCatalog.get_preset_by_id("supermicro_sc847_36bay")
+                rec_msg = "Detected Supermicro 36-Bay 4U Chassis (SC847: 24 Front + 12 Rear)."
+            elif top_count > 0 or (front_count <= 12 and rear_count >= 2):
+                cfg = ChassisCatalog.get_preset_by_id("supermicro_cse829_12_4_2")
+                rec_msg = "Detected Supermicro CSE829 2U Chassis (12 Front + 4 Mid Sleds + 2 Rear Boot)."
             else:
-                cfg = ChassisCatalog.get_preset_by_id("generic_24bay_4u")
-            rec_msg = f"Matched layout for {total} physical drives ({cfg.model_name if cfg else 'Generic'})."
+                total = len(primary_drives)
+                if total <= 8:
+                    cfg = ChassisCatalog.get_preset_by_id("generic_8bay_2u")
+                elif total <= 16:
+                    cfg = ChassisCatalog.get_preset_by_id("generic_16bay_3u")
+                else:
+                    cfg = ChassisCatalog.get_preset_by_id("generic_24bay_4u")
+                rec_msg = f"Matched layout for {total} physical drives ({cfg.model_name if cfg else 'Generic'})."
 
         if not cfg:
-            cfg = ChassisCatalog.get_preset_by_id("supermicro_cse829_12_4_2")
+            cfg = ChassisCatalog.get_preset_by_id("generic_8bay_2u")
 
-        # Populate Head Unit
+        # Populate Head Unit with Pre-stamped Addresses
         cls.populate_chassis_from_snapshot(cfg, snapshot, disks)
         cfg.compartments = [c for c in cfg.compartments if not (c.is_internal and c.occupied_count == 0)]
 
-        # Append Expansion Shelves
+        # Append Expansion Shelves if Detected
         unmapped = cls.detect_unmapped_shelves(cfg, snapshot)
         for s_info in unmapped:
             shelf_name = s_info["shelf_name"]
@@ -510,7 +621,6 @@ class TopologyMapper:
             cfg.compartments.append(ext_comp)
             rec_msg += f" + Added {shelf_name} ({cap} Bays)."
 
-        # Re-populate complete chassis including new expansion shelves
         cls.populate_chassis_from_snapshot(cfg, snapshot, disks)
         return cfg, rec_msg
 
@@ -521,18 +631,20 @@ class TopologyMapper:
         snapshot: HardwareTopologySnapshot,
         disks: List[DiskTelemetry]
     ) -> int:
-        """Binds drives from HardwareTopologySnapshot to ChassisConfig bays."""
+        """Binds drives from HardwareTopologySnapshot to ChassisConfig bays with pre-stamped canonical addresses."""
         disk_map = {normalize_serial(d.serial): d for d in disks if d.serial}
         mapped_count = 0
 
-        # Group drives by compartment_id and slot_normalized
+        drives_by_address = {normalize_address(d.canonical_address): d for d in snapshot.drives if d.canonical_address}
+        drives_by_serial = {normalize_serial(d.serial): d for d in snapshot.drives if d.serial}
         drives_by_comp_and_idx: Dict[Tuple[str, int], DiscoveredDrive] = {
             (d.compartment_id, d.slot_normalized): d for d in snapshot.drives
         }
         drives_by_comp_and_raw: Dict[Tuple[str, int], DiscoveredDrive] = {
             (d.compartment_id, d.slot_raw): d for d in snapshot.drives
         }
-        drives_by_address = {normalize_address(d.canonical_address): d for d in snapshot.drives if d.canonical_address}
+
+        has_discrete_hba = any(c.tool in ("sas2ircu", "sas3ircu", "storcli") for c in snapshot.controllers)
 
         for comp in chassis.compartments:
             # Bind compartment enclosure WWN if matching enclosure found
@@ -548,15 +660,25 @@ class TopologyMapper:
                 if slot.address:
                     matched_d = drives_by_address.get(normalize_address(slot.address))
 
-                # 2. Match by normalized index in compartment
+                # 2. Match by serial if slot was assigned a serial
+                if not matched_d and slot.serial:
+                    matched_d = drives_by_serial.get(normalize_serial(slot.serial))
+
+                # 3. Match by normalized index in compartment
                 if not matched_d:
                     matched_d = drives_by_comp_and_idx.get((comp.id, slot_pos))
 
-                # 3. Match by raw slot number (for expansion shelves)
+                # 4. Match by raw slot number (for expansion shelves)
                 if not matched_d:
                     s_num = get_hw_slot_from_slot(slot, fallback=slot_pos)
                     hw_target = (s_num - 1) if ("QNAP" in comp.name or "REXP" in comp.name) else s_num
                     matched_d = drives_by_comp_and_raw.get((comp.id, hw_target))
+
+                # 5. Onboard fallback: for onboard/laptop systems without discrete HBAs
+                if not matched_d and (not has_discrete_hba or comp.id in ("onboard", "boot")):
+                    primary_unassigned = [d for d in snapshot.drives if not d.is_external]
+                    if slot_pos < len(primary_unassigned):
+                        matched_d = primary_unassigned[slot_pos]
 
                 if matched_d:
                     clean_sn = normalize_serial(matched_d.serial)
