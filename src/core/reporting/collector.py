@@ -4,6 +4,7 @@ Aggregates live storage, SMART, chassis, OpenZFS telemetry, and micro-badges int
 Auto-annotates GPT partuuids in vdev trees and evaluates custom drive baseline offsets.
 Enforces psutil as a core container dependency for authoritative memory telemetry.
 Dynamically resolves OS distribution and release without hardcoded machine fingerprints.
+Exempts kernel RAM disks (zram) and hypervisor virtual disks from false S.M.A.R.T. alarms.
 """
 
 import os
@@ -126,7 +127,7 @@ class ReportDataCollector:
 
     @staticmethod
     def _get_memory_stats() -> Tuple[str, str, str]:
-        """Calculates memory metrics via psutil."""
+        """Calculates memory metrics via psutil with safe /proc/meminfo fallback."""
         try:
             mem = psutil.virtual_memory()
             total_gi = f"{round(mem.total / (1024**3))} GiB"
@@ -134,7 +135,31 @@ class ReportDataCollector:
             free_gi = f"{round(mem.available / (1024**3))} GiB"
             return total_gi, used_gi, free_gi
         except Exception:
-            return "Unknown", "Unknown", "Unknown"
+            pass
+
+        try:
+            meminfo = {}
+            with open("/proc/meminfo", "r") as f:
+                for line in f:
+                    parts = line.split(":")
+                    if len(parts) == 2:
+                        val = parts[1].strip().split()[0]
+                        if val.isdigit():
+                            meminfo[parts[0].strip()] = int(val) * 1024
+
+            if "MemTotal" in meminfo:
+                total_b = meminfo["MemTotal"]
+                free_b = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+                used_b = max(0, total_b - free_b)
+                return (
+                    f"{round(total_b / (1024**3))} GiB",
+                    f"{round(used_b / (1024**3))} GiB",
+                    f"{round(free_b / (1024**3))} GiB",
+                )
+        except Exception:
+            pass
+
+        return "Unknown", "Unknown", "Unknown"
 
     @staticmethod
     def _get_dtd_date() -> str:
@@ -308,7 +333,7 @@ class ReportDataCollector:
             pool_items.append(item)
 
         # -------------------------------------------------------------
-        # 2. PROCESS DRIVES BY CATEGORY
+        # 2. PROCESS DRIVES BY CATEGORY (EXEMPTING RAM DISKS)
         # -------------------------------------------------------------
         hdds: List[DriveReportItem] = []
         ssds: List[DriveReportItem] = []
@@ -316,10 +341,21 @@ class ReportDataCollector:
         flagged_smart_appendix: Dict[str, str] = {}
 
         for d in disks:
-            is_flash = d.drive_type in ("SSD", "NVME")
+            # Kernel memory swap/RAM disks are volatile memory, not persistent storage
+            if d.drive_type == "RAM":
+                continue
+
+            is_virtual = d.drive_type == "VIRTUAL"
+            is_flash = d.drive_type in ("SSD", "NVME") or is_virtual
             smr_res = SMREngine.check_model(d.model, dev_name=d.name, serial_str=d.serial)
             is_smr = not is_flash and smr_res.is_smr
-            tech_str = "FLASH" if is_flash else ("SMR (RISK)" if is_smr else "CMR")
+
+            if is_virtual:
+                tech_str = "VIRTUAL"
+            elif is_flash:
+                tech_str = "FLASH"
+            else:
+                tech_str = "SMR (RISK)" if is_smr else "CMR"
 
             realloc_offset = 0
             to_offset = 0
@@ -334,21 +370,25 @@ class ReportDataCollector:
                 unc_offset = getattr(override_obj, "offline_unc_offset", 0)
                 udma_offset = getattr(override_obj, "udma_crc_offset", 0)
 
-            smart_alert = AlertLevel.OK if d.smart_status == "PASSED" else AlertLevel.CRIT
+            # S.M.A.R.T. Alert Level (Exempting Virtual Disks)
+            if is_virtual:
+                smart_alert = AlertLevel.OK
+            else:
+                smart_alert = AlertLevel.OK if d.smart_status in ("PASSED", "VALID") else AlertLevel.CRIT
 
             if d.drive_type == "NVME":
                 temp_metric = self.evaluator.evaluate_nvme_temp(d.temperature_c)
-            elif d.drive_type == "SSD":
-                temp_metric = self.evaluator.evaluate_ssd_temp(d.temperature_c)
+            elif d.drive_type in ("SSD", "VIRTUAL"):
+                temp_metric = self.evaluator.evaluate_ssd_temp(d.temperature_c) if not is_virtual else MetricValue.create(0, "—", AlertLevel.OK)
             else:
                 temp_metric = self.evaluator.evaluate_hdd_temp(d.temperature_c)
 
-            realloc_m = self.evaluator.evaluate_reallocated_sectors(d.reallocated_sectors, realloc_offset)
-            pending_m = self.evaluator.evaluate_pending_sectors(d.current_pending_sectors, pending_offset)
-            uncorr_m = self.evaluator.evaluate_uncorrectable(d.offline_uncorrectable, unc_offset)
-            udma_m = self.evaluator.evaluate_udma_crc(d.udma_crc_errors, udma_offset)
-            wear_m = self.evaluator.evaluate_wear_level(d.wear_level_remaining)
-            tler_m = self.evaluator.evaluate_tler(getattr(d, "tler_status", "N/A"), getattr(d, "is_standby", False))
+            realloc_m = self.evaluator.evaluate_reallocated_sectors(d.reallocated_sectors, realloc_offset) if not is_virtual else MetricValue.create(0, "—", AlertLevel.OK)
+            pending_m = self.evaluator.evaluate_pending_sectors(d.current_pending_sectors, pending_offset) if not is_virtual else MetricValue.create(0, "—", AlertLevel.OK)
+            uncorr_m = self.evaluator.evaluate_uncorrectable(d.offline_uncorrectable, unc_offset) if not is_virtual else MetricValue.create(0, "—", AlertLevel.OK)
+            udma_m = self.evaluator.evaluate_udma_crc(d.udma_crc_errors, udma_offset) if not is_virtual else MetricValue.create(0, "—", AlertLevel.OK)
+            wear_m = self.evaluator.evaluate_wear_level(d.wear_level_remaining) if not is_virtual else None
+            tler_m = self.evaluator.evaluate_tler(getattr(d, "tler_status", "N/A"), getattr(d, "is_standby", False)) if not is_virtual else MetricValue.create(-1, "—", AlertLevel.OK)
             test_age_m = self.evaluator.eval_threshold(d.last_test_age_days, 3, 7)
             test_age_metric = MetricValue.create(d.last_test_age_days, f"{d.last_test_age_days}d", test_age_m)
 
@@ -363,11 +403,13 @@ class ReportDataCollector:
 
             # Build Exception-Driven Micro-Badges with Custom Overrides
             badges = self.evaluator.build_micro_badges(d, is_smr, d_ashift_mismatch, config.custom_drives)
+            if is_virtual:
+                badges.append(MicroBadge(text="VIRTUAL", severity="info", tooltip="Hypervisor virtual disk"))
 
             # Helium MetricValue
             helium_val = getattr(d, "helium_level", None)
             helium_m = None
-            if helium_val is not None:
+            if helium_val is not None and not is_virtual:
                 he_stat = AlertLevel.CRIT if helium_val < 80 else (AlertLevel.WARN if helium_val < 90 else AlertLevel.OK)
                 helium_m = MetricValue.create(helium_val, f"{helium_val}%", he_stat)
                 track_alert(helium_m)
@@ -383,7 +425,7 @@ class ReportDataCollector:
                 rpm="7200" if d.drive_type == "HDD" else "—",
                 smart_status=MetricValue.create(d.smart_status, d.smart_status, smart_alert),
                 temp=temp_metric,
-                power_on_hours=f"{d.power_on_hours} hrs" if d.power_on_hours > 0 else "—",
+                power_on_hours=f"{d.power_on_hours} hrs" if (d.power_on_hours > 0 and not is_virtual) else "—",
                 realloc_sectors=realloc_m,
                 pending_sectors=pending_m,
                 uncorrectable=uncorr_m,
@@ -404,24 +446,28 @@ class ReportDataCollector:
                 scsi_phy_errors=getattr(d, "scsi_phy_errors", 0),
             )
 
-            track_alert(drive_item.smart_status)
-            track_alert(drive_item.temp)
-            track_alert(drive_item.realloc_sectors)
-            track_alert(drive_item.pending_sectors)
-            track_alert(drive_item.uncorrectable)
-            track_alert(drive_item.udma_crc)
-            track_alert(drive_item.tler)
-            if wear_m:
-                track_alert(wear_m)
+            # Track alerts only for physical drives
+            if not is_virtual:
+                track_alert(drive_item.smart_status)
+                track_alert(drive_item.temp)
+                track_alert(drive_item.realloc_sectors)
+                track_alert(drive_item.pending_sectors)
+                track_alert(drive_item.uncorrectable)
+                track_alert(drive_item.udma_crc)
+                track_alert(drive_item.tler)
+                if wear_m:
+                    track_alert(wear_m)
 
             has_issues = (
-                drive_item.smart_status.status != AlertLevel.OK or
-                drive_item.realloc_sectors.status not in (AlertLevel.OK, AlertLevel.OVERRIDE) or
-                drive_item.pending_sectors.status not in (AlertLevel.OK, AlertLevel.OVERRIDE) or
-                drive_item.uncorrectable.status not in (AlertLevel.OK, AlertLevel.OVERRIDE) or
-                drive_item.udma_crc.status not in (AlertLevel.OK, AlertLevel.OVERRIDE) or
-                drive_item.temp.status != AlertLevel.OK or
-                is_smr
+                not is_virtual and (
+                    drive_item.smart_status.status != AlertLevel.OK or
+                    drive_item.realloc_sectors.status not in (AlertLevel.OK, AlertLevel.OVERRIDE) or
+                    drive_item.pending_sectors.status not in (AlertLevel.OK, AlertLevel.OVERRIDE) or
+                    drive_item.uncorrectable.status not in (AlertLevel.OK, AlertLevel.OVERRIDE) or
+                    drive_item.udma_crc.status not in (AlertLevel.OK, AlertLevel.OVERRIDE) or
+                    drive_item.temp.status != AlertLevel.OK or
+                    is_smr
+                )
             )
 
             if has_issues:
@@ -442,7 +488,7 @@ class ReportDataCollector:
 
             if d.drive_type == "NVME":
                 nvmes.append(drive_item)
-            elif d.drive_type == "SSD":
+            elif d.drive_type in ("SSD", "VIRTUAL"):
                 ssds.append(drive_item)
             else:
                 hdds.append(drive_item)
@@ -456,7 +502,7 @@ class ReportDataCollector:
         if smr_count > 0:
             checklist.append(f"[!] SMR Warning: {smr_count} SMR drive(s) detected in storage array (High risk during ZFS resilver).")
         else:
-            checklist.append("[✓] SMR Audit: Complete — Zero SMR drives detected (All conventional CMR/Flash).")
+            checklist.append("[✓] SMR Audit: Complete — Zero SMR drives detected (All conventional CMR/Flash/Virtual).")
 
         tler_disabled_cnt = sum(1 for d in hdds if d.tler.display == "DISABLED")
         if tler_disabled_cnt > 0:
@@ -527,7 +573,7 @@ class ReportDataCollector:
 
         meta = SystemReportMeta(
             hostname=hostname,
-            app_name="Multi-Report",
+            app_name="MultiReport Studio",
             app_version="v5.0.0",
             dtd_date=self._get_dtd_date(),
             os_name=os_name,
