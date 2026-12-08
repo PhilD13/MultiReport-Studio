@@ -3,6 +3,7 @@ src/process/test_runner.py
 Hardware diagnostics command builders, multi-tier safety checks,
 automated non-zero failing LBA extraction, 32-bit counter overflow protection for 16TB+ drives,
 and stdbuf line-buffering for real-time badblocks progress streaming.
+Locks RAM disks and hypervisor virtual disks from destructive or non-applicable S.M.A.R.T. tests.
 """
 
 import os
@@ -31,11 +32,19 @@ class DeviceSafetyChecker:
         dev_name = disk.name.replace("/dev/", "").strip()
         dev_path = f"/dev/{dev_name}"
 
-        # 1. Flash Media Guard: SSDs and NVMe should never run destructive badblocks
+        # 1. RAM Disk Guard: Kernel memory/swap must never run surface or SMART tests
+        if disk.drive_type == "RAM":
+            return False, "RAM DISK: KERNEL VIRTUAL MEMORY (LOCKED)", "warning"
+
+        # 2. Hypervisor Virtual Disk Guard: Virtual disks (.qcow2, .vmdk) have no physical SMART
+        if disk.drive_type == "VIRTUAL":
+            return False, "VIRTUAL DISK: HYPERVISOR STORAGE (SMART LOCKED)", "warning"
+
+        # 3. Flash Media Guard: SSDs and NVMe should never run destructive badblocks
         if disk.drive_type in ("SSD", "NVME") or "DOM" in disk.model.upper():
             return False, "FLASH STORAGE: BADBLOCKS LOCKED (USE NVME/SMART TEST)", "warning"
 
-        # 2. Check active OS mountpoints
+        # 4. Check active OS mountpoints
         try:
             proc = await asyncio.create_subprocess_exec(
                 "lsblk", "-b", "-n", "-o", "MOUNTPOINT", dev_path,
@@ -51,7 +60,7 @@ class DeviceSafetyChecker:
         except Exception as e:
             logger.warning(f"Error checking mountpoints for {dev_name}: {e}")
 
-        # 3. Check for active ZFS membership via lsblk FSTYPE
+        # 5. Check for active ZFS membership via lsblk FSTYPE
         try:
             proc = await asyncio.create_subprocess_exec(
                 "lsblk", "-b", "-n", "-o", "FSTYPE", dev_path,
@@ -66,7 +75,7 @@ class DeviceSafetyChecker:
         except Exception as e:
             logger.warning(f"Error checking FSTYPE for {dev_name}: {e}")
 
-        # 4. Authoritative TrueNAS SCALE ZFS Partition UUID resolution (/dev/disk/by-partuuid/)
+        # 6. Authoritative TrueNAS SCALE ZFS Partition UUID resolution (/dev/disk/by-partuuid/)
         by_partuuid = Path("/dev/disk/by-partuuid")
         if by_partuuid.exists():
             disk_partuuids = set()
@@ -98,7 +107,7 @@ class DeviceSafetyChecker:
                     except Exception as e:
                         logger.warning(f"Error querying zpool status for UUID matching: {e}")
 
-        # 5. Check if assigned to an active pool via disk telemetry
+        # 7. Check if assigned to an active pool via disk telemetry
         if disk.pool and disk.pool.lower() not in ("no pool", "unassigned", ""):
             return False, f"PROTECTED: ASSIGNED TO POOL ({disk.pool})", "negative"
 

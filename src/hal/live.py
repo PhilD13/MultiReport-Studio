@@ -3,7 +3,8 @@ src/hal/live.py
 Hardware Abstraction Layer implementation querying live Linux block devices,
 smartctl (SATA, SAS/SCSI, NVMe), and OpenZFS pool status.
 Uses SmartJsonDecoder to decode S.M.A.R.T. telemetry with vendor quirk normalization,
-and provides on-demand raw SMART JSON/Text exports without requiring SSH access.
+provides on-demand raw SMART JSON/Text exports without requiring SSH access,
+and handles RAM disks (zram) and hypervisor virtual disks (KVM/QEMU, VMware, VirtualBox, Hyper-V).
 """
 
 import json
@@ -40,6 +41,35 @@ def _read_scsi_vpd_page80(dev_name: str) -> Optional[str]:
             except Exception:
                 pass
     return None
+
+
+def _is_virtual_disk(model: str, vendor: str, name: str) -> Tuple[bool, str]:
+    """Detects hypervisor-created virtual disks and determines virtual transport."""
+    text = f"{model} {vendor} {name}".upper()
+
+    if "VBOX" in text:
+        return True, "VBOX"
+    if "VMWARE" in text or "VMW" in text:
+        return True, "PVSCSI"
+    if "QEMU" in text or "VIRTIO" in text or name.startswith("vd"):
+        return True, "VIRTIO"
+    if "MSFT" in text or "MICROSOFT" in text or "VIRTUAL DISK" in text:
+        return True, "HYPER-V"
+    if "PARALLELS" in text:
+        return True, "PARALLELS"
+
+    # Check DMI system vendor for VM signatures
+    for dmi_path in (Path("/sys/class/dmi/id/sys_vendor"), Path("/sys/class/dmi/id/product_name")):
+        if dmi_path.exists():
+            try:
+                val = dmi_path.read_text(encoding="utf-8", errors="replace").upper()
+                if any(k in val for k in ("QEMU", "KVM", "VMWARE", "VIRTUALBOX", "MICROSOFT CORPORATION")):
+                    if any(k in text for k in ("HARDDISK", "DISK", "DRIVE", "VIRT")):
+                        return True, "VIRTUAL"
+            except Exception:
+                pass
+
+    return False, ""
 
 
 class HostSystemBackend(StorageHardwareBackend):
@@ -140,7 +170,7 @@ class HostSystemBackend(StorageHardwareBackend):
 
         try:
             proc = await asyncio.create_subprocess_exec(
-                "lsblk", "-J", "-b", "-d", "-o", "NAME,PATH,TYPE,SIZE,MODEL,SERIAL,ROTA,TRAN",
+                "lsblk", "-J", "-b", "-d", "-o", "NAME,PATH,TYPE,SIZE,MODEL,VENDOR,SERIAL,ROTA,TRAN",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
@@ -154,15 +184,93 @@ class HostSystemBackend(StorageHardwareBackend):
 
             for dev in blockdevices:
                 name = dev.get("name", "")
-                if name.startswith(("loop", "ram", "sr")):
+
+                # Filter out pure loop and optical media, but allow zram, ram, sd, nvme, and vd
+                if name.startswith(("loop", "sr")):
                     continue
 
+                is_ram_disk = name.startswith(("zram", "ram"))
                 path = dev.get("path", f"/dev/{name}")
                 raw_lsblk_serial = (dev.get("serial") or "").strip()
                 lsblk_model = (dev.get("model") or "").strip()
+                lsblk_vendor = (dev.get("vendor") or "").strip()
                 size = int(dev.get("size") or 0)
                 is_rotational = dev.get("rota", True)
+                assigned_pool = pool_map.get(name, "")
 
+                # ---------------------------------------------------------
+                # 1. KERNEL RAM DISKS (zram swap or ramdisk)
+                # ---------------------------------------------------------
+                if is_ram_disk:
+                    disks.append(
+                        DiskTelemetry(
+                            name=name,
+                            device_path=path,
+                            serial=f"ZRAM_{name.upper()}",
+                            model="Kernel Compressed RAM Swap (zram)" if "zram" in name else "RAM Disk",
+                            drive_type="RAM",
+                            interface_type="VIRTUAL",
+                            pool=assigned_pool,
+                            capacity_bytes=size,
+                            capacity_human=f"{round(size / (1024**3), 1)} GB" if size < (1024**4) else f"{round(size / (1024**4), 2)} TB",
+                            temperature_c=0,
+                            smart_status="VALID",
+                            reallocated_sectors=0,
+                            current_pending_sectors=0,
+                            offline_uncorrectable=0,
+                            udma_crc_errors=0,
+                            power_on_hours=0,
+                            last_test_age_days=0,
+                            is_standby=False,
+                            tler_status="N/A (RAM Disk)",
+                            logical_sector_size=4096,
+                            physical_sector_size=4096,
+                            has_led=False,
+                            illumination_mode="none",
+                        )
+                    )
+                    continue
+
+                # ---------------------------------------------------------
+                # 2. HYPERVISOR VIRTUAL DISKS (KVM/QEMU, VMware, VBOX, Hyper-V)
+                # ---------------------------------------------------------
+                is_virt, virt_transport = _is_virtual_disk(lsblk_model, lsblk_vendor, name)
+
+                if is_virt:
+                    resolved_sn = raw_lsblk_serial if raw_lsblk_serial and raw_lsblk_serial.upper() != "UNKNOWN_SERIAL" else f"VIRT_{name.upper()}"
+                    clean_model = lsblk_model or f"Hypervisor Virtual Disk ({virt_transport})"
+                    disks.append(
+                        DiskTelemetry(
+                            name=name,
+                            device_path=path,
+                            serial=resolved_sn,
+                            model=clean_model,
+                            drive_type="VIRTUAL",
+                            interface_type=virt_transport,
+                            pool=assigned_pool,
+                            capacity_bytes=size,
+                            capacity_human=f"{round(size / (1024**3), 1)} GB" if size < (1024**4) else f"{round(size / (1024**4), 2)} TB",
+                            temperature_c=0,
+                            smart_status="VALID (VIRTUAL)",
+                            reallocated_sectors=0,
+                            current_pending_sectors=0,
+                            offline_uncorrectable=0,
+                            udma_crc_errors=0,
+                            power_on_hours=0,
+                            last_test_age_days=0,
+                            is_standby=False,
+                            tler_status="N/A (Virtual Storage)",
+                            logical_sector_size=512,
+                            physical_sector_size=512,
+                            has_led=False,
+                            illumination_mode="none",
+                        )
+                    )
+                    continue
+
+                # ---------------------------------------------------------
+                # 3. PHYSICAL HARDWARE STORAGE DISKS (SATA, SAS, NVMe)
+                # ---------------------------------------------------------
                 # Spindown check
                 is_standby = False
                 try:
@@ -175,8 +283,6 @@ class HostSystemBackend(StorageHardwareBackend):
                     is_standby = bool(chk_proc.returncode & 2)
                 except Exception:
                     pass
-
-                assigned_pool = pool_map.get(name, "")
 
                 # Fetch and decode raw SMART data via decoupled SmartJsonDecoder
                 smart_data = await self.get_raw_smart(path) if not is_standby else {}
