@@ -3,6 +3,7 @@ src/ui/views/config_hub.py
 Unified Configuration Hub with slimmed sidebar navigation (w-64),
 persistent sub-section memory across page refreshes,
 dedicated System & Diagnostics management, and consolidated Server & Email setup.
+Standardized for MultiReport Studio with universal mail import controls.
 """
 
 import socket
@@ -172,7 +173,7 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                     ui.icon("dns", size="1.8rem").classes("text-slate-800")
                     with ui.column().classes("gap-0"):
                         ui.label("Server & Email Delivery Setup").classes("text-xl font-bold text-slate-800")
-                        ui.label("Manage server identification, TrueNAS mail integration, and routing.").classes("text-xs text-slate-500")
+                        ui.label("Manage server identification, outgoing transport, and alert routing.").classes("text-xs text-slate-500")
 
                 with ui.row().classes("items-center gap-2"):
                     def test_mail_action():
@@ -212,7 +213,7 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
 
                     ui.button("Save Page", icon="save", on_click=save_server_and_mail).props("dense color=primary text-xs")
 
-        # Identity
+        # 1. Identity
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
             ui.label("1. Server Identity & Location").classes("font-bold text-base text-slate-800 mb-2")
             with ui.row().classes("w-full gap-4 items-center flex-wrap"):
@@ -223,7 +224,7 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                     chassis_engine.config, "rack_location"
                 ).classes("w-72").props("dense outlined")
 
-        # SMTP & Transport
+        # 2. SMTP & Transport
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
             with ui.row().classes("justify-between items-center w-full mb-3 pb-2 border-b flex-wrap gap-2"):
                 with ui.column().classes("gap-0"):
@@ -257,9 +258,15 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                         render_auth_form.refresh()
                         ui.notify(msg, type="positive")
                     else:
-                        ui.notify(f"Auto-import: {msg}", type="warning")
+                        ui.notify(msg, type="warning")
 
-                import_btn = ui.button("Auto-Import from TrueNAS", icon="sync", on_click=run_truenas_import).props("dense flat color=indigo text-xs")
+                import_btn = ui.button(
+                    "Auto-Import Mail Settings",
+                    icon="sync",
+                    on_click=run_truenas_import
+                ).props("dense flat color=indigo text-xs").tooltip(
+                    "Auto-imports active mail settings from TrueNAS middlewared socket or existing /config/user/mail_config.json"
+                )
 
             with ui.row().classes("w-full gap-4 flex-wrap items-center"):
                 ui.input(label="Outgoing SMTP Server", placeholder="e.g. smtp.gmail.com", value=smtp_state["server"]).bind_value(
@@ -304,7 +311,7 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
 
             render_auth_form()
 
-        # Routing & Recipients
+        # 3. Routing & Recipients
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
             with ui.row().classes("justify-between items-center w-full mb-3 pb-2 border-b"):
                 ui.label("3. Notification Routing & Recipients").classes("font-bold text-base text-slate-800")
@@ -317,7 +324,7 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                 ui.input(label="Alert / Warning Recipient Email", value=notif.alert_email).bind_value(notif, "alert_email").classes("flex-1 min-w-[240px]").props("dense outlined")
                 ui.input(label="From Address", value=notif.from_address).bind_value(notif, "from_address").classes("flex-1 min-w-[240px]").props("dense outlined")
 
-        # Alarms & Filters
+        # 4. Alarms & Filters
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
             ui.label("4. Notification Triggers & Filter Conditions").classes("font-bold text-base text-slate-800 mb-2")
             with ui.row().classes("w-full gap-6 flex-wrap"):
@@ -326,7 +333,7 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                 ui.checkbox("Send on Critical Error").bind_value(notif, "alert_on_critical_error").props("dense")
                 ui.checkbox("Send on Alarm Only (Suppress Healthy Routine Emails)").bind_value(notif, "email_on_alarm_only").props("dense")
 
-        # Subject Lines
+        # 5. Subject Lines
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
             ui.label("5. Dynamic Email Subject Line Templates").classes("font-bold text-base text-slate-800 mb-1")
             ui.label("Use '{hostname}' to automatically substitute your server's display name.").classes("text-xs text-slate-500 mb-2")
@@ -360,16 +367,22 @@ def render_quickstart_wizard(config_mgr: ConfigManager, chassis_engine: ChassisE
                 lambda e: setattr(notif, "to_addresses", [e.value.strip()] if e.value else [])
             )
 
-            def quick_truenas_import():
+            def quick_mail_import():
                 success, msg, data = EmailNotifier.auto_discover_truenas_mail()
                 if success:
                     notif.from_address = data.get("fromemail", notif.from_address)
                     config_mgr.save()
                     ui.notify(msg, type="positive")
                 else:
-                    ui.notify(f"Auto-import: {msg}", type="warning")
+                    ui.notify(msg, type="warning")
 
-            ui.button("Auto-Import TrueNAS Mail", icon="sync", on_click=quick_truenas_import).props("dense flat color=indigo text-xs")
+            ui.button(
+                "Auto-Import Mail Settings",
+                icon="sync",
+                on_click=quick_mail_import
+            ).props("dense flat color=indigo text-xs").tooltip(
+                "Auto-imports active mail settings from TrueNAS middlewared socket or existing /config/user/mail_config.json"
+            )
 
         ui.label("3. Routine Report Schedule").classes("font-bold text-sm text-slate-700 mt-2")
         with ui.row().classes("w-full gap-4 items-center"):
