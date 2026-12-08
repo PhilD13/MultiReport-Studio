@@ -2,6 +2,7 @@
 src/utils/notifications.py
 Handles TrueNAS middlewared mail auto-discovery, manual SMTP & OAuth 2.0 configuration,
 SASL XOAUTH2 token exchange, and direct email delivery.
+Standardized for MultiReport Studio with dynamic source attribution and two-way config synchronization.
 """
 
 import os
@@ -21,19 +22,32 @@ from src.config.models import NotificationConfig
 
 logger = logging.getLogger("multireport.notifications")
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
 
 def _get_mail_config_path() -> Path:
-    """Finds TrueNAS exported mail settings across user_config and container mounts."""
-    search_paths = (
-        Path("/config/user/mail_config.json"),
-        Path("/config/mail_config.json"),
-        Path(__file__).resolve().parents[2] / "config" / "user" / "mail_config.json",
-        Path(__file__).resolve().parents[2] / "config" / "mail_config.json",
-    )
-    for p in search_paths:
-        if p.exists():
-            return p
-    return Path("/config/user/mail_config.json")
+    """
+    Resolves the persistent mail configuration file under /config/user/mail_config.json.
+    Automatically migrates any legacy root /config/mail_config.json to prevent duplicate ghost files.
+    """
+    if Path("/config").exists() and os.access("/config", os.W_OK):
+        user_file = Path("/config/user/mail_config.json")
+        legacy_root_file = Path("/config/mail_config.json")
+    else:
+        user_file = PROJECT_ROOT / "config" / "user" / "mail_config.json"
+        legacy_root_file = PROJECT_ROOT / "config" / "mail_config.json"
+
+    # Migrate legacy root file into /config/user/ if present
+    if not user_file.exists() and legacy_root_file.exists():
+        user_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copy(str(legacy_root_file), str(user_file))
+            legacy_root_file.unlink(missing_ok=True)
+            logger.info(f"Migrated legacy {legacy_root_file} to {user_file}")
+        except Exception as e:
+            logger.warning(f"Could not migrate legacy mail config: {e}")
+
+    return user_file
 
 
 class EmailNotifier:
@@ -42,26 +56,26 @@ class EmailNotifier:
     @classmethod
     def auto_discover_truenas_mail(cls) -> Tuple[bool, str, Dict[str, Any]]:
         """
-        Attempts to discover TrueNAS mail configuration:
-        1. Reads existing mail_config.json if already present.
-        2. Executes midclt in the host mount namespace via nsenter.
+        Attempts to discover mail configuration:
+        1. Reads existing /config/user/mail_config.json if already present.
+        2. Probes TrueNAS host middlewared API via nsenter (requires pid: host).
         """
-        # Step 1: Check existing files on disk
-        existing_file = _get_mail_config_path()
-        if existing_file.exists():
+        # Step 1: Check existing persistent user file
+        mail_file = _get_mail_config_path()
+        if mail_file.exists():
             try:
-                with open(existing_file, "r", encoding="utf-8") as f:
+                with open(mail_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     server = data.get("outgoingserver") or data.get("server")
                     if server:
-                        cls.save_mail_config(data)
-                        return True, f"Loaded settings for {server}:{data.get('port', 587)}", data
+                        source_label = data.get("source", f"Saved File ({mail_file.name})")
+                        return True, f"Loaded settings ({source_label}) for {server}:{data.get('port', 587)}", data
             except Exception as e:
-                logger.debug(f"Could not parse existing {existing_file}: {e}")
+                logger.debug(f"Could not parse existing {mail_file}: {e}")
 
-        # Step 2: Query host via nsenter in host mount namespace
+        # Step 2: Query TrueNAS host middleware via nsenter
         nsenter_bin = shutil.which("nsenter")
-        if nsenter_bin:
+        if nsenter_bin and Path("/etc/version").exists():
             try:
                 proc = subprocess.run(
                     [nsenter_bin, "-t", "1", "-m", "/usr/bin/midclt", "call", "mail.config"],
@@ -73,38 +87,61 @@ class EmailNotifier:
                     data = json.loads(proc.stdout.strip())
                     server = data.get("outgoingserver", "")
                     if server:
+                        data["source"] = "TrueNAS middlewared (Auto-Imported)"
                         cls.save_mail_config(data)
                         return True, f"Imported TrueNAS host settings for {server}:{data.get('port', 587)}", data
             except Exception as e:
                 logger.debug(f"nsenter midclt attempt failed: {e}")
 
-        return False, "Could not automatically probe TrueNAS settings. Please enter SMTP details below.", {}
+        return False, "No active TrueNAS middlewared socket or saved mail_config.json detected. Please configure SMTP credentials below.", {}
 
     @classmethod
     def save_mail_config(cls, data: Dict[str, Any]) -> bool:
         """Saves SMTP/OAuth credentials to config/user/mail_config.json atomically."""
         try:
-            target = Path("/config/user/mail_config.json")
+            target = _get_mail_config_path()
             target.parent.mkdir(parents=True, exist_ok=True)
+
+            if "source" not in data:
+                data["source"] = "MultiReport Studio (/config/user/mail_config.json)"
+
             temp = target.with_suffix(".tmp")
             with open(temp, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
-            temp.replace(target)
+            try:
+                temp.replace(target)
+            except OSError:
+                shutil.move(str(temp), str(target))
             return True
         except Exception as e:
             logger.error(f"Error saving mail config: {e}")
             return False
 
     @classmethod
-    def get_smtp_credentials(cls, notif_cfg: NotificationConfig) -> Dict[str, Any]:
-        """Resolves credentials from mail_config.json or master_config fallback."""
+    def get_smtp_credentials(
+        cls,
+        notif_cfg: NotificationConfig,
+        host_name: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Resolves active SMTP credentials from /config/user/mail_config.json
+        or master_config.json fallback with dynamic source attribution and host-branded sender name.
+        """
+        default_from_name = f"MultiReport [{host_name}]" if host_name else "MultiReport Storage Monitor"
         mail_file = _get_mail_config_path()
+
         if mail_file.exists():
             try:
                 with open(mail_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     server = data.get("outgoingserver") or data.get("server", "")
                     if server:
+                        source = data.get("source")
+                        if not source:
+                            source = "MultiReport Studio (/config/user/mail_config.json)"
+
+                        from_name = data.get("fromname") or default_from_name
+
                         return {
                             "server": server,
                             "port": int(data.get("port", 587)),
@@ -112,14 +149,15 @@ class EmailNotifier:
                             "user": data.get("user", ""),
                             "password": data.get("pass") or data.get("password", ""),
                             "from_addr": data.get("fromemail") or data.get("from_addr", notif_cfg.from_address),
-                            "from_name": data.get("fromname", "TrueNAS Storage Monitor"),
-                            "source": "TrueNAS mail_config.json",
+                            "from_name": from_name,
+                            "source": source,
                             "oauth": data.get("oauth", {}),
                             "smtp": data.get("smtp", True),
                         }
             except Exception as e:
                 logger.warning(f"Could not read {mail_file}: {e}")
 
+        # Fallback to master_config.json notifications settings
         return {
             "server": notif_cfg.smtp_server,
             "port": notif_cfg.smtp_port,
@@ -127,8 +165,8 @@ class EmailNotifier:
             "user": notif_cfg.smtp_username,
             "password": notif_cfg.smtp_password,
             "from_addr": notif_cfg.from_address,
-            "from_name": "TrueNAS Storage Monitor",
-            "source": "Manual Configuration",
+            "from_name": default_from_name,
+            "source": "Application Settings (master_config.json)",
             "oauth": {},
             "smtp": True,
         }
@@ -143,9 +181,7 @@ class EmailNotifier:
         client_secret = oauth.get("client_secret", "").strip()
         refresh_token = oauth.get("refresh_token", "").strip()
 
-        # -------------------------------------------------------------
         # 1. XOAUTH2 Authentication Flow (Google / Microsoft 365)
-        # -------------------------------------------------------------
         if client_id and refresh_token:
             server = creds.get("server", "").lower()
             if "office365" in server or "outlook" in server:
@@ -173,7 +209,6 @@ class EmailNotifier:
             except Exception as e:
                 raise smtplib.SMTPAuthenticationError(500, f"OAuth token refresh error: {e}")
 
-            # Construct SASL XOAUTH2 string
             auth_string = f"user={user}\x01auth=Bearer {access_token}\x01\x01"
             auth_b64 = base64.b64encode(auth_string.encode("utf-8")).decode("ascii")
 
@@ -187,33 +222,36 @@ class EmailNotifier:
             logger.info(f"Successfully authenticated via XOAUTH2 for {user}")
             return
 
-        # -------------------------------------------------------------
         # 2. Standard Password / App Password Authentication
-        # -------------------------------------------------------------
         if user and password:
             s.login(user, password)
             logger.info(f"Successfully authenticated via SMTP login for {user}")
 
     @classmethod
-    def send_test_email(cls, notif_cfg: NotificationConfig) -> Tuple[bool, str]:
+    def send_test_email(
+        cls,
+        notif_cfg: NotificationConfig,
+        host_name: str = "",
+    ) -> Tuple[bool, str]:
         """Dispatches an instant test message to verify mail delivery."""
-        creds = cls.get_smtp_credentials(notif_cfg)
+        creds = cls.get_smtp_credentials(notif_cfg, host_name=host_name)
         server_host = creds["server"]
         port = creds["port"]
         security = creds["security"]
         user = creds["user"]
         from_email = creds["from_addr"] or user
+        from_name = creds.get("from_name") or "MultiReport Studio"
         to_addrs = notif_cfg.to_addresses
 
         if not to_addrs:
             return False, "No recipient email address configured."
         if not server_host:
-            return False, "No outgoing SMTP server configured. Use Auto-Import or enter SMTP details below."
+            return False, "No outgoing SMTP server configured. Please enter SMTP details below."
 
         try:
             msg = MIMEMultipart("alternative")
-            msg["Subject"] = "[Multi-Report] SMTP Test Notification"
-            msg["From"] = f"{creds.get('from_name', 'Storage Monitor')} <{from_email}>"
+            msg["Subject"] = f"[MultiReport Studio] SMTP Test Notification ({host_name or 'Server'})"
+            msg["From"] = f"{from_name} <{from_email}>"
             msg["To"] = ", ".join(to_addrs)
 
             auth_mode = "OAuth 2.0 (XOAUTH2)" if creds.get("oauth", {}).get("client_id") else "Password / App Password"
@@ -222,17 +260,17 @@ class EmailNotifier:
             <html>
             <body style="font-family: sans-serif; background: #f8fafc; padding: 20px; color: #1e293b;">
                 <div style="max-width: 600px; margin: 0 auto; background: white; border: 1px solid #cbd5e1; border-radius: 8px; padding: 24px;">
-                    <h2 style="color: #0284c7; margin-top: 0;">Multi-Report Test Email</h2>
-                    <p>This notification confirms that email delivery from your TrueNAS storage container is operational.</p>
+                    <h2 style="color: #0284c7; margin-top: 0;">MultiReport Studio — Test Notification</h2>
+                    <p>This notification confirms that outgoing mail delivery is operational.</p>
                     <table style="width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 14px;">
-                        <tr><td style="padding: 6px; font-weight: bold;">Authentication Mode:</td><td style="padding: 6px;">{auth_mode}</td></tr>
                         <tr><td style="padding: 6px; font-weight: bold;">Configuration Source:</td><td style="padding: 6px;">{creds['source']}</td></tr>
-                        <tr><td style="padding: 6px; font-weight: bold;">SMTP Server:</td><td style="padding: 6px;">{server_host}:{port}</td></tr>
+                        <tr><td style="padding: 6px; font-weight: bold;">Authentication Mode:</td><td style="padding: 6px;">{auth_mode}</td></tr>
+                        <tr><td style="padding: 6px; font-weight: bold;">Outgoing SMTP Server:</td><td style="padding: 6px;">{server_host}:{port}</td></tr>
                         <tr><td style="padding: 6px; font-weight: bold;">Security Protocol:</td><td style="padding: 6px;">{security}</td></tr>
-                        <tr><td style="padding: 6px; font-weight: bold;">Sender Address:</td><td style="padding: 6px;">{from_email}</td></tr>
+                        <tr><td style="padding: 6px; font-weight: bold;">Sender:</td><td style="padding: 6px;">{from_name} &lt;{from_email}&gt;</td></tr>
                         <tr><td style="padding: 6px; font-weight: bold;">Recipients:</td><td style="padding: 6px;">{', '.join(to_addrs)}</td></tr>
                     </table>
-                    <p style="margin-top: 20px; font-size: 12px; color: #64748b;">Dispatched by Multi-Report Native Engine</p>
+                    <p style="margin-top: 20px; font-size: 12px; color: #64748b;">Dispatched by MultiReport Studio Native Engine</p>
                 </div>
             </body>
             </html>
@@ -260,14 +298,21 @@ class EmailNotifier:
             return False, f"SMTP Error: {e}"
 
     @classmethod
-    def send_report_email(cls, notif_cfg: NotificationConfig, subject: str, html_body: str) -> Tuple[bool, str]:
+    def send_report_email(
+        cls,
+        notif_cfg: NotificationConfig,
+        subject: str,
+        html_body: str,
+        host_name: str = "",
+    ) -> Tuple[bool, str]:
         """Dispatches the compiled HTML storage report."""
-        creds = cls.get_smtp_credentials(notif_cfg)
+        creds = cls.get_smtp_credentials(notif_cfg, host_name=host_name)
         server_host = creds["server"]
         port = creds["port"]
         security = creds["security"]
         user = creds["user"]
         from_email = creds["from_addr"] or user
+        from_name = creds.get("from_name") or "MultiReport Studio"
         to_addrs = notif_cfg.to_addresses
 
         if not to_addrs:
@@ -278,7 +323,7 @@ class EmailNotifier:
         try:
             msg = MIMEMultipart("alternative")
             msg["Subject"] = subject
-            msg["From"] = f"{creds.get('from_name', 'Storage Monitor')} <{from_email}>"
+            msg["From"] = f"{from_name} <{from_email}>"
             msg["To"] = ", ".join(to_addrs)
             msg.attach(MIMEText(html_body, "html"))
 

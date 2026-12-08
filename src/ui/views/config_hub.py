@@ -3,7 +3,7 @@ src/ui/views/config_hub.py
 Unified Configuration Hub with slimmed sidebar navigation (w-64),
 persistent sub-section memory across page refreshes,
 dedicated System & Diagnostics management, and consolidated Server & Email setup.
-Standardized for MultiReport Studio with universal mail import controls.
+Features reactive source attribution and full two-way master_config & mail_config synchronization.
 """
 
 import socket
@@ -39,7 +39,7 @@ def render_config_hub_view(
         ("zpool", "🏊 Zpool / ZFS Thresholds", "Pool capacity & scrub alarms"),
         ("drives", "💽 Global Drive Thresholds", "HDD, SSD, NVMe & TLER limits"),
         ("custom", "🔧 Custom Drive Overrides", "Per-drive offsets & baselines"),
-        ("schedule", "⏱️ S.M.A.R.T. & Multi-Report", "Testing cadence & schedules"),
+        ("schedule", "⏱️ S.M.A.R.T. & MultiReport", "Testing cadence & schedules"),
         ("sysinfo", "ℹ️ System Information", "OS, Kernel, ZFS & DB backup"),
     ]
 
@@ -147,8 +147,9 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
     config = config_mgr.config
     sys_cfg = config.system
     notif = config.notifications
+    host_name = sys_cfg.host_display_name or socket.gethostname()
 
-    creds = EmailNotifier.get_smtp_credentials(notif)
+    creds = EmailNotifier.get_smtp_credentials(notif, host_name=host_name)
     oauth_data = creds.get("oauth", {})
     has_oauth_init = bool(oauth_data.get("client_id") and oauth_data.get("refresh_token"))
 
@@ -159,11 +160,12 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
         "user": creds.get("user", ""),
         "password": creds.get("password", ""),
         "from_addr": creds.get("from_addr", notif.from_address),
-        "from_name": creds.get("from_name", "TrueNAS Storage Monitor"),
+        "from_name": creds.get("from_name", f"MultiReport [{host_name}]"),
         "auth_mode": "OAuth 2.0" if has_oauth_init else "Password",
         "client_id": oauth_data.get("client_id", ""),
         "client_secret": oauth_data.get("client_secret", ""),
         "refresh_token": oauth_data.get("refresh_token", ""),
+        "source": creds.get("source", "Application Settings (master_config.json)"),
     }
 
     with ui.column().classes("w-full gap-4"):
@@ -178,16 +180,25 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                 with ui.row().classes("items-center gap-2"):
                     def test_mail_action():
                         test_btn.props("loading")
-                        success, msg = EmailNotifier.send_test_email(notif)
+                        success, msg = EmailNotifier.send_test_email(notif, host_name=sys_cfg.host_display_name)
                         test_btn.props(remove="loading")
                         ui.notify(msg, type="positive" if success else "negative")
 
                     test_btn = ui.button("Send Test Email", icon="send", on_click=test_mail_action).props("dense flat color=secondary text-xs")
 
                     def save_server_and_mail():
+                        # 1. Update master_config.json notifications section
+                        notif.smtp_server = smtp_state["server"].strip()
+                        notif.smtp_port = int(smtp_state["port"])
+                        notif.use_tls = (smtp_state["security"] == "TLS")
+                        notif.use_auth = (smtp_state["auth_mode"] == "Password")
+                        notif.smtp_username = smtp_state["user"].strip()
+                        notif.smtp_password = smtp_state["password"] if smtp_state["auth_mode"] == "Password" else ""
+                        notif.from_address = smtp_state["from_addr"].strip()
                         config_mgr.save()
                         chassis_engine.save_config()
 
+                        # 2. Update persistent /config/user/mail_config.json
                         oauth_block = {}
                         if smtp_state["auth_mode"] == "OAuth 2.0":
                             oauth_block = {
@@ -205,11 +216,16 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                             "user": smtp_state["user"].strip(),
                             "pass": smtp_state["password"] if smtp_state["auth_mode"] == "Password" else "",
                             "fromemail": smtp_state["from_addr"].strip(),
-                            "fromname": smtp_state["from_name"].strip(),
+                            "fromname": smtp_state["from_name"].strip() or f"MultiReport [{sys_cfg.host_display_name}]",
+                            "source": "MultiReport Studio (/config/user/mail_config.json)",
                             "oauth": oauth_block,
                         }
                         EmailNotifier.save_mail_config(mail_payload)
-                        ui.notify("Server identity and email delivery configuration saved!", type="positive")
+
+                        # 3. Update active UI state reactively
+                        smtp_state["source"] = "MultiReport Studio (/config/user/mail_config.json)"
+                        render_smtp_header.refresh()
+                        ui.notify("Server identity and email delivery configuration saved to both master and mail configs!", type="positive")
 
                     ui.button("Save Page", icon="save", on_click=save_server_and_mail).props("dense color=primary text-xs")
 
@@ -226,47 +242,59 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
 
         # 2. SMTP & Transport
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
-            with ui.row().classes("justify-between items-center w-full mb-3 pb-2 border-b flex-wrap gap-2"):
-                with ui.column().classes("gap-0"):
-                    ui.label("2. Outgoing Mail Transport (SMTP & Credentials)").classes("font-bold text-base text-slate-800")
-                    ui.label(f"Current Source: {creds['source']}").classes("text-xs text-blue-700 font-mono")
+            smtp_header_container = ui.row().classes("justify-between items-center w-full mb-3 pb-2 border-b flex-wrap gap-2")
 
-                async def run_truenas_import():
-                    import_btn.props("loading")
-                    success, msg, data = EmailNotifier.auto_discover_truenas_mail()
-                    import_btn.props(remove="loading")
-                    if success:
-                        smtp_state["server"] = data.get("outgoingserver", "")
-                        smtp_state["port"] = int(data.get("port", 587))
-                        smtp_state["security"] = data.get("security", "TLS")
-                        smtp_state["user"] = data.get("user", "")
-                        smtp_state["password"] = data.get("pass", "")
-                        smtp_state["from_addr"] = data.get("fromemail", notif.from_address)
-                        smtp_state["from_name"] = data.get("fromname", "TrueNAS Storage Monitor")
+            @ui.refreshable
+            def render_smtp_header():
+                smtp_header_container.clear()
+                with smtp_header_container:
+                    with ui.column().classes("gap-0"):
+                        ui.label("2. Outgoing Mail Transport (SMTP & Credentials)").classes("font-bold text-base text-slate-800")
+                        ui.label(f"Current Source: {smtp_state['source']}").classes("text-xs text-blue-700 font-mono")
 
-                        oa = data.get("oauth", {})
-                        if oa.get("client_id") and oa.get("refresh_token"):
-                            smtp_state["auth_mode"] = "OAuth 2.0"
-                            smtp_state["client_id"] = oa.get("client_id", "")
-                            smtp_state["client_secret"] = oa.get("client_secret", "")
-                            smtp_state["refresh_token"] = oa.get("refresh_token", "")
+                    async def run_mail_import():
+                        import_btn.props("loading")
+                        success, msg, data = EmailNotifier.auto_discover_truenas_mail()
+                        import_btn.props(remove="loading")
+                        if success:
+                            smtp_state["server"] = data.get("outgoingserver", "")
+                            smtp_state["port"] = int(data.get("port", 587))
+                            smtp_state["security"] = data.get("security", "TLS")
+                            smtp_state["user"] = data.get("user", "")
+                            smtp_state["password"] = data.get("pass", "")
+                            smtp_state["from_addr"] = data.get("fromemail", notif.from_address)
+                            smtp_state["from_name"] = data.get("fromname", f"MultiReport [{sys_cfg.host_display_name}]")
+                            smtp_state["source"] = data.get("source", "TrueNAS middlewared (Auto-Imported)")
+
+                            oa = data.get("oauth", {})
+                            if oa.get("client_id") and oa.get("refresh_token"):
+                                smtp_state["auth_mode"] = "OAuth 2.0"
+                                smtp_state["client_id"] = oa.get("client_id", "")
+                                smtp_state["client_secret"] = oa.get("client_secret", "")
+                                smtp_state["refresh_token"] = oa.get("refresh_token", "")
+                            else:
+                                smtp_state["auth_mode"] = "Password"
+
+                            notif.from_address = smtp_state["from_addr"]
+                            notif.smtp_server = smtp_state["server"]
+                            notif.smtp_port = smtp_state["port"]
+                            config_mgr.save()
+
+                            render_smtp_header.refresh()
+                            render_auth_form.refresh()
+                            ui.notify(msg, type="positive")
                         else:
-                            smtp_state["auth_mode"] = "Password"
+                            ui.notify(msg, type="warning")
 
-                        notif.from_address = smtp_state["from_addr"]
-                        config_mgr.save()
-                        render_auth_form.refresh()
-                        ui.notify(msg, type="positive")
-                    else:
-                        ui.notify(msg, type="warning")
+                    import_btn = ui.button(
+                        "Auto-Import Mail Settings",
+                        icon="sync",
+                        on_click=run_mail_import
+                    ).props("dense flat color=indigo text-xs").tooltip(
+                        "Auto-imports active mail settings from TrueNAS middlewared socket or existing /config/user/mail_config.json"
+                    )
 
-                import_btn = ui.button(
-                    "Auto-Import Mail Settings",
-                    icon="sync",
-                    on_click=run_truenas_import
-                ).props("dense flat color=indigo text-xs").tooltip(
-                    "Auto-imports active mail settings from TrueNAS middlewared socket or existing /config/user/mail_config.json"
-                )
+            render_smtp_header()
 
             with ui.row().classes("w-full gap-4 flex-wrap items-center"):
                 ui.input(label="Outgoing SMTP Server", placeholder="e.g. smtp.gmail.com", value=smtp_state["server"]).bind_value(
@@ -323,6 +351,7 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                 )
                 ui.input(label="Alert / Warning Recipient Email", value=notif.alert_email).bind_value(notif, "alert_email").classes("flex-1 min-w-[240px]").props("dense outlined")
                 ui.input(label="From Address", value=notif.from_address).bind_value(notif, "from_address").classes("flex-1 min-w-[240px]").props("dense outlined")
+                ui.input(label="Sender Display Name (From Name)", value=smtp_state["from_name"]).bind_value(smtp_state, "from_name").classes("flex-1 min-w-[240px]").props("dense outlined")
 
         # 4. Alarms & Filters
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
@@ -348,6 +377,7 @@ def render_quickstart_wizard(config_mgr: ConfigManager, chassis_engine: ChassisE
     config = config_mgr.config
     sys_cfg = config.system
     notif = config.notifications
+    host_name = sys_cfg.host_display_name or socket.gethostname()
 
     with ui.card().classes("w-full p-6 bg-white border border-slate-300 shadow-sm gap-4"):
         with ui.row().classes("items-center gap-3 border-b pb-3 w-full"):
@@ -371,6 +401,8 @@ def render_quickstart_wizard(config_mgr: ConfigManager, chassis_engine: ChassisE
                 success, msg, data = EmailNotifier.auto_discover_truenas_mail()
                 if success:
                     notif.from_address = data.get("fromemail", notif.from_address)
+                    notif.smtp_server = data.get("outgoingserver", notif.smtp_server)
+                    notif.smtp_port = int(data.get("port", notif.smtp_port))
                     config_mgr.save()
                     ui.notify(msg, type="positive")
                 else:
