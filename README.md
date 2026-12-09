@@ -1,5 +1,10 @@
 # MultiReport Studio for TrueNAS SCALE & Linux
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Python: 3.12](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/)
+[![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg)](https://www.docker.com/)
+[![Platform](https://img.shields.io/badge/Platform-TrueNAS%20SCALE%20%7C%20Linux-orange.svg)](https://www.truenas.com/)
+
 A self-contained, high-performance, pure-Python web application and hardware diagnostic appliance engineered for TrueNAS SCALE and enterprise Linux storage servers.
 
 Built with **Python 3.12**, **NiceGUI** (FastAPI + Starlette + Quasar + Vue 3), and **Docker**, it replaces the legacy 15,000-line Bash toolchain with an asynchronous, event-driven engine that compiles comprehensive storage reports in **~9 seconds** (compared to ~7 minutes for legacy shell scripts), while providing real-time Apache ECharts thermal telemetry, physical chassis mapping, and disaster recovery backups.
@@ -33,7 +38,9 @@ Built with **Python 3.12**, **NiceGUI** (FastAPI + Starlette + Quasar + Vue 3), 
 multireport-studio/
 ├── Dockerfile              # Python 3.12-slim-trixie + smartmontools 7.5 + OpenZFS 2.3.x
 ├── docker-compose.yaml     # Privileged bridge container with host socket mounts & tmpfs scratch
+├── deploy.sh               # Auto-escalating shell entrypoint wrapper
 ├── deploy.py               # Pre-flight port conflict scanner, launcher & test runner
+├── LICENSE                 # GNU General Public License v3 (GPLv3)
 ├── requirements.txt        # NiceGUI, Pydantic v2, Requests, Google APIs, Jinja2, psutil
 ├── docs/                   # Markdown guides rendered in the Help & Docs view
 │   ├── 01_Getting_Started.md
@@ -86,9 +93,9 @@ cd multireport-studio
 #### 3. Launch via the Pre-Flight Deploy Manager
 Launch the stack using the smart deployment manager:
 ```bash
-./deploy.py
+./deploy.sh
 ```
-*`deploy.py` automatically audits your host network, avoids port collisions, writes `.env`, generates `OPEN_WEB_UI.html` (clickable over SMB/NFS shares), and brings up the container via Docker Compose.*
+*`deploy.sh` automatically ensures root privileges, audits your host network, avoids port collisions, writes `.env`, generates `OPEN_WEB_UI.html` (clickable over SMB/NFS shares), and brings up the container via Docker Compose.*
 
 Alternatively, use standard Docker Compose:
 ```bash
@@ -148,23 +155,29 @@ services:
 ### Executing Automated Unit Tests
 Run the entire 28-test suite directly inside the container environment:
 ```bash
-./deploy.py test
+./deploy.sh test
 ```
 Or directly via Docker Compose:
 ```bash
 sudo docker compose exec multireport-studio python3 -m unittest discover tests
 ```
 
+### Launching the Management Menu
+To open the interactive terminal management dashboard:
+```bash
+./deploy.sh menu
+```
+
 ### Pulling Updates
 ```bash
 cd /mnt/Pool1/docker_apps/multireport-studio
 git pull
-./deploy.py up --build -d
+./deploy.sh up --build -d
 ```
 
 ### Checking Container Logs
 ```bash
-./deploy.py logs -f
+./deploy.sh logs
 # or
 sudo docker compose logs -f --tail 50
 ```
@@ -180,3 +193,23 @@ sudo docker compose exec multireport-studio smartctl --version
 # Verify OpenZFS userspace version
 sudo docker compose exec multireport-studio zfs --version
 ```
+
+---
+
+## Acknowledgments & Community Heritage
+
+MultiReport Studio stands on the shoulders of the TrueNAS Community.
+
+Special thanks and acknowledgment are extended to **joeschmuck** on the TrueNAS Community forums, the original author and long-time maintainer of the classic `multi_report.sh` Bash script. For over a decade, `multi_report.sh` served as the foundational bedrock for storage health reporting, disk identification, and automated S.M.A.R.T. monitoring across thousands of FreeNAS and TrueNAS installations worldwide.
+
+MultiReport Studio was conceived as an architectural evolution of that legacy—transitioning from shell scripts to an asynchronous, pure-Python 3.12 native application and visual web suite. It is built upon the collaborative discussions, technical exchanges, and ongoing shared contributions between joeschmuck and the project author.
+
+Gratitude is also extended to the broader TrueNAS and OpenZFS communities for their invaluable feedback, testing datasets, and hardware quirk reports.
+
+---
+
+## License
+
+MultiReport Studio is free and open-source software licensed under the **GNU General Public License v3.0 (GPLv3)**.
+
+See the [LICENSE](LICENSE) file for the complete license terms and conditions.
