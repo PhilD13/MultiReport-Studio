@@ -3,7 +3,7 @@
 deploy.py
 Pre-flight launcher, service orchestrator, and test runner for MultiReport Studio.
 Supports smart build detection (SHA-256 dependency hashing), automated root escalation,
-hands-off launch by default, dedicated management menu ('./deploy.sh menu'),
+permission self-healing, hands-off launch by default, dedicated management menu ('./deploy.sh menu'),
 and direct CLI subcommands ('test', 'restart', 'build', 'logs', 'down', 'status', 'open').
 
 Usage:
@@ -37,6 +37,18 @@ HTML_INFO_FILE = BASE_DIR / "OPEN_WEB_UI.html"
 
 DEFAULT_PORT = 8085
 STANDARD_SERVICE_NAME = "multireport-studio"
+
+
+def ensure_executable_bits() -> None:
+    """Ensures launcher scripts retain the executable bit across file edits and git pulls."""
+    for fname in ("deploy.sh", "deploy.py"):
+        fpath = BASE_DIR / fname
+        if fpath.exists():
+            try:
+                current_mode = fpath.stat().st_mode
+                fpath.chmod(current_mode | 0o755)
+            except OSError:
+                pass
 
 
 def ensure_root_privileges() -> None:
@@ -385,7 +397,6 @@ def execute_smart_launch(force_build: bool = False, force_recreate: bool = False
         print(f"[*] Dependencies modified or image missing (SHA: {current_hash}) -> Building container...")
         compose_cmd.insert(3, "--build")
     elif force_recreate or container_id:
-        # Recreate container to guarantee fresh ZFS dataset mount bindings
         compose_cmd.append("--force-recreate")
 
     print(f"\n[Pre-flight] Service: {SERVICE_NAME} | Mode: {network_mode} | Port: {port}")
@@ -480,6 +491,7 @@ def run_interactive_menu() -> None:
 
 
 def main() -> None:
+    ensure_executable_bits()
     ensure_root_privileges()
     check_docker()
 
