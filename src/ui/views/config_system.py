@@ -3,6 +3,7 @@ src/ui/views/config_system.py
 System, Logging & Diagnostics Configuration View.
 Manages Debug Mode toggling, log verbosity, live container log downloads,
 telemetry polling frequency, spindown preservation policies, and report archive retention.
+Directly queries the in-memory application log buffer for complete diagnostic exports.
 """
 
 import os
@@ -13,6 +14,7 @@ from nicegui import ui
 
 from src.config.manager import ConfigManager
 from src.process.supervisor import supervisor
+from src.utils.app_logger import get_app_log_lines, set_app_log_level
 
 logger = logging.getLogger("multireport.config.system")
 
@@ -62,8 +64,8 @@ def render_system_settings_view(config_mgr: ConfigManager):
                     log_select.value = new_level
                     debug_badge.set_text("DEBUG MODE ACTIVE" if enabled else "NORMAL LOGGING")
                     debug_badge.props(f"color={'amber-9' if enabled else 'slate'}")
-                    # Apply to live root and multireport loggers
-                    logging.getLogger("multireport").setLevel(logging.DEBUG if enabled else logging.INFO)
+                    set_app_log_level(new_level)
+                    config_mgr.save()
                     ui.notify(f"Logging level set to {new_level}", type="info")
 
                 debug_switch = ui.switch(
@@ -78,8 +80,9 @@ def render_system_settings_view(config_mgr: ConfigManager):
                     debug_switch.value = is_dbg
                     debug_badge.set_text("DEBUG MODE ACTIVE" if is_dbg else "NORMAL LOGGING")
                     debug_badge.props(f"color={'amber-9' if is_dbg else 'slate'}")
-                    lvl = getattr(logging, new_val, logging.INFO)
-                    logging.getLogger("multireport").setLevel(lvl)
+                    set_app_log_level(new_val)
+                    config_mgr.save()
+                    ui.notify(f"Logging level set to {new_val}", type="info")
 
                 log_select = ui.select(
                     options=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -92,14 +95,26 @@ def render_system_settings_view(config_mgr: ConfigManager):
                     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                     log_export_path = Path(f"/tmp/multireport_app_log_{ts}.txt")
                     try:
-                        log_lines = list(supervisor.log_buffer)
-                        content = f"=== MultiReport Container Application Log ({datetime.now().isoformat()}) ===\n"
-                        content += f"Hostname: {sys_cfg.host_display_name} | Level: {sys_cfg.log_level}\n"
-                        content += "=" * 60 + "\n\n"
-                        content += "\n".join(log_lines) if log_lines else "No task log lines recorded this session.\n"
+                        app_lines = get_app_log_lines()
+                        task_lines = list(supervisor.log_buffer)
+
+                        content = f"=== MultiReport Studio Application Log ({datetime.now().isoformat()}) ===\n"
+                        content += f"Hostname: {sys_cfg.host_display_name} | Log Level: {sys_cfg.log_level.upper()}\n"
+                        content += "=" * 70 + "\n\n"
+
+                        content += f"--- Application Event Stream ({len(app_lines)} Entries) ---\n"
+                        content += "\n".join(app_lines) if app_lines else "No application log entries recorded.\n"
+                        content += "\n\n"
+
+                        if task_lines:
+                            content += f"--- Subprocess & Diagnostic Task Output ({len(task_lines)} Entries) ---\n"
+                            content += "\n".join(task_lines) + "\n\n"
+
+                        content += f"=== End of Log Export ({len(app_lines)} app lines, {len(task_lines)} task lines) ===\n"
+
                         log_export_path.write_text(content, encoding="utf-8")
                         ui.download(log_export_path, filename=log_export_path.name)
-                        ui.notify(f"Downloaded {log_export_path.name}", type="positive")
+                        ui.notify(f"Exported {len(app_lines)} application log lines!", type="positive")
                     except Exception as e:
                         ui.notify(f"Error exporting logs: {e}", type="negative")
 
@@ -107,7 +122,9 @@ def render_system_settings_view(config_mgr: ConfigManager):
                     "Download Recent App Logs (.txt)",
                     icon="download",
                     on_click=download_live_logs
-                ).props("dense flat color=indigo text-xs").tooltip("Downloads recent in-memory log buffer directly without SSH")
+                ).props("dense flat color=indigo text-xs").tooltip(
+                    "Downloads the in-memory application log stream (telemetry, hardware scans, debug messages) directly"
+                )
 
         # =========================================================
         # CARD 2: TELEMETRY POLLING & SPINDOWN POLICY

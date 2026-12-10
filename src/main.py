@@ -1,12 +1,14 @@
 """
 src/main.py
-Main application entry point for Multi-Report Storage Manager GUI.
-Initializes NiceGUI, FastAPI endpoints, HAL backends, and background workers.
+Main application entry point for MultiReport Studio.
+Initializes NiceGUI, FastAPI endpoints, HAL backends, application log ring buffers,
+and background workers.
 Features dynamic browser tab titles with server name branding, persistent URL hash
 routing, and isolated bridge container port binding (8080).
 """
 
 import os
+import sys
 import socket
 import asyncio
 import logging
@@ -15,9 +17,16 @@ from pathlib import Path
 from fastapi.responses import FileResponse, PlainTextResponse
 from nicegui import ui, app
 
+from src.utils.app_logger import app_log_handler, set_app_log_level
+
+# Initialize logging with console stdout and in-memory ring buffer handler
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        app_log_handler,
+    ]
 )
 logger = logging.getLogger("multireport.main")
 
@@ -87,6 +96,9 @@ from src.ui.views.config_hub import render_config_hub_view
 config_mgr = ConfigManager()
 config = config_mgr.config
 
+# Apply saved log verbosity level to the logger and in-memory handler
+set_app_log_level(config.system.log_level)
+
 hal: StorageHardwareBackend = (
     SimulatorBackend() if config.system.simulator_mode else HostSystemBackend()
 )
@@ -121,6 +133,7 @@ def start_background_workers():
     logger.info(f"  MultiReport Studio online for [{host_name}]!")
     logger.info(f"  👉 Web GUI URL (Host LAN): http://{host_ip}:{host_port}")
     logger.info("  👉 Network Mode          : Bridge (Isolated)")
+    logger.info(f"  👉 Log Level             : {config.system.log_level.upper()}")
     logger.info("=" * 64)
 
 
@@ -198,8 +211,6 @@ def main_page():
 
 
 if __name__ in {"__main__", "__mp_main__"}:
-    # In Bridge mode, the container web server always listens on internal port 8080.
-    # Docker Compose and deploy.py handle all external host port mapping (e.g. 8085 -> 8080).
     initial_host = config.system.host_display_name or "Storage System"
     ui.run(
         title=f"[{initial_host}] MultiReport Studio",
