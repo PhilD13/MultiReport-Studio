@@ -4,6 +4,7 @@ Hardware Abstraction Layer implementation querying live Linux block devices,
 smartctl (SATA, SAS/SCSI, NVMe), and OpenZFS pool status.
 Uses SmartJsonDecoder to decode S.M.A.R.T. telemetry with vendor quirk normalization,
 provides on-demand raw SMART JSON/Text exports without requiring SSH access,
+recursively tracks partition mountpoints and filesystem mount states via lsblk,
 and handles RAM disks (zram) and hypervisor virtual disks (KVM/QEMU, VMware, VirtualBox, Hyper-V).
 """
 
@@ -131,6 +132,44 @@ class HostSystemBackend(StorageHardwareBackend):
 
         return mapping
 
+    async def _get_disk_mount_map(self) -> Dict[str, Tuple[List[str], List[str]]]:
+        """
+        Maps top-level block devices (e.g. sda, nvme0n1) to their active partition mountpoints
+        and filesystem types by recursively inspecting lsblk JSON.
+        """
+        mount_map: Dict[str, Tuple[List[str], List[str]]] = {}
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "lsblk", "-J", "-o", "NAME,KNAME,MOUNTPOINT,FSTYPE",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            stdout, _ = await proc.communicate()
+            if proc.returncode == 0:
+                data = json.loads(stdout.decode("utf-8"))
+                for dev in data.get("blockdevices", []):
+                    d_name = dev.get("name", "")
+                    mounts = []
+                    fstypes = []
+
+                    def collect_mounts(node):
+                        mp = node.get("mountpoint")
+                        if mp and mp != "null" and mp not in mounts:
+                            mounts.append(mp)
+                        fs = node.get("fstype")
+                        if fs and fs != "null" and fs not in fstypes:
+                            fstypes.append(fs)
+                        for child in node.get("children", []):
+                            collect_mounts(child)
+
+                    collect_mounts(dev)
+                    if d_name:
+                        mount_map[d_name] = (mounts, fstypes)
+        except Exception as e:
+            logger.debug(f"Error querying disk mountpoints: {e}")
+
+        return mount_map
+
     @staticmethod
     def _resolve_serial(dev_name: str, smart_serial: str, raw_lsblk: str) -> str:
         """Multi-tier authoritative serial resolution."""
@@ -166,6 +205,7 @@ class HostSystemBackend(StorageHardwareBackend):
     async def get_disks(self) -> List[DiskTelemetry]:
         disks: List[DiskTelemetry] = []
         pool_map = await self._get_disk_pool_map()
+        mount_map = await self._get_disk_mount_map()
         enc_root = Path("/sys/class/enclosure")
 
         try:
@@ -198,6 +238,11 @@ class HostSystemBackend(StorageHardwareBackend):
                 is_rotational = dev.get("rota", True)
                 assigned_pool = pool_map.get(name, "")
 
+                # Resolve partition mountpoints and filesystem state
+                mounts, fstypes = mount_map.get(name, ([], []))
+                has_zpool = bool(assigned_pool)
+                is_swap = "[SWAP]" in mounts or "swap" in fstypes
+
                 # ---------------------------------------------------------
                 # 1. KERNEL RAM DISKS (zram swap or ramdisk)
                 # ---------------------------------------------------------
@@ -221,6 +266,8 @@ class HostSystemBackend(StorageHardwareBackend):
                             udma_crc_errors=0,
                             power_on_hours=0,
                             last_test_age_days=0,
+                            is_mounted=True,
+                            mount_point="[SWAP]" if is_swap else "RAM Disk",
                             is_standby=False,
                             tler_status="N/A (RAM Disk)",
                             logical_sector_size=4096,
@@ -239,6 +286,9 @@ class HostSystemBackend(StorageHardwareBackend):
                 if is_virt:
                     resolved_sn = raw_lsblk_serial if raw_lsblk_serial and raw_lsblk_serial.upper() != "UNKNOWN_SERIAL" else f"VIRT_{name.upper()}"
                     clean_model = lsblk_model or f"Hypervisor Virtual Disk ({virt_transport})"
+                    is_mounted = bool(has_zpool or mounts or is_swap)
+                    mount_str = ", ".join(mounts) if mounts else (f"ZFS: {assigned_pool}" if has_zpool else ("" if not is_mounted else "Mounted"))
+
                     disks.append(
                         DiskTelemetry(
                             name=name,
@@ -258,6 +308,8 @@ class HostSystemBackend(StorageHardwareBackend):
                             udma_crc_errors=0,
                             power_on_hours=0,
                             last_test_age_days=0,
+                            is_mounted=is_mounted,
+                            mount_point=mount_str,
                             is_standby=False,
                             tler_status="N/A (Virtual Storage)",
                             logical_sector_size=512,
@@ -271,6 +323,9 @@ class HostSystemBackend(StorageHardwareBackend):
                 # ---------------------------------------------------------
                 # 3. PHYSICAL HARDWARE STORAGE DISKS (SATA, SAS, NVMe)
                 # ---------------------------------------------------------
+                is_mounted = bool(has_zpool or mounts or is_swap)
+                mount_str = ", ".join(mounts) if mounts else (f"ZFS: {assigned_pool}" if has_zpool else "")
+
                 # Spindown check
                 is_standby = False
                 try:
@@ -396,6 +451,8 @@ class HostSystemBackend(StorageHardwareBackend):
                         power_on_hours=decoded.power_on_hours,
                         wear_level_remaining=decoded.wear_level_remaining,
                         last_test_age_days=0,
+                        is_mounted=is_mounted,
+                        mount_point=mount_str,
                         is_standby=is_standby,
                         tler_status=tler_disp,
                         tler_read_seconds=tler_r,

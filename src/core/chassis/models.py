@@ -1,7 +1,8 @@
 """
 src/core/chassis/models.py
 Pydantic data models for physical chassis layout, compartments, slots, illumination tiers, and presets.
-Includes backward-compatible validators for legacy layout configurations.
+Includes backward-compatible validators for legacy layout configurations
+and tracks active mountpoint and filesystem mount state per slot.
 """
 
 from enum import Enum
@@ -47,6 +48,10 @@ class BaySlot(BaseModel):
     illumination_mode: IlluminationMode = IlluminationMode.OOB_SES
     topology_group_id: str = ""          # Hardware path identifier (e.g. expander WWN or HBA bus)
     location_guide: str = ""             # Human-readable physical navigation instructions
+
+    # Mount State & Filesystem Telemetry
+    is_mounted: bool = True
+    mount_point: str = ""                # e.g. "/", "/mnt/data", "[SWAP]", "ZFS: tank"
 
     @field_validator("illumination_mode", mode="before")
     @classmethod

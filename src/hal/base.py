@@ -2,6 +2,7 @@
 src/hal/base.py
 Hardware Abstraction Layer data contracts and base backend classes.
 Defines telemetry schemas for physical disks, vdevs, and ZFS storage pools.
+Includes partition mountpoint and filesystem mount status tracking.
 """
 
 from abc import ABC, abstractmethod
@@ -10,12 +11,12 @@ from pydantic import BaseModel
 
 
 class DiskTelemetry(BaseModel):
-    name: str              # e.g. sda, nvme0n1
+    name: str              # e.g. sda, nvme0n1, vd0
     device_path: str       # e.g. /dev/sda
     serial: str            # e.g. 2F4920060284, ZA1JPHVQ
     model: str             # e.g. ST8000NM0045, SSDSC2BB800G7R
-    drive_type: str        # HDD, SSD, NVME
-    interface_type: str = "SATA"  # SAS, SATA, NVME, USB
+    drive_type: str        # HDD, SSD, NVME, RAM, VIRTUAL
+    interface_type: str = "SATA"  # SAS, SATA, NVME, USB, VIRTIO, VIRTUAL, RAM
     pool: str = ""         # Active ZFS pool (e.g. "Pool1", "boot-pool")
     capacity_bytes: int
     capacity_human: str
@@ -30,6 +31,10 @@ class DiskTelemetry(BaseModel):
     media_errors: Optional[int] = None
     last_test_age_days: int = 0
     critical_warning: bool = False
+
+    # Mount State & Filesystem Telemetry
+    is_mounted: bool = True
+    mount_point: str = ""  # e.g. "/", "/mnt/data", "[SWAP]", "ZFS: tank"
 
     # Extended Diagnostic & Protocol Telemetry
     is_standby: bool = False
