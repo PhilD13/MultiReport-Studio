@@ -3,7 +3,8 @@ src/process/test_runner.py
 Hardware diagnostics command builders, multi-tier safety checks,
 automated non-zero failing LBA extraction, 32-bit counter overflow protection for 16TB+ drives,
 and stdbuf line-buffering for real-time badblocks progress streaming.
-Locks RAM disks and hypervisor virtual disks from destructive or non-applicable S.M.A.R.T. tests.
+Locks active ONLINE ZFS pool members while safely permitting in-chassis triage for OFFLINE members.
+Applies -f flag for repurposed disks and validates 5-character serial number suffixes.
 """
 
 import os
@@ -14,115 +15,189 @@ import subprocess
 import logging
 from pathlib import Path
 from typing import List, Dict, Any, Tuple, Optional
+from dataclasses import dataclass
 
 from src.hal.base import DiskTelemetry
 
 logger = logging.getLogger("multireport.test_runner")
 
 
+@dataclass
+class DeviceSafetyAssessment:
+    """Detailed capability assessment for diagnostic operations on a block device."""
+    is_safe_read_only: bool = True
+    is_safe_non_destructive_rw: bool = False
+    is_safe_destructive: bool = False
+    is_zfs_online: bool = False
+    is_zfs_offline: bool = False
+    is_mounted: bool = False
+    status_badge: str = ""
+    status_color: str = "slate"
+    pool_name: str = ""
+
+
 class DeviceSafetyChecker:
     """Multi-tier hardware safety auditor preventing destructive operations on active data."""
 
     @classmethod
-    async def analyze_device(cls, disk: DiskTelemetry) -> Tuple[bool, str, str]:
-        """
-        Audits a block device to determine whether it is safe for testing.
-        Returns: (is_safe_for_destructive: bool, status_badge: str, status_color: str)
-        """
+    async def assess_device(cls, disk: DiskTelemetry) -> DeviceSafetyAssessment:
+        """Performs comprehensive safety audit checking mounts, kernel holders, and ZFS states."""
         dev_name = disk.name.replace("/dev/", "").strip()
         dev_path = f"/dev/{dev_name}"
+        assessment = DeviceSafetyAssessment()
 
-        # 1. RAM Disk Guard: Kernel memory/swap must never run surface or SMART tests
+        # 1. RAM Disk Guard
         if disk.drive_type == "RAM":
-            return False, "RAM DISK: KERNEL VIRTUAL MEMORY (LOCKED)", "warning"
+            assessment.is_safe_read_only = False
+            assessment.status_badge = "RAM DISK: KERNEL VIRTUAL MEMORY (LOCKED)"
+            assessment.status_color = "warning"
+            return assessment
 
-        # 2. Hypervisor Virtual Disk Guard: Virtual disks (.qcow2, .vmdk) have no physical SMART
+        # 2. Hypervisor Virtual Disk Guard
         if disk.drive_type == "VIRTUAL":
-            return False, "VIRTUAL DISK: HYPERVISOR STORAGE (SMART LOCKED)", "warning"
+            assessment.is_safe_read_only = True
+            assessment.status_badge = "VIRTUAL DISK: HYPERVISOR STORAGE (SMART LOCKED)"
+            assessment.status_color = "warning"
+            return assessment
 
-        # 3. Flash Media Guard: SSDs and NVMe should never run destructive badblocks
+        # 3. Flash Media Guard: SSDs/NVMe must not run destructive badblocks
         if disk.drive_type in ("SSD", "NVME") or "DOM" in disk.model.upper():
-            return False, "FLASH STORAGE: BADBLOCKS LOCKED (USE NVME/SMART TEST)", "warning"
+            assessment.is_safe_read_only = True
+            assessment.is_safe_non_destructive_rw = False
+            assessment.is_safe_destructive = False
+            assessment.status_badge = "FLASH STORAGE: BADBLOCKS LOCKED (USE NVME/SMART TEST)"
+            assessment.status_color = "warning"
+            return assessment
 
-        # 4. Check active OS mountpoints
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "lsblk", "-b", "-n", "-o", "MOUNTPOINT", dev_path,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, _ = await proc.communicate()
-            mounts = stdout.decode("utf-8", errors="replace").split()
-            if any(m in ("/", "/boot", "/boot/efi") or "boot-pool" in m for m in mounts):
-                return False, "LOCKED: OS / BOOT STORAGE", "negative"
-            if any(m and m != "-" for m in mounts):
-                return False, "LOCKED: ACTIVE FILESYSTEM MOUNTED", "negative"
-        except Exception as e:
-            logger.warning(f"Error checking mountpoints for {dev_name}: {e}")
-
-        # 5. Check for active ZFS membership via lsblk FSTYPE
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "lsblk", "-b", "-n", "-o", "FSTYPE", dev_path,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, _ = await proc.communicate()
-            fstypes = stdout.decode("utf-8", errors="replace").split()
-            if any("zfs" in f.lower() for f in fstypes):
-                pool_name = disk.pool or "ACTIVE POOL"
-                return False, f"PROTECTED: ZFS POOL MEMBER ({pool_name})", "negative"
-        except Exception as e:
-            logger.warning(f"Error checking FSTYPE for {dev_name}: {e}")
-
-        # 6. Authoritative TrueNAS SCALE ZFS Partition UUID resolution (/dev/disk/by-partuuid/)
-        by_partuuid = Path("/dev/disk/by-partuuid")
-        if by_partuuid.exists():
-            disk_partuuids = set()
-            for link in by_partuuid.iterdir():
+        # 4. Check Host OS & Container Mounts (/proc/1/mounts & lsblk)
+        mounts = []
+        for proc_path in (Path("/proc/1/mounts"), Path("/proc/mounts")):
+            if proc_path.exists():
                 try:
-                    target_name = link.resolve().name
-                    base_dev = re.sub(r'p?\d+$', '', target_name)
-                    if base_dev == dev_name:
-                        disk_partuuids.add(link.name.lower())
+                    for line in proc_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            dev_spec, mnt_point = parts[0], parts[1]
+                            if dev_name in dev_spec:
+                                mounts.append(mnt_point)
+                    if mounts:
+                        break
                 except Exception:
                     pass
 
-            if disk_partuuids:
-                zpool_bin = shutil.which("zpool")
-                if zpool_bin:
-                    try:
-                        proc = await asyncio.create_subprocess_exec(
-                            zpool_bin, "status", "-p",
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE
-                        )
-                        stdout, _ = await proc.communicate()
-                        status_text = stdout.decode("utf-8", errors="replace").lower()
+        if not mounts:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "lsblk", "-b", "-n", "-o", "MOUNTPOINT", dev_path,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                stdout, _ = await proc.communicate()
+                mounts = [m for m in stdout.decode("utf-8", errors="replace").split() if m and m != "-"]
+            except Exception:
+                pass
 
-                        for uuid_str in disk_partuuids:
-                            if uuid_str in status_text:
-                                pool_name = disk.pool or "ACTIVE POOL"
-                                return False, f"PROTECTED: ACTIVE VDEV ({pool_name})", "negative"
-                    except Exception as e:
-                        logger.warning(f"Error querying zpool status for UUID matching: {e}")
+        if any(m in ("/", "/boot", "/boot/efi") or "boot-pool" in m for m in mounts):
+            assessment.is_safe_read_only = False
+            assessment.is_mounted = True
+            assessment.status_badge = "LOCKED: OS / BOOT STORAGE"
+            assessment.status_color = "negative"
+            return assessment
 
-        # 7. Check if assigned to an active pool via disk telemetry
-        if disk.pool and disk.pool.lower() not in ("no pool", "unassigned", ""):
-            return False, f"PROTECTED: ASSIGNED TO POOL ({disk.pool})", "negative"
+        if mounts:
+            assessment.is_safe_read_only = True
+            assessment.is_mounted = True
+            assessment.status_badge = f"LOCKED: ACTIVE FILESYSTEM MOUNTED ({mounts[0]})"
+            assessment.status_color = "negative"
+            return assessment
 
-        return True, "UNASSIGNED: AVAILABLE FOR BURN-IN", "positive"
+        # 5. Check Kernel Device Holders (/sys/block/<dev>/holders)
+        holders_dir = Path(f"/sys/block/{dev_name}/holders")
+        if holders_dir.exists():
+            active_holders = [h.name for h in holders_dir.iterdir()]
+            if active_holders:
+                assessment.is_safe_read_only = True
+                assessment.status_badge = f"LOCKED: IN USE BY RAID/LVM ({', '.join(active_holders)})"
+                assessment.status_color = "negative"
+                return assessment
+
+        # 6. Deep OpenZFS Pool State Inspection (ONLINE vs OFFLINE)
+        zpool_bin = shutil.which("zpool")
+        if zpool_bin:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    zpool_bin, "status", "-p",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                stdout, _ = await proc.communicate()
+                status_text = stdout.decode("utf-8", errors="replace")
+
+                current_pool = ""
+                for line in status_text.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("pool:"):
+                        current_pool = stripped.split(":", 1)[1].strip()
+                    elif current_pool and (dev_name in stripped or (disk.serial and disk.serial in stripped)):
+                        assessment.pool_name = current_pool
+                        tokens = stripped.split()
+                        if len(tokens) >= 2:
+                            state_col = tokens[1].upper()
+                            if state_col in ("ONLINE", "DEGRADED", "RESILVERING"):
+                                assessment.is_zfs_online = True
+                                assessment.is_safe_read_only = True
+                                assessment.is_safe_non_destructive_rw = False
+                                assessment.is_safe_destructive = False
+                                assessment.status_badge = f"PROTECTED: ACTIVE POOL ({current_pool}) — RUN SCRUB INSTEAD"
+                                assessment.status_color = "negative"
+                                return assessment
+                            elif state_col == "OFFLINE":
+                                assessment.is_zfs_offline = True
+                                assessment.is_safe_read_only = True
+                                assessment.is_safe_non_destructive_rw = True
+                                assessment.is_safe_destructive = True
+                                assessment.status_badge = f"OFFLINE MEMBER ({current_pool}): READY FOR IN-CHASSIS TRIAGE"
+                                assessment.status_color = "warning"
+                                return assessment
+            except Exception as e:
+                logger.debug(f"Error checking zpool state for {dev_name}: {e}")
+
+        # 7. Unassigned Disk: Available for Full Testing
+        assessment.is_safe_read_only = True
+        assessment.is_safe_non_destructive_rw = True
+        assessment.is_safe_destructive = True
+        assessment.status_badge = "UNASSIGNED: AVAILABLE FOR BURN-IN & TRIAGE"
+        assessment.status_color = "positive"
+        return assessment
+
+    @classmethod
+    async def analyze_device(cls, disk: DiskTelemetry) -> Tuple[bool, str, str]:
+        """Backward-compatible helper returning (is_safe_for_destructive, badge, color)."""
+        ass = await cls.assess_device(disk)
+        return ass.is_safe_destructive, ass.status_badge, ass.status_color
 
 
 class CommandBuilder:
-    """Constructs optimized, capacity-aware diagnostic commands with counter-overflow protections."""
+    """Constructs capacity-aware, tiered diagnostic commands with -f flag and serial verification."""
+
+    @staticmethod
+    def verify_serial_suffix(full_serial: str, user_input: str) -> bool:
+        """
+        Validates that the user's 5-character confirmation code matches
+        the ending 5 characters of the drive's serial number.
+        Eliminates /dev/sdX enumeration drift hazards.
+        """
+        clean_sn = re.sub(r'^[^\w]+', '', str(full_serial or "").strip()).upper()
+        clean_input = str(user_input or "").strip().upper()
+        if len(clean_input) == 5 and clean_sn.endswith(clean_input):
+            return True
+        return False
 
     @staticmethod
     def extract_failing_lba(device_path: str) -> Optional[int]:
         """
-        Parses smartctl -l selftest, -l xerror, and -l error to extract the exact
-        failing Logical Block Address (LBA) associated with pending sectors.
-        Strictly ignores LBA 0 (which is an ATA register initialization/IDNF artifact).
+        Parses smartctl selftest and error logs to extract the exact
+        failing Logical Block Address (LBA). Strictly ignores LBA 0.
         """
         for cmd_args in [
             ["smartctl", "-l", "selftest", device_path],
@@ -133,14 +208,12 @@ class CommandBuilder:
                 proc = subprocess.run(cmd_args, capture_output=True, text=True, timeout=6)
                 out = proc.stdout or ""
 
-                # 1. First check selftest log table for failure LBA (e.g. read failure ... 842918400)
                 for line in out.splitlines():
                     if "failure" in line.lower() or "failed" in line.lower():
                         m_self = re.search(r'(\d{6,15})', line)
                         if m_self and int(m_self.group(1)) > 0:
                             return int(m_self.group(1))
 
-                # 2. Search for non-zero LBA in error logs
                 matches = re.findall(
                     r'(?:LBA of first error|at LBA)\s*[:=]\s*(?:0x[0-9a-fA-F]+\s*=\s*)?(\d+)',
                     out,
@@ -181,14 +254,14 @@ class CommandBuilder:
     def build_badblocks_cmd(
         device_path: str,
         size_bytes: int,
-        destructive: bool,
-        passes: int = 1
+        mode: str = "read_only",      # "read_only", "non_destructive", "destructive"
+        passes: int = 1,
+        force: bool = True
     ) -> List[str]:
         """
-        Constructs capacity-aware badblocks commands.
-        Forces line-buffering with stdbuf so carriage-return (\r) progress updates stream immediately.
-        Uses -b 8192 for drives >= 16TB to prevent 32-bit integer block counter overflow,
-        and -b 4096 for drives > 2TB.
+        Constructs capacity-aware badblocks commands supporting all three operational tiers.
+        Passes -f once safety gates are cleared to bypass legacy partition tables on repurposed disks.
+        Uses 8192 byte blocks for drives >= 16TB to protect against 32-bit counter overflow.
         """
         sixteen_tb = 16 * (1024**4)
         two_tb = 2 * (1024**4)
@@ -206,9 +279,18 @@ class CommandBuilder:
         stdbuf_bin = shutil.which("stdbuf")
         cmd = [stdbuf_bin, "-oL", "-eL", "badblocks"] if stdbuf_bin else ["badblocks"]
 
+        # Base arguments: show progress, verbose output, capacity-safe block size
         cmd.extend(["-sv", "-b", block_size, "-c", cache_blocks])
-        if destructive:
+
+        # Operational Tiers
+        if mode == "destructive":
             cmd.extend(["-w", "-p", str(passes)])
+        elif mode == "non_destructive":
+            cmd.extend(["-n"])
+
+        # Force flag to ignore legacy partition tables on verified unmounted/offlined disks
+        if force:
+            cmd.append("-f")
 
         cmd.append(device_path)
         return cmd
