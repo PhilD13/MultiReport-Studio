@@ -1,8 +1,9 @@
 """
 src/core/chassis/catalog.py
-Loads, categorizes, and saves data-driven chassis presets from JSON templates.
+Loads, categorizes, saves, and deletes data-driven chassis presets from JSON templates.
 Supports Dell PowerEdge (R740xd series), Supermicro (SC847, SC836, CSE829, SC846, SC826),
-QNAP (REXP-1220U, TVS-1271U, TS-879U), 45Drives, generic rack-mount servers, and custom presets.
+QNAP (REXP-1220U, TVS-1271U, TS-879U), 45Drives, generic rack-mount servers, and custom user presets.
+Protects built-in system presets from deletion while allowing full user preset lifecycle management.
 """
 
 import os
@@ -119,7 +120,7 @@ class ChassisCatalog:
 
             to_save = config.model_copy(deep=True)
             to_save.id = clean_id
-            to_save.vendor = vendor.strip() or "Custom"
+            to_save.vendor = vendor.strip() or "Custom User Presets"
             to_save.model_name = model_name.strip() or "Custom Layout"
             to_save.name = to_save.model_name
             to_save.form_factor = form_factor
@@ -141,6 +142,43 @@ class ChassisCatalog:
             return False, f"Save failed: {e}"
 
     @classmethod
+    def delete_user_preset(cls, preset_id: str) -> Tuple[bool, str]:
+        """
+        Permanently deletes a custom user preset from /config/user/presets/{id}.json.
+        Built-in system presets in SYSTEM_PRESETS_DIR are strictly protected from deletion.
+        """
+        try:
+            clean_id = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in preset_id).lower()
+            target_path = USER_PRESETS_DIR / f"{clean_id}.json"
+
+            # Search by ID inside files if exact filename does not match
+            if not target_path.exists():
+                for f in USER_PRESETS_DIR.glob("*.json"):
+                    try:
+                        with open(f, "r", encoding="utf-8") as fh:
+                            d = json.load(fh)
+                        if d.get("id") == preset_id or f.stem == preset_id:
+                            target_path = f
+                            break
+                    except Exception:
+                        pass
+
+            if not target_path.exists():
+                return False, f"Custom preset '{preset_id}' not found in user presets directory."
+
+            # Hard security boundary: ensure target is strictly inside USER_PRESETS_DIR
+            if target_path.resolve().parent != USER_PRESETS_DIR.resolve():
+                return False, "Security error: target preset path is outside user directory."
+
+            target_path.unlink()
+            logger.info(f"Deleted custom user preset {target_path.name}")
+            return True, f"Custom preset '{preset_id}' deleted successfully."
+
+        except Exception as e:
+            logger.error(f"Failed to delete custom preset {preset_id}: {e}")
+            return False, f"Delete failed: {e}"
+
+    @classmethod
     def _generate_builtin_fallbacks(cls) -> List[ChassisConfig]:
         """Generates and writes standard vendor preset files on first boot."""
         generated: List[ChassisConfig] = []
@@ -149,7 +187,7 @@ class ChassisCatalog:
         # 1. SUPERMICRO PRESETS (Column-Major, Bottom-Left Origin)
         # =========================================================
 
-        # Supermicro SC847 36-Bay 4U (Owen)
+        # Supermicro SC847 36-Bay 4U
         front_36 = [
             BaySlot(
                 slot_id=f"Slot {(c * 6) + r:02d}",
@@ -219,7 +257,7 @@ class ChassisCatalog:
         )
         generated.append(sc836)
 
-        # Supermicro CSE829 12+4+2 2U (Neo)
+        # Supermicro CSE829 12+4+2 2U
         front_12 = [
             BaySlot(
                 slot_id=f"Slot {(c * 3) + r:02d}",
