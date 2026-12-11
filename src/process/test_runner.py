@@ -4,6 +4,7 @@ Hardware diagnostics command builders, multi-tier safety checks,
 automated non-zero failing LBA extraction, 32-bit counter overflow protection for 16TB+ drives,
 and stdbuf line-buffering for real-time badblocks progress streaming.
 Locks active ONLINE ZFS pool members while safely permitting in-chassis triage for OFFLINE members.
+Audits partition-level mounts, LVM/LUKS/RAID holders, and swap across generic Linux systems.
 Applies -f flag for repurposed disks and validates 5-character serial number suffixes.
 """
 
@@ -31,6 +32,8 @@ class DeviceSafetyAssessment:
     is_zfs_online: bool = False
     is_zfs_offline: bool = False
     is_mounted: bool = False
+    is_swap: bool = False
+    is_flash: bool = False
     status_badge: str = ""
     status_color: str = "slate"
     pool_name: str = ""
@@ -41,10 +44,16 @@ class DeviceSafetyChecker:
 
     @classmethod
     async def assess_device(cls, disk: DiskTelemetry) -> DeviceSafetyAssessment:
-        """Performs comprehensive safety audit checking mounts, kernel holders, and ZFS states."""
+        """
+        Performs comprehensive safety audit checking host mounts, child partition holders,
+        swap partitions, and ZFS states across generic Linux and TrueNAS hosts.
+        """
         dev_name = disk.name.replace("/dev/", "").strip()
         dev_path = f"/dev/{dev_name}"
         assessment = DeviceSafetyAssessment()
+
+        is_flash = disk.drive_type in ("SSD", "NVME") or "DOM" in disk.model.upper()
+        assessment.is_flash = is_flash
 
         # 1. RAM Disk Guard
         if disk.drive_type == "RAM":
@@ -60,17 +69,8 @@ class DeviceSafetyChecker:
             assessment.status_color = "warning"
             return assessment
 
-        # 3. Flash Media Guard: SSDs/NVMe must not run destructive badblocks
-        if disk.drive_type in ("SSD", "NVME") or "DOM" in disk.model.upper():
-            assessment.is_safe_read_only = True
-            assessment.is_safe_non_destructive_rw = False
-            assessment.is_safe_destructive = False
-            assessment.status_badge = "FLASH STORAGE: BADBLOCKS LOCKED (USE NVME/SMART TEST)"
-            assessment.status_color = "warning"
-            return assessment
-
-        # 4. Check Host OS & Container Mounts (/proc/1/mounts & lsblk)
-        mounts = []
+        # 3. Comprehensive Host & Container Mount Audit (Checking disk and all partitions)
+        mounts: List[str] = []
         for proc_path in (Path("/proc/1/mounts"), Path("/proc/mounts")):
             if proc_path.exists():
                 try:
@@ -78,13 +78,15 @@ class DeviceSafetyChecker:
                         parts = line.split()
                         if len(parts) >= 2:
                             dev_spec, mnt_point = parts[0], parts[1]
-                            if dev_name in dev_spec:
+                            # Match whole disk (/dev/sdb) or child partitions (/dev/sdb1, /dev/nvme0n1p2)
+                            if dev_spec == dev_path or dev_name in dev_spec:
                                 mounts.append(mnt_point)
                     if mounts:
                         break
                 except Exception:
                     pass
 
+        # Fallback query via lsblk
         if not mounts:
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -97,8 +99,14 @@ class DeviceSafetyChecker:
             except Exception:
                 pass
 
+        if getattr(disk, "is_mounted", False) and getattr(disk, "mount_point", "") and disk.mount_point not in mounts:
+            mounts.append(disk.mount_point)
+
+        # Immediate lock if OS root, boot, or EFI is mounted on this drive
         if any(m in ("/", "/boot", "/boot/efi") or "boot-pool" in m for m in mounts):
             assessment.is_safe_read_only = False
+            assessment.is_safe_non_destructive_rw = False
+            assessment.is_safe_destructive = False
             assessment.is_mounted = True
             assessment.status_badge = "LOCKED: OS / BOOT STORAGE"
             assessment.status_color = "negative"
@@ -106,20 +114,50 @@ class DeviceSafetyChecker:
 
         if mounts:
             assessment.is_safe_read_only = True
+            assessment.is_safe_non_destructive_rw = False
+            assessment.is_safe_destructive = False
             assessment.is_mounted = True
             assessment.status_badge = f"LOCKED: ACTIVE FILESYSTEM MOUNTED ({mounts[0]})"
             assessment.status_color = "negative"
             return assessment
 
-        # 5. Check Kernel Device Holders (/sys/block/<dev>/holders)
-        holders_dir = Path(f"/sys/block/{dev_name}/holders")
-        if holders_dir.exists():
-            active_holders = [h.name for h in holders_dir.iterdir()]
-            if active_holders:
-                assessment.is_safe_read_only = True
-                assessment.status_badge = f"LOCKED: IN USE BY RAID/LVM ({', '.join(active_holders)})"
-                assessment.status_color = "negative"
-                return assessment
+        # 4. Check Linux Swap (/proc/swaps)
+        swaps_file = Path("/proc/swaps")
+        if swaps_file.exists():
+            try:
+                for line in swaps_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if dev_name in line:
+                        assessment.is_safe_read_only = False
+                        assessment.is_safe_non_destructive_rw = False
+                        assessment.is_safe_destructive = False
+                        assessment.is_swap = True
+                        assessment.status_badge = "LOCKED: ACTIVE LINUX SWAP PARTITION"
+                        assessment.status_color = "negative"
+                        return assessment
+            except Exception:
+                pass
+
+        # 5. Check Kernel Device Holders across disk AND child partitions (LVM, LUKS, mdadm)
+        holders: List[str] = []
+        sys_block = Path(f"/sys/block/{dev_name}")
+        if sys_block.exists():
+            # Check top-level holders
+            h_dir = sys_block / "holders"
+            if h_dir.exists():
+                holders.extend([h.name for h in h_dir.iterdir()])
+
+            # Check all child partition holders (e.g. nvme0n1p3/holders/dm-0)
+            for part_dir in sys_block.glob(f"{dev_name}*"):
+                if part_dir.is_dir() and (part_dir / "holders").exists():
+                    holders.extend([h.name for h in (part_dir / "holders").iterdir()])
+
+        if holders:
+            assessment.is_safe_read_only = True
+            assessment.is_safe_non_destructive_rw = False
+            assessment.is_safe_destructive = False
+            assessment.status_badge = f"LOCKED: IN USE BY RAID/LVM/LUKS ({', '.join(set(holders))})"
+            assessment.status_color = "negative"
+            return assessment
 
         # 6. Deep OpenZFS Pool State Inspection (ONLINE vs OFFLINE)
         zpool_bin = shutil.which("zpool")
@@ -154,15 +192,26 @@ class DeviceSafetyChecker:
                             elif state_col == "OFFLINE":
                                 assessment.is_zfs_offline = True
                                 assessment.is_safe_read_only = True
-                                assessment.is_safe_non_destructive_rw = True
-                                assessment.is_safe_destructive = True
-                                assessment.status_badge = f"OFFLINE MEMBER ({current_pool}): READY FOR IN-CHASSIS TRIAGE"
+                                # OFFLINE disks can run triage if not solid-state
+                                assessment.is_safe_non_destructive_rw = not is_flash
+                                assessment.is_safe_destructive = not is_flash
+                                badge_tail = "READY FOR IN-CHASSIS TRIAGE" if not is_flash else "USE NVME/SMART ROUTINES"
+                                assessment.status_badge = f"OFFLINE MEMBER ({current_pool}): {badge_tail}"
                                 assessment.status_color = "warning"
                                 return assessment
             except Exception as e:
                 logger.debug(f"Error checking zpool state for {dev_name}: {e}")
 
-        # 7. Unassigned Disk: Available for Full Testing
+        # 7. Flash Media Rule: SSDs and NVMe must not run badblocks
+        if is_flash:
+            assessment.is_safe_read_only = True
+            assessment.is_safe_non_destructive_rw = False
+            assessment.is_safe_destructive = False
+            assessment.status_badge = "SOLID STATE STORAGE: BADBLOCKS LOCKED (USE NVME/SMART TEST)"
+            assessment.status_color = "warning"
+            return assessment
+
+        # 8. Unassigned Spinning Disk: Available for Full Testing
         assessment.is_safe_read_only = True
         assessment.is_safe_non_destructive_rw = True
         assessment.is_safe_destructive = True
