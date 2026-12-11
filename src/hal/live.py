@@ -4,7 +4,8 @@ Hardware Abstraction Layer implementation querying live Linux block devices,
 smartctl (SATA, SAS/SCSI, NVMe), and OpenZFS pool status.
 Uses SmartJsonDecoder to decode S.M.A.R.T. telemetry with vendor quirk normalization,
 provides on-demand raw SMART JSON/Text exports without requiring SSH access,
-recursively tracks partition mountpoints and filesystem mount states via lsblk,
+evaluates partition structures to target primary data partitions (ignoring EFI/MSR/Recovery),
+reads host mount tables directly via /proc/1/mounts across Docker namespaces,
 and handles RAM disks (zram) and hypervisor virtual disks (KVM/QEMU, VMware, VirtualBox, Hyper-V).
 """
 
@@ -73,6 +74,42 @@ def _is_virtual_disk(model: str, vendor: str, name: str) -> Tuple[bool, str]:
     return False, ""
 
 
+def _read_host_mount_table() -> Dict[str, Tuple[str, str]]:
+    """
+    Reads the host mount table directly from /proc/1/mounts (enabled by pid: host in Docker).
+    Falls back to /proc/mounts if /proc/1/mounts is inaccessible.
+    Returns mapping: { device_kname_or_path: (mountpoint, fstype) }
+    e.g. { "nvme1n1p3": ("/mnt/windows", "ntfs3"), "/dev/nvme1n1p3": ("/mnt/windows", "ntfs3") }
+    """
+    mounts: Dict[str, Tuple[str, str]] = {}
+    for proc_path in (Path("/proc/1/mounts"), Path("/proc/mounts")):
+        if proc_path.exists():
+            try:
+                content = proc_path.read_text(encoding="utf-8", errors="replace")
+                for line in content.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        dev_spec, mnt_point, fs_type = parts[0], parts[1], parts[2]
+                        # Decode octal escapes in mountpoint (e.g. \040 for spaces)
+                        try:
+                            clean_mnt = re.sub(
+                                r'\\([0-7]{3})',
+                                lambda m: chr(int(m.group(1), 8)),
+                                mnt_point
+                            )
+                        except Exception:
+                            clean_mnt = mnt_point
+
+                        dev_kname = dev_spec.replace("/dev/", "").strip()
+                        mounts[dev_spec] = (clean_mnt, fs_type)
+                        mounts[dev_kname] = (clean_mnt, fs_type)
+                if mounts:
+                    break
+            except Exception as e:
+                logger.debug(f"Could not read {proc_path}: {e}")
+    return mounts
+
+
 class HostSystemBackend(StorageHardwareBackend):
     def __init__(self):
         self._zpool_bin = self._find_binary("zpool")
@@ -132,15 +169,18 @@ class HostSystemBackend(StorageHardwareBackend):
 
         return mapping
 
-    async def _get_disk_mount_map(self) -> Dict[str, Tuple[List[str], List[str]]]:
+    async def _analyze_disk_partitions(self) -> Dict[str, Dict[str, Any]]:
         """
-        Maps top-level block devices (e.g. sda, nvme0n1) to their active partition mountpoints
-        and filesystem types by recursively inspecting lsblk JSON.
+        Queries lsblk partition trees and correlates them with the host mount table (/proc/1/mounts).
+        Targets the primary data partition (ignoring EFI, MSR, and Recovery slices).
+        Returns: { disk_name: { "is_mounted": bool, "mount_point": str, "fstype": str, "part_kname": str } }
         """
-        mount_map: Dict[str, Tuple[List[str], List[str]]] = {}
+        results: Dict[str, Dict[str, Any]] = {}
+        host_mounts = _read_host_mount_table()
+
         try:
             proc = await asyncio.create_subprocess_exec(
-                "lsblk", "-J", "-o", "NAME,KNAME,MOUNTPOINT,FSTYPE",
+                "lsblk", "-J", "-b", "-o", "NAME,KNAME,SIZE,TYPE,FSTYPE,PARTTYPENAME,MOUNTPOINT,PARTLABEL",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
@@ -149,26 +189,92 @@ class HostSystemBackend(StorageHardwareBackend):
                 data = json.loads(stdout.decode("utf-8"))
                 for dev in data.get("blockdevices", []):
                     d_name = dev.get("name", "")
-                    mounts = []
-                    fstypes = []
+                    if not d_name:
+                        continue
 
-                    def collect_mounts(node):
-                        mp = node.get("mountpoint")
-                        if mp and mp != "null" and mp not in mounts:
-                            mounts.append(mp)
-                        fs = node.get("fstype")
-                        if fs and fs != "null" and fs not in fstypes:
-                            fstypes.append(fs)
-                        for child in node.get("children", []):
-                            collect_mounts(child)
+                    children = dev.get("children", [])
 
-                    collect_mounts(dev)
-                    if d_name:
-                        mount_map[d_name] = (mounts, fstypes)
+                    # 1. Whole-disk filesystem (no partition table)
+                    if not children:
+                        fs = dev.get("fstype") or ""
+                        kname = dev.get("kname", d_name)
+                        mp = dev.get("mountpoint") or ""
+
+                        # Check host mount table
+                        if not mp and kname in host_mounts:
+                            mp, fs_host = host_mounts[kname]
+                            fs = fs or fs_host
+
+                        is_mnt = bool(mp and mp != "null")
+                        mnt_str = f"{mp} ({fs.upper()})" if is_mnt and fs else (mp if is_mnt else ("Unmounted" + (f" ({fs.upper()})" if fs else "")))
+
+                        results[d_name] = {
+                            "is_mounted": is_mnt,
+                            "mount_point": mnt_str,
+                            "fstype": fs,
+                            "part_kname": kname,
+                        }
+                        continue
+
+                    # 2. Partitioned disk: Filter out auxiliary non-data slices
+                    candidate_data_parts = []
+                    for part in children:
+                        p_size = int(part.get("size") or 0)
+                        p_fs = (part.get("fstype") or "").lower()
+                        p_ptype = (part.get("parttypename") or "").lower()
+                        p_plabel = (part.get("partlabel") or "").lower()
+                        combined_meta = f"{p_ptype} {p_plabel} {p_fs}"
+
+                        # Skip EFI System Bootloaders (< 1 GiB vfat)
+                        if p_size <= 1024 * 1024 * 1024 and ("efi" in combined_meta or "boot" in combined_meta):
+                            continue
+                        # Skip Microsoft Reserved (MSR) partitions (<= 128 MB raw)
+                        if p_size <= 128 * 1024 * 1024 and ("reserved" in combined_meta or "msr" in combined_meta or not p_fs):
+                            continue
+                        # Skip Recovery Partitions (<= 2 GiB WinRE)
+                        if p_size <= 2 * 1024 * 1024 * 1024 and "recovery" in combined_meta:
+                            continue
+                        # Skip Linux swap partitions
+                        if p_fs in ("swap", "[swap]"):
+                            continue
+
+                        candidate_data_parts.append(part)
+
+                    # Select the primary data partition: largest size amongst candidates
+                    target_part = None
+                    if candidate_data_parts:
+                        target_part = max(candidate_data_parts, key=lambda p: int(p.get("size") or 0))
+                    elif children:
+                        target_part = max(children, key=lambda p: int(p.get("size") or 0))
+
+                    if target_part:
+                        p_kname = target_part.get("kname", "")
+                        p_fs = target_part.get("fstype") or ""
+                        p_mp = target_part.get("mountpoint") or ""
+
+                        # Correlate with host mount table (/proc/1/mounts)
+                        if (not p_mp or p_mp == "null") and p_kname in host_mounts:
+                            p_mp, fs_host = host_mounts[p_kname]
+                            p_fs = p_fs or fs_host
+
+                        is_mnt = bool(p_mp and p_mp != "null")
+                        if is_mnt:
+                            fs_tag = f" ({p_fs.upper()})" if p_fs else ""
+                            mnt_display = f"{p_mp}{fs_tag}"
+                        else:
+                            mnt_display = f"Unmounted ({p_fs.upper()})" if p_fs else "Unmounted"
+
+                        results[d_name] = {
+                            "is_mounted": is_mnt,
+                            "mount_point": mnt_display,
+                            "fstype": p_fs,
+                            "part_kname": p_kname,
+                        }
+
         except Exception as e:
-            logger.debug(f"Error querying disk mountpoints: {e}")
+            logger.debug(f"Error analyzing disk partition mounts: {e}")
 
-        return mount_map
+        return results
 
     @staticmethod
     def _resolve_serial(dev_name: str, smart_serial: str, raw_lsblk: str) -> str:
@@ -205,7 +311,7 @@ class HostSystemBackend(StorageHardwareBackend):
     async def get_disks(self) -> List[DiskTelemetry]:
         disks: List[DiskTelemetry] = []
         pool_map = await self._get_disk_pool_map()
-        mount_map = await self._get_disk_mount_map()
+        part_analysis = await self._analyze_disk_partitions()
         enc_root = Path("/sys/class/enclosure")
 
         try:
@@ -225,7 +331,7 @@ class HostSystemBackend(StorageHardwareBackend):
             for dev in blockdevices:
                 name = dev.get("name", "")
 
-                # Filter out pure loop and optical media, but allow zram, ram, sd, nvme, and vd
+                # Filter out loop and optical media
                 if name.startswith(("loop", "sr")):
                     continue
 
@@ -238,10 +344,11 @@ class HostSystemBackend(StorageHardwareBackend):
                 is_rotational = dev.get("rota", True)
                 assigned_pool = pool_map.get(name, "")
 
-                # Resolve partition mountpoints and filesystem state
-                mounts, fstypes = mount_map.get(name, ([], []))
+                # Resolve partition mountpoint and filesystem state
+                part_info = part_analysis.get(name, {})
                 has_zpool = bool(assigned_pool)
-                is_swap = "[SWAP]" in mounts or "swap" in fstypes
+                is_part_mounted = part_info.get("is_mounted", False)
+                part_mount_str = part_info.get("mount_point", "")
 
                 # ---------------------------------------------------------
                 # 1. KERNEL RAM DISKS (zram swap or ramdisk)
@@ -267,7 +374,7 @@ class HostSystemBackend(StorageHardwareBackend):
                             power_on_hours=0,
                             last_test_age_days=0,
                             is_mounted=True,
-                            mount_point="[SWAP]" if is_swap else "RAM Disk",
+                            mount_point="[SWAP]" if "zram" in name else "RAM Disk",
                             is_standby=False,
                             tler_status="N/A (RAM Disk)",
                             logical_sector_size=4096,
@@ -286,8 +393,8 @@ class HostSystemBackend(StorageHardwareBackend):
                 if is_virt:
                     resolved_sn = raw_lsblk_serial if raw_lsblk_serial and raw_lsblk_serial.upper() != "UNKNOWN_SERIAL" else f"VIRT_{name.upper()}"
                     clean_model = lsblk_model or f"Hypervisor Virtual Disk ({virt_transport})"
-                    is_mounted = bool(has_zpool or mounts or is_swap)
-                    mount_str = ", ".join(mounts) if mounts else (f"ZFS: {assigned_pool}" if has_zpool else ("" if not is_mounted else "Mounted"))
+                    is_mounted = bool(has_zpool or is_part_mounted)
+                    mount_str = f"ZFS: {assigned_pool}" if has_zpool else (part_mount_str if is_part_mounted else "Unmounted")
 
                     disks.append(
                         DiskTelemetry(
@@ -323,8 +430,8 @@ class HostSystemBackend(StorageHardwareBackend):
                 # ---------------------------------------------------------
                 # 3. PHYSICAL HARDWARE STORAGE DISKS (SATA, SAS, NVMe)
                 # ---------------------------------------------------------
-                is_mounted = bool(has_zpool or mounts or is_swap)
-                mount_str = ", ".join(mounts) if mounts else (f"ZFS: {assigned_pool}" if has_zpool else "")
+                is_mounted = bool(has_zpool or is_part_mounted)
+                mount_str = f"ZFS: {assigned_pool}" if has_zpool else (part_mount_str if part_mount_str else "Unmounted")
 
                 # Spindown check
                 is_standby = False
@@ -385,7 +492,7 @@ class HostSystemBackend(StorageHardwareBackend):
                         has_led = False
                         illum_mode = "none"
 
-                # TLER Probing (Evaluating protocol/interface safely)
+                # TLER Probing
                 tler_disp = "N/A"
                 tler_r, tler_w = None, None
                 drive_proto = getattr(decoded, "protocol", "SATA")
