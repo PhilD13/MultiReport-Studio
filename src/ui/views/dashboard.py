@@ -2,7 +2,7 @@
 src/ui/views/dashboard.py
 Main storage overview dashboard displaying ZFS pools, live visual chassis layout,
 physical bay inspection with 4-tier illumination actions (Locate, Strobe, Location Guide),
-and one-click in-browser raw SMART exports (JSON and Text) from the Bay Details modal.
+unmounted filesystem indicators, and one-click in-browser raw SMART exports.
 Features instantaneous cold-boot loading (< 20ms) directly from persistent telemetry cache.
 """
 
@@ -200,7 +200,6 @@ def render_dashboard_view(
             mode = getattr(bay, "illumination_mode", IlluminationMode.OOB_SES)
             bay_action_tracker["mode"] = mode
 
-            # Show/hide action and export buttons based on bay state
             is_populated = bool(bay.device_path)
             btn_bay_json.set_visibility(is_populated)
             btn_bay_txt.set_visibility(is_populated)
@@ -233,7 +232,16 @@ def render_dashboard_view(
                 modal_row("Serial Number:", bay.serial or "—", is_mono=True)
                 modal_row("Drive Model:", bay.model or "—")
                 modal_row("Capacity:", bay.capacity or "—")
-                modal_row("Assigned Pool:", bay.pool or "No Pool", col="text-indigo-900 font-bold")
+
+                # Mount and Pool State
+                is_mounted = getattr(bay, "is_mounted", True)
+                if bay.pool:
+                    modal_row("Storage Pool:", bay.pool, col="text-indigo-900 font-bold")
+                elif not is_mounted and bay.is_occupied:
+                    modal_row("Mount State:", "Unmounted (No active pool or filesystem)", col="text-amber-800 font-bold")
+                elif bay.mount_point:
+                    modal_row("Mountpoint:", bay.mount_point, col="text-slate-700")
+
                 modal_row("Current Temperature:", f"{bay.temp}°C" if bay.temp is not None else "—")
                 modal_row("Hardware Address:", bay.address or "Direct Breakout / Onboard")
 
@@ -249,7 +257,7 @@ def render_dashboard_view(
 
                 if matched_d:
                     modal_row("Protocol:", matched_d.get("drive_type", "—"), is_mono=True)
-                    modal_row("SMART Status:", matched_d.get("smart_status", "UNKNOWN"), col="text-green-700" if matched_d.get("smart_status") == "PASSED" else "text-red-700")
+                    modal_row("SMART Status:", matched_d.get("smart_status", "UNKNOWN"), col="text-green-700" if matched_d.get("smart_status") in ("PASSED", "VALID") else "text-red-700")
                     modal_row("TLER / Error Recovery:", matched_d.get("tler_status", "N/A"), is_mono=True)
                     modal_row("Reallocated Sectors (05):", str(matched_d.get("reallocated_sectors", 0)))
                     modal_row("Pending Sectors (197):", str(matched_d.get("current_pending_sectors", 0)))
@@ -265,6 +273,7 @@ def render_dashboard_view(
             {"name": "serial", "label": "Serial Number", "field": "serial", "align": "left"},
             {"name": "model", "label": "Model", "field": "model", "align": "left"},
             {"name": "type", "label": "Proto", "field": "interface_type", "align": "center", "sortable": True},
+            {"name": "mount_state", "label": "Mount / Pool", "field": "mount_display", "align": "left"},
             {"name": "tler", "label": "TLER / Recovery", "field": "tler_status", "align": "center"},
             {"name": "cap", "label": "Capacity", "field": "capacity_human", "align": "right"},
             {"name": "temp", "label": "Temp (°C)", "field": "temperature_c", "align": "center", "sortable": True},
@@ -304,8 +313,21 @@ def render_dashboard_view(
             with chassis_container:
                 ChassisRenderer.render_gui_chassis(chassis_engine.config, on_bay_click=inspect_bay)
 
-            # Table
-            disk_table.rows = [d.model_dump() for d in disks]
+            # Table rows enriched with mount state
+            table_rows = []
+            for d in disks:
+                row_dict = d.model_dump()
+                if d.pool:
+                    row_dict["mount_display"] = f"ZFS: {d.pool}"
+                elif not getattr(d, "is_mounted", True):
+                    row_dict["mount_display"] = "Unmounted"
+                elif d.mount_point:
+                    row_dict["mount_display"] = d.mount_point
+                else:
+                    row_dict["mount_display"] = "No Pool"
+                table_rows.append(row_dict)
+
+            disk_table.rows = table_rows
             disk_table.update()
 
         # Immediate Cold-Boot Render from persistent cache (< 20ms)

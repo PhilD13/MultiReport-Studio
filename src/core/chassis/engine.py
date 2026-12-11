@@ -5,6 +5,7 @@ distinctive in-band Pin 11 activity strobing, and geometric grid transforms.
 Includes multi-path layout loading, transparent legacy migration, atomic file saves,
 real-time hardware WWN power-state auditing for external expansion shelves,
 and support for acknowledged baselines across reallocated, pending, uncorrectable, and UDMA CRC defects.
+Tracks partition mountpoints and filesystem mount states per bay.
 """
 
 import os
@@ -177,7 +178,6 @@ class ChassisEngine:
         """
         Executes a distinctive 'heartbeat' triple-pulse direct I/O read cadence:
         3 rapid 120ms read bursts separated by 80ms pauses, followed by a 700ms dark pause.
-        Unmistakable to human eyes compared to random background ZFS traffic.
         """
         dev_path = f"/dev/{dev_name}"
 
@@ -302,9 +302,9 @@ class ChassisEngine:
         custom_drives: Optional[Dict[str, Any]] = None,
     ):
         """
-        Enriches chassis slots with live disk health, temperature, and pool data.
-        Performs continuous real-time hardware auditing of external expansion shelf power states
-        and computes net defect counts against acknowledged per-drive baseline offsets.
+        Enriches chassis slots with live disk health, temperature, pool, and mountpoint data.
+        Performs continuous real-time hardware auditing of external expansion shelf power states,
+        tracks filesystem mount status, and computes net defect counts against acknowledged per-drive baseline offsets.
         """
         disk_by_serial: Dict[str, DiskTelemetry] = {}
         for d in disks:
@@ -345,10 +345,8 @@ class ChassisEngine:
                 clean_comp_wwn = re.sub(r'^0X', '', comp_wwn)
                 is_online = False
 
-                # 1. Primary check: Is backplane WWN present in sysfs?
                 if comp_wwn and (comp_wwn in active_enclosure_wwns or clean_comp_wwn in active_enclosure_wwns):
                     is_online = True
-                # 2. Secondary check: Are any of this shelf's populated drive serials alive?
                 elif any(s.serial and normalize_serial(s.serial) in disk_by_serial for s in comp.slots):
                     is_online = True
 
@@ -360,6 +358,8 @@ class ChassisEngine:
                         slot.device_path = ""
                         slot.temp = None
                         slot.led_color = "grey"
+                        slot.is_mounted = False
+                        slot.mount_point = ""
                     continue
 
             for slot in comp.slots:
@@ -387,6 +387,10 @@ class ChassisEngine:
                     slot.temp = matched.temperature_c if matched.temperature_c > 0 else None
                     if matched.pool:
                         slot.pool = matched.pool
+
+                    # Populate partition mountpoint and filesystem mount state
+                    slot.is_mounted = getattr(matched, "is_mounted", True)
+                    slot.mount_point = getattr(matched, "mount_point", "")
 
                     slot_grp = slot.topology_group_id or grp_key
                     if slot_grp in self.config.topology_groups:
@@ -450,4 +454,6 @@ class ChassisEngine:
                         slot.temp = None
                         slot.capacity = ""
                         slot.pool = ""
+                        slot.is_mounted = False
+                        slot.mount_point = ""
                     slot.led_color = "grey"

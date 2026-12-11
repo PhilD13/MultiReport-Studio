@@ -1,7 +1,8 @@
 """
 src/core/chassis/renderer.py
 Renders enterprise chassis layouts into inline-styled email tables or locked-geometry UI grids.
-Updated to 210px grid column dimensions for complete address and serial number visibility.
+Features 210px grid column dimensions for complete address and serial number visibility,
+dynamic [UNMOUNTED] visual indicators, and standby shelf lifecycle collapsing.
 """
 
 import sys
@@ -49,7 +50,7 @@ class ChassisRenderer:
 
     @classmethod
     def render_email_table(cls, config: ChassisConfig, high_contrast: bool = False) -> str:
-        """Generates an email-safe table strictly adhering to physical column counts and shelf power states."""
+        """Generates an email-safe table strictly adhering to physical column counts, unmounted states, and shelf power states."""
         max_cols = max((c.cols for c in config.compartments if not (c.is_external and not c.is_powered_on)), default=4)
         rack_tag = f" — {escape(config.rack_location)}" if config.rack_location else ""
         header_title = f"{escape(config.name)}{rack_tag}"
@@ -104,12 +105,26 @@ class ChassisRenderer:
                             led_color = cls.LED_COLORS.get(slot.led_color.lower(), cls.LED_COLORS["green"])
                             temp_str = f"{slot.temp}°C" if slot.temp is not None else "—"
                             dev_str = f"/dev/{slot.device_path.replace('/dev/', '')}" if slot.device_path else ("Offline (Standby)" if slot.serial else "—")
-                            pool_str = slot.pool or ("Offline" if slot.serial and not slot.device_path else "No Pool")
+
+                            # Format pool or mount state
+                            is_mounted = getattr(slot, "is_mounted", True)
+                            if slot.pool:
+                                pool_str = slot.pool
+                            elif not is_mounted:
+                                pool_str = "Unmounted"
+                            elif slot.serial and not slot.device_path:
+                                pool_str = "Offline"
+                            else:
+                                pool_str = "No Pool"
 
                             slot_badge_html = ""
                             if slot.slot_type in cls.SLOT_TYPE_BADGES:
                                 b_text, b_col = cls.SLOT_TYPE_BADGES[slot.slot_type]
                                 slot_badge_html = f'<div style="display: inline-block; background-color: {b_col}; color: #ffffff; font-size: 9px; font-weight: bold; padding: 1px 4px; border-radius: 3px; margin-top: 2px;">{b_text}</div>'
+
+                            unmounted_badge_html = ""
+                            if not is_mounted and slot.is_occupied:
+                                unmounted_badge_html = '<div style="display: inline-block; background-color: #64748b; color: #ffffff; font-size: 8px; font-weight: bold; padding: 1px 4px; border-radius: 3px; margin-top: 2px; margin-left: 2px;">UNMOUNTED</div>'
 
                             html.append(
                                 f'    <td style="border: 1px solid {cls.COLOR_BORDER}; background-color: #ffffff; padding: 6px 8px; vertical-align: top; width: 140px;">'
@@ -121,7 +136,7 @@ class ChassisRenderer:
                                 f'      <div style="color: #64748b; font-size: 10px;">{escape(slot.capacity or "—")}</div>'
                                 f'      <div style="font-weight: bold; color: #0f172a; margin-top: 2px;">{escape(pool_str)}</div>'
                                 f'      <div style="color: #475569; font-size: 10px;">{escape(temp_str)}</div>'
-                                f'      {slot_badge_html}'
+                                f'      <div>{slot_badge_html}{unmounted_badge_html}</div>'
                                 f'    </td>'
                             )
                         else:
@@ -145,7 +160,7 @@ class ChassisRenderer:
         config: ChassisConfig,
         on_bay_click: Optional[Callable[[BaySlot], None]] = None
     ):
-        """Renders the chassis in NiceGUI with strict physical grid geometry (210px) and standby shelf support."""
+        """Renders the chassis in NiceGUI with strict physical grid geometry (210px), [UNMOUNTED] badges, and standby shelf support."""
         from nicegui import ui
 
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
@@ -219,7 +234,16 @@ class ChassisRenderer:
                                     led_col = cls.LED_COLORS.get(slot.led_color.lower(), cls.LED_COLORS["green"])
                                     temp_disp = f"{slot.temp}°C" if slot.temp is not None else "—"
                                     dev_disp = f"/dev/{slot.device_path.replace('/dev/', '')}" if slot.device_path else ("Offline (Standby)" if slot.serial else "—")
-                                    pool_disp = slot.pool or ("Offline" if slot.serial and not slot.device_path else "No Pool")
+
+                                    is_mounted = getattr(slot, "is_mounted", True)
+                                    if slot.pool:
+                                        pool_disp = slot.pool
+                                    elif not is_mounted:
+                                        pool_disp = "Unmounted"
+                                    elif slot.serial and not slot.device_path:
+                                        pool_disp = "Offline"
+                                    else:
+                                        pool_disp = "No Pool"
 
                                     card_cls = "w-[210px] p-2 bg-slate-50 border border-slate-200 rounded shadow-xs hover:border-blue-500 cursor-pointer transition-all"
                                     with ui.card().classes(card_cls) as bay_card:
@@ -228,7 +252,10 @@ class ChassisRenderer:
 
                                         with ui.row().classes("justify-between items-center w-full text-xs border-b border-slate-200 pb-1"):
                                             ui.label(slot.slot_id).classes("font-bold text-slate-700")
-                                            ui.html(f'<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:{led_col};"></span>')
+                                            with ui.row().classes("items-center gap-1"):
+                                                if not is_mounted and slot.is_occupied:
+                                                    ui.badge("UNMOUNTED", color="slate").props("text-color=white text-[8px] px-1")
+                                                ui.html(f'<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:{led_col};"></span>')
 
                                         with ui.row().classes("justify-between items-center w-full mt-1"):
                                             ui.label(dev_disp).classes("font-mono font-bold text-blue-700 text-xs truncate")
