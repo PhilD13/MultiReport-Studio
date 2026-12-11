@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 deploy.py
-Pre-flight launcher, service orchestrator, and test runner for MultiReport Studio.
+Pre-flight launcher, service orchestrator, distro-aware installer, and test runner for MultiReport Studio.
 Supports smart build detection (SHA-256 dependency hashing), automated root escalation,
+native distro-specific Docker installation (preventing get.docker.com repository corruption),
 permission self-healing, hands-off launch by default, dedicated management menu ('./deploy.sh menu'),
 and direct CLI subcommands ('test', 'restart', 'build', 'logs', 'down', 'status', 'open').
 
@@ -10,7 +11,7 @@ Usage:
     ./deploy.sh              # Default: smart hands-off launch (builds only if needed)
     ./deploy.sh menu         # Interactive management dashboard
     ./deploy.sh test         # Runs automated unit tests inside container
-    ./deploy.sh restart      # Recreates/restarts container to reload live mounts
+    ./deploy.sh restart      # Recreates container to reload live mounts
     ./deploy.sh build        # Forces a clean image rebuild (--build)
     ./deploy.sh logs         # Follows live container logs (-f)
     ./deploy.sh down         # Stops the container stack
@@ -91,8 +92,169 @@ def detect_service_name() -> str:
 SERVICE_NAME = detect_service_name()
 
 
+def detect_os_distribution() -> dict:
+    """Parses /etc/os-release to identify host Linux distribution and packaging family."""
+    info = {"id": "generic", "id_like": "", "name": "Linux", "pretty_name": "Generic Linux", "family": "generic"}
+    for p in (Path("/etc/host-os-release"), Path("/etc/os-release"), Path("/usr/lib/os-release")):
+        if p.exists():
+            try:
+                content = p.read_text(encoding="utf-8", errors="replace")
+                for line in content.splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        clean_v = v.strip().strip('"').strip("'")
+                        if k == "ID":
+                            info["id"] = clean_v.lower()
+                        elif k == "ID_LIKE":
+                            info["id_like"] = clean_v.lower()
+                        elif k == "NAME":
+                            info["name"] = clean_v
+                        elif k == "PRETTY_NAME":
+                            info["pretty_name"] = clean_v
+                break
+            except Exception:
+                pass
+
+    dist_id = info["id"]
+    id_like = info["id_like"]
+
+    if dist_id in ("pop", "ubuntu", "linuxmint", "mint", "zorin", "elementary") or "ubuntu" in id_like:
+        info["family"] = "ubuntu"
+    elif dist_id in ("debian", "raspbian") or "debian" in id_like:
+        info["family"] = "debian"
+    elif dist_id in ("fedora", "rhel", "centos", "rocky", "almalinux") or "fedora" in id_like or "rhel" in id_like:
+        info["family"] = "fedora"
+    elif dist_id in ("arch", "manjaro", "endeavouros") or "arch" in id_like:
+        info["family"] = "arch"
+    elif dist_id in ("suse", "opensuse", "opensuse-leap", "opensuse-tumbleweed") or "suse" in id_like:
+        info["family"] = "suse"
+
+    return info
+
+
+DISTRO_INSTALL_RECIPES = {
+    "ubuntu": {
+        "label": "Ubuntu / Pop!_OS / Linux Mint (APT Native)",
+        "commands": [
+            ["apt-get", "update"],
+            ["apt-get", "install", "-y", "docker.io", "docker-compose-v2"],
+            ["systemctl", "enable", "--now", "docker"],
+        ],
+        "shell_command": "sudo apt update && sudo apt install -y docker.io docker-compose-v2 && sudo systemctl enable --now docker",
+    },
+    "debian": {
+        "label": "Debian GNU/Linux (APT Native)",
+        "commands": [
+            ["apt-get", "update"],
+            ["apt-get", "install", "-y", "docker.io", "docker-compose-plugin"],
+            ["systemctl", "enable", "--now", "docker"],
+        ],
+        "shell_command": "sudo apt update && sudo apt install -y docker.io docker-compose-plugin && sudo systemctl enable --now docker",
+    },
+    "fedora": {
+        "label": "Fedora / RHEL / Rocky / AlmaLinux (DNF Native)",
+        "commands": [
+            ["dnf", "install", "-y", "moby-engine", "docker-compose"],
+            ["systemctl", "enable", "--now", "docker"],
+        ],
+        "shell_command": "sudo dnf install -y moby-engine docker-compose && sudo systemctl enable --now docker",
+    },
+    "arch": {
+        "label": "Arch Linux / Manjaro (Pacman)",
+        "commands": [
+            ["pacman", "-Sy", "--noconfirm", "docker", "docker-compose"],
+            ["systemctl", "enable", "--now", "docker"],
+        ],
+        "shell_command": "sudo pacman -Sy --noconfirm docker docker-compose && sudo systemctl enable --now docker",
+    },
+    "suse": {
+        "label": "openSUSE / SLES (Zypper)",
+        "commands": [
+            ["zypper", "install", "-y", "docker", "docker-compose"],
+            ["systemctl", "enable", "--now", "docker"],
+        ],
+        "shell_command": "sudo zypper install -y docker docker-compose && sudo systemctl enable --now docker",
+    },
+}
+
+
+def prompt_install_docker(distro: dict) -> None:
+    """Interactively installs or displays verified distro-native Docker packages."""
+    family = distro.get("family", "generic")
+    pretty = distro.get("pretty_name", "Linux")
+    recipe = DISTRO_INSTALL_RECIPES.get(family)
+
+    print("\n" + "=" * 68)
+    print("  [ERROR] Docker and/or Docker Compose was not found on this system.")
+    print("  MultiReport Studio requires Docker & Docker Compose to run.")
+    print("=" * 68)
+    print(f"  Detected Platform: \033[1;36m{pretty}\033[0m")
+
+    # TrueNAS SCALE detection
+    if Path("/etc/version").exists() or "truenas" in pretty.lower():
+        print("\n  TrueNAS SCALE Notice:")
+        print("  - Docker & Docker Compose are included natively in TrueNAS SCALE 24.10+ (Electric Eel).")
+        print("  - If running on TrueNAS SCALE, verify systemd service: 'systemctl status docker'\n")
+        sys.exit(1)
+
+    if not recipe:
+        print("\n  Manual Installation Required:")
+        print("  Install 'docker' and 'docker-compose' using your distribution package manager.\n")
+        sys.exit(1)
+
+    print(f"  Native Package Recommendation: {recipe['label']}")
+    print(f"  Command: \033[1;32m{recipe['shell_command']}\033[0m")
+    print("=" * 68)
+
+    # If running non-interactively, print commands and exit
+    if not sys.stdin.isatty():
+        sys.exit(1)
+
+    print("\nOptions:")
+    print(f"  [1] Auto-install native packages now ({recipe['label']})")
+    print("  [2] Select a different distribution")
+    print("  [q] Quit and install manually")
+
+    choice = input("\nSelect an option [1, 2, q]: ").strip().lower()
+
+    target_recipe = None
+    if choice == "1":
+        target_recipe = recipe
+    elif choice == "2":
+        print("\nSupported Distribution Families:")
+        keys = list(DISTRO_INSTALL_RECIPES.keys())
+        for i, k in enumerate(keys, 1):
+            print(f"  [{i}] {DISTRO_INSTALL_RECIPES[k]['label']}")
+        sel = input("Select distribution number [1-5]: ").strip()
+        if sel.isdigit() and 1 <= int(sel) <= len(keys):
+            target_recipe = DISTRO_INSTALL_RECIPES[keys[int(sel) - 1]]
+        else:
+            print("[!] Invalid selection. Exiting.")
+            sys.exit(1)
+    else:
+        print("\nPlease run the recommended command above, then re-run ./deploy.sh\n")
+        sys.exit(1)
+
+    print(f"\n[*] Executing native installation for {target_recipe['label']}...")
+    for cmd in target_recipe["commands"]:
+        print(f"  -> Running: {' '.join(cmd)}")
+        ret = subprocess.call(cmd)
+        if ret != 0:
+            print(f"\n[ERROR] Command failed with code {ret}. Please complete installation manually.")
+            sys.exit(ret)
+
+    print("\n[✓] Docker and Docker Compose successfully installed!\n")
+
+
 def check_docker() -> None:
     """Verifies Docker CLI, Compose plugin, and active Docker daemon."""
+    docker_bin = shutil.which("docker")
+    distro = detect_os_distribution()
+
+    if not docker_bin:
+        prompt_install_docker(distro)
+
+    # Check for docker compose plugin
     try:
         subprocess.run(
             ["docker", "compose", "version"],
@@ -100,17 +262,11 @@ def check_docker() -> None:
             stderr=subprocess.DEVNULL,
             check=True,
         )
-    except FileNotFoundError:
-        print("\n[ERROR] 'docker' command was not found on this system.")
-        print("  - If running on TrueNAS, ensure you are on TrueNAS SCALE 24.10+ or newer.")
-        print("  - If running on generic Linux (Debian/Ubuntu/Fedora), install Docker via:")
-        print("    curl -fsSL https://get.docker.com | sh\n")
-        sys.exit(1)
-    except subprocess.CalledProcessError:
-        print("\n[ERROR] 'docker compose' plugin is unavailable.")
-        print("  Please verify Docker Compose is installed and functional.\n")
-        sys.exit(1)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        print("\n[ERROR] 'docker compose' (v2 plugin) was not found.")
+        prompt_install_docker(distro)
 
+    # Verify Docker daemon is running; attempt start if stopped
     try:
         subprocess.run(
             ["docker", "info"],
@@ -119,9 +275,20 @@ def check_docker() -> None:
             check=True,
         )
     except subprocess.CalledProcessError:
-        print("\n[ERROR] Docker daemon is not running or current user lacks docker group permissions.")
-        print("  Try executing with 'sudo ./deploy.sh' or check systemctl status docker.\n")
-        sys.exit(1)
+        if shutil.which("systemctl"):
+            print("[*] Docker daemon is stopped. Attempting 'systemctl start docker'...")
+            subprocess.run(["systemctl", "start", "docker"], check=False)
+
+        try:
+            subprocess.run(
+                ["docker", "info"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+        except subprocess.CalledProcessError:
+            print("\n[ERROR] Docker daemon is not active. Please start it via: sudo systemctl start docker\n")
+            sys.exit(1)
 
 
 def calculate_dependency_hash() -> str:
