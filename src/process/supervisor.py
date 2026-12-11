@@ -2,8 +2,9 @@
 src/process/supervisor.py
 Manages background process execution, persistent diagnostic burn-ins,
 PID tracking, process group termination, and live log streaming.
-Handles both \r (carriage return) and \n (newline) delimiters so progress counters
-(such as badblocks percentages and dd passes) stream to the UI in real time.
+Handles ASCII backspaces (\\x08 / \\b), carriage returns (\\r), and newlines (\\n)
+to maintain an in-place active terminal line (e.g. badblocks progress) alongside
+permanent milestone logs and session files.
 """
 
 import os
@@ -41,31 +42,37 @@ class TaskSupervisor:
         self.start_time: Optional[datetime] = None
         self.exit_code: Optional[int] = None
         self.current_progress: str = ""
+        self.active_line: str = ""
+        self._last_milestone_pct: float = -1.0
         self.log_file_path: Path = PERSISTENT_LOG_PATH
         self.log_buffer: deque = deque(maxlen=max_buffer_lines)
         self._log_listeners: List[Callable[[str], None]] = []
 
-    def register_listener(self, callback: Callable[[str], None]):
+    def register_listener(self, callback: Callable[[str], None]) -> None:
         if callback not in self._log_listeners:
             self._log_listeners.append(callback)
 
-    def unregister_listener(self, callback: Callable[[str], None]):
+    def unregister_listener(self, callback: Callable[[str], None]) -> None:
         if callback in self._log_listeners:
             self._log_listeners.remove(callback)
 
-    def _emit_line(self, line: str):
+    def _emit_line(self, line: str) -> None:
         clean_line = line.rstrip("\r\n").strip()
         if not clean_line:
             return
 
         # Parse live progress indicators (badblocks percentage or dd passes)
-        m_pct = re.search(r'([0-9\.]+)%\s*done', clean_line)
-        if m_pct:
-            self.current_progress = f"{m_pct.group(1)}%"
-        elif "Pass" in clean_line and "/" in clean_line:
-            m_pass = re.search(r'\[(Pass\s*\d+/\d+)\]', clean_line)
-            if m_pass:
-                self.current_progress = m_pass.group(1)
+        m_bb = re.search(r'([0-9\.]+% done[^\r\n\x08]*)', clean_line)
+        if m_bb:
+            self.current_progress = m_bb.group(1).strip()
+        else:
+            m_pct = re.search(r'([0-9\.]+)%\s*done', clean_line)
+            if m_pct:
+                self.current_progress = f"{m_pct.group(1)}%"
+            elif "Pass" in clean_line and "/" in clean_line:
+                m_pass = re.search(r'\[(Pass\s*\d+/\d+)\]', clean_line)
+                if m_pass:
+                    self.current_progress = m_pass.group(1)
 
         self.log_buffer.append(clean_line)
         for listener in list(self._log_listeners):
@@ -73,6 +80,37 @@ class TaskSupervisor:
                 listener(clean_line)
             except Exception as e:
                 logger.debug(f"Error dispatching log line to listener: {e}")
+
+    def _handle_in_place_update(self, current_str: str, disk_log) -> None:
+        """Processes in-place status lines from badblocks or dd."""
+        clean = current_str.strip()
+        if not clean:
+            return
+
+        self.active_line = clean
+
+        # Extract percentage, elapsed time, and error counters
+        m_bb = re.search(r'([0-9\.]+% done[^\r\n\x08]*)', clean)
+        if m_bb:
+            self.current_progress = m_bb.group(1).strip()
+        else:
+            m_pct = re.search(r'([0-9\.]+)%\s*done', clean)
+            if m_pct:
+                self.current_progress = f"{m_pct.group(1)}%"
+
+        # Milestone Logging: Log whole percentages (e.g. 1.00%, 2.00%) to permanent history
+        m_pct = re.search(r'([0-9\.]+)%\s*done', clean)
+        if m_pct:
+            try:
+                pct_val = float(m_pct.group(1))
+                if int(pct_val) > self._last_milestone_pct:
+                    self._last_milestone_pct = int(pct_val)
+                    milestone_msg = f"[*] Progress: {clean}"
+                    disk_log.write(milestone_msg + "\n")
+                    disk_log.flush()
+                    self._emit_line(milestone_msg)
+            except ValueError:
+                pass
 
     async def run_task(
         self,
@@ -92,12 +130,14 @@ class TaskSupervisor:
         self.start_time = datetime.now()
         self.exit_code = None
         self.current_progress = "0%"
+        self.active_line = ""
+        self._last_milestone_pct = -1.0
 
         # Initialize persistent disk log file
         try:
             self.log_file_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.log_file_path, "w", encoding="utf-8") as f:
-                f.write(f"=== Multi-Report Diagnostic Log: {task_name} ===\n")
+                f.write(f"=== MultiReport Diagnostic Log: {task_name} ===\n")
                 f.write(f"Started: {self.start_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
                 f.write(f"Command: {' '.join(cmd)}\n")
                 f.write("=" * 60 + "\n\n")
@@ -123,7 +163,7 @@ class TaskSupervisor:
         cmd: List[str],
         env: Optional[Dict[str, str]],
         cwd: Optional[str],
-    ):
+    ) -> None:
         full_env = os.environ.copy()
         if env:
             full_env.update(env)
@@ -131,7 +171,6 @@ class TaskSupervisor:
         full_env["PYTHONUNBUFFERED"] = "1"
 
         try:
-            # Launch in its own process session group (setsid) so killpg kills all children
             self.process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -143,37 +182,42 @@ class TaskSupervisor:
             self.pid = self.process.pid
             logger.info(f"Started task '{self.active_task_name}' (PID: {self.pid})")
 
-            # Stream output reading on both \r (carriage return) and \n (newline) delimiters
-            line_accumulator = ""
+            char_buffer: List[str] = []
             with open(self.log_file_path, "a", encoding="utf-8", errors="replace") as disk_log:
                 while True:
-                    # Read small chunks to catch carriage-return progress pulses immediately
-                    chunk = await self.process.stdout.read(128)
+                    chunk = await self.process.stdout.read(64)
                     if not chunk:
-                        if line_accumulator:
-                            disk_log.write(line_accumulator + "\n")
+                        remaining = "".join(char_buffer).strip()
+                        if remaining:
+                            disk_log.write(remaining + "\n")
                             disk_log.flush()
-                            self._emit_line(line_accumulator)
+                            self._emit_line(remaining)
                         break
 
                     decoded = chunk.decode("utf-8", errors="replace")
-                    line_accumulator += decoded
-
-                    while "\n" in line_accumulator or "\r" in line_accumulator:
-                        idx_n = line_accumulator.find("\n")
-                        idx_r = line_accumulator.find("\r")
-                        if idx_n != -1 and idx_r != -1:
-                            idx = min(idx_n, idx_r)
+                    for char in decoded:
+                        if char == "\n":
+                            line = "".join(char_buffer).strip()
+                            char_buffer = []
+                            self.active_line = ""
+                            if line:
+                                disk_log.write(line + "\n")
+                                disk_log.flush()
+                                self._emit_line(line)
+                        elif char == "\r":
+                            line = "".join(char_buffer)
+                            char_buffer = []
+                            if line.strip():
+                                self._handle_in_place_update(line, disk_log)
+                        elif char in ("\x08", "\b"):
+                            if char_buffer:
+                                char_buffer.pop()
                         else:
-                            idx = idx_n if idx_n != -1 else idx_r
-
-                        segment = line_accumulator[:idx]
-                        line_accumulator = line_accumulator[idx + 1:]
-
-                        if segment.strip():
-                            disk_log.write(segment + "\n")
-                            disk_log.flush()
-                            self._emit_line(segment)
+                            char_buffer.append(char)
+                            current_line = "".join(char_buffer)
+                            # Update live active prompt line when progress keywords appear
+                            if any(k in current_line for k in ("% done", "Checking for bad blocks", "Pass")):
+                                self._handle_in_place_update(current_line, disk_log)
 
             await self.process.wait()
             self.exit_code = self.process.returncode
@@ -191,21 +235,26 @@ class TaskSupervisor:
         finally:
             self._finish_task()
 
-    async def _run_simulated_task(self, task_name: str):
+    async def _run_simulated_task(self, task_name: str) -> None:
         steps = [
             f"[INFO] Initializing {task_name} in SIMULATOR MODE...",
             "[INFO] Querying simulated block devices and pool health...",
-            "[Pass 1/3] Direct read at LBA 142857216... SUCCESS (Read OK)",
-            "[Pass 2/3] Direct read at LBA 142857216... SUCCESS (Read OK)",
-            "[Pass 3/3] Direct read at LBA 142857216... SUCCESS (Read OK)",
+            "Checking for bad blocks (read-only test):  10.00% done, 0:01 elapsed. (0/0/0 errors)",
+            "Checking for bad blocks (read-only test):  50.00% done, 0:03 elapsed. (0/0/0 errors)",
+            "Checking for bad blocks (read-only test): 100.00% done, 0:05 elapsed. (0/0/0 errors)",
             "[SUCCESS] Task execution completed with code 0",
         ]
         try:
             for step in steps:
                 if self.state == TaskState.ABORTED:
                     break
-                self._emit_line(step)
-                await asyncio.sleep(0.8)
+                if "% done" in step:
+                    self.active_line = step
+                    self.current_progress = step.split(":", 1)[1].strip()
+                else:
+                    self.active_line = ""
+                    self._emit_line(step)
+                await asyncio.sleep(1.0)
 
             if self.state != TaskState.ABORTED:
                 self.state = TaskState.COMPLETED
@@ -216,9 +265,10 @@ class TaskSupervisor:
         finally:
             self._finish_task()
 
-    def _finish_task(self):
+    def _finish_task(self) -> None:
         end_time = datetime.now()
         duration = (end_time - (self.start_time or end_time)).total_seconds()
+        self.active_line = ""
         self._emit_line("============================================================")
         self._emit_line(
             f"[*] Task Ended: {self.active_task_name} | State: {self.state} | "
@@ -228,15 +278,15 @@ class TaskSupervisor:
         self.process = None
         self.pid = None
 
-    async def abort_task(self):
-        """Cleanly aborts the running process group and kills any background children."""
+    async def abort_task(self) -> None:
+        """Cleanly aborts the running process group and terminates children."""
         if self.state != TaskState.RUNNING:
             return
 
         self._emit_line("[!] ABORT SIGNAL RECEIVED: Terminating process tree...")
         self.state = TaskState.ABORTED
+        self.active_line = ""
 
-        # Kill entire process group if PID exists
         if self.pid:
             try:
                 pgid = os.getpgid(self.pid)
@@ -261,28 +311,6 @@ class TaskSupervisor:
                 logger.debug(f"Process cleanup notice: {e}")
 
         self._finish_task()
-
-    def _generate_mock_report_file(self) -> Path:
-        """Generates a demo storage report in /reports for simulator mode preview."""
-        reports_dir = Path("/reports")
-        if not reports_dir.exists() or not os.access(reports_dir, os.W_OK):
-            reports_dir = Path("./reports")
-        reports_dir.mkdir(parents=True, exist_ok=True)
-
-        demo_file = reports_dir / f"multi_report_demo_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html"
-        demo_html = """<!DOCTYPE html>
-<html>
-<head><title>Multi-Report Demo</title></head>
-<body style="font-family: sans-serif; background: #f8fafc; padding: 20px;">
-  <div style="max-width: 800px; margin: 0 auto; background: white; padding: 20px; border-radius: 8px; border: 1px solid #cbd5e1;">
-    <h2 style="color: #0284c7;">Multi-Report Storage Manager - Demo Report</h2>
-    <p>This is a simulated storage status report generated in Simulator Mode.</p>
-    <p>All pools, S.M.A.R.T. metrics, and physical backplanes are healthy.</p>
-  </div>
-</body>
-</html>"""
-        demo_file.write_text(demo_html, encoding="utf-8")
-        return demo_file
 
 
 supervisor = TaskSupervisor()

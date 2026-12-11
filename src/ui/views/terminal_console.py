@@ -1,6 +1,7 @@
 """
 src/ui/views/terminal_console.py
 Task execution console and live streaming logs view.
+Features an integrated terminal card with scrollable history and live in-place active line.
 """
 
 from nicegui import ui
@@ -59,9 +60,17 @@ def render_terminal_view(config_mgr: ConfigManager, hal: StorageHardwareBackend)
 
                 ui.button("Clear Log", icon="delete_sweep", on_click=lambda: log_view.clear()).props("flat")
 
-        log_view = ui.log(max_lines=2000).classes(
-            "w-full h-[550px] bg-slate-950 text-emerald-400 font-mono text-xs p-4 rounded-lg shadow-inner border border-slate-800"
-        )
+        # Integrated Terminal Card with History and Live Prompt Line
+        with ui.card().classes("w-full bg-slate-950 p-4 rounded-lg shadow-inner border border-slate-800"):
+            log_view = ui.log(max_lines=2000).classes(
+                "w-full h-[480px] bg-transparent text-emerald-400 font-mono text-xs p-0 border-none"
+            )
+
+            # Live In-Place Active Line Prompt
+            with ui.row().classes("w-full items-center gap-2 text-emerald-300 font-mono text-xs border-t border-slate-800/80 pt-2 mt-2"):
+                active_icon = ui.icon("terminal", size="1rem").classes("text-emerald-500")
+                terminal_active_line = ui.label("Ready").classes("font-mono text-xs truncate flex-1")
+
         supervisor.register_listener(log_view.push)
 
         for line in supervisor.log_buffer:
@@ -73,5 +82,15 @@ def render_terminal_view(config_mgr: ConfigManager, hal: StorageHardwareBackend)
             is_running = state == TaskState.RUNNING
             btn_native.set_enabled(not is_running)
             btn_abort.set_enabled(is_running)
+
+            if is_running:
+                active_icon.classes(add="animate-pulse")
+                if supervisor.active_line:
+                    terminal_active_line.set_text(supervisor.active_line)
+                else:
+                    terminal_active_line.set_text("Executing...")
+            else:
+                active_icon.classes(remove="animate-pulse")
+                terminal_active_line.set_text("Idle")
 
         ui.timer(0.5, update_ui_state)
