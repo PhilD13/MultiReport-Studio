@@ -1,11 +1,11 @@
-"""
+""""
 src/ui/views/case_builder.py
 Interactive Chassis & Drive Bay Layout Builder (Layer 4 UI).
 Consumes HardwareScanner, TopologyMapper, HardwareActuator, and StateCacheManager.
 Features 210px grid cards, non-blocking asynchronous hardware scans,
 illuminated amber/orange calibration lightbulbs with live countdown labels,
 interactive auto-discovery preset selector, guided custom layout creation from discovered hardware,
-enhanced compartment builder, and pre-stamped canonical address binding.
+custom user preset deletion, discard/revert controls, and [UNMOUNTED] badge indicators.
 Preloads persistent cache from /config/user/cache/ for instant cold-boot rendering (< 30ms).
 """
 
@@ -229,6 +229,20 @@ def render_case_builder_view(
                     ui.button("Save as New Preset", icon="bookmark_add", on_click=lambda: save_preset_dialog.open()).props("dense flat color=purple-8 text-xs")
                     ui.button("Add Compartment", icon="add_box", on_click=lambda: add_comp_dialog.open()).props("dense flat color=secondary text-xs")
 
+                    # Discard / Revert Edits Button
+                    def discard_layout_changes():
+                        chassis_engine.reload_config()
+                        disks = cached_telemetry["disks"]
+                        pools = cached_telemetry["pools"]
+                        chassis_engine.enrich_with_telemetry(disks, pools)
+                        render_calibration_cluster.refresh()
+                        render_editor.refresh()
+                        ui.notify("Discarded unsaved changes and reloaded layout from disk.", type="info")
+
+                    ui.button("Discard Changes", icon="undo", on_click=discard_layout_changes).props("dense flat color=slate text-xs").tooltip(
+                        "Revert any unsaved compartment or bay edits back to the last saved configuration"
+                    )
+
                     def save_layout():
                         ok = chassis_engine.save_config()
                         if ok:
@@ -238,7 +252,7 @@ def render_case_builder_view(
                         render_calibration_cluster.refresh()
                         render_editor.refresh()
 
-                    ui.button("Save Chassis Layout", icon="save", on_click=save_layout).props("color=primary dense")
+                    ui.button("Save Chassis Layout", icon="save", on_click=save_layout).props("color=primary dense text-xs")
 
         # =========================================================
         # 2. CONTROLLER TOPOLOGY & UNMAPPED SHELF ASSISTANT
@@ -408,7 +422,7 @@ def render_case_builder_view(
                                         ui.label(ctrl.name).classes("font-bold text-xs text-slate-800")
                                         ui.badge(stat_badge, color=badge_col).props("text-color=white text-[10px]")
 
-                                    enc_str = ", ".join(f"Enc {e}" for e in sorted(ctrl.enclosure_ids)) if ctrl.enclosure_ids else "Direct Breakout"
+                                    enc_str = ", ".join(f"Enc {e}" for e in sorted(ctrl.enclosure_ids)) if ctrl.enclosure_ids else "Direct Breakout / Onboard"
                                     ui.label(f"Channels: {enc_str}").classes("text-[10px] text-slate-500 font-mono mt-1")
 
                 if unmapped_shelves_state:
@@ -683,7 +697,7 @@ def render_case_builder_view(
                 ).classes("w-64").props("dense outlined")
 
                 with ui.row().classes("items-center gap-2 ml-auto flex-wrap"):
-                    vendor_select = ui.select(options=vendor_options, value="All Vendors", label="Vendor Catalog").classes("w-44").props("dense outlined")
+                    vendor_select = ui.select(options=vendor_options, value="All Vendors", label="Vendor Catalog").classes("w-44").props("dense outlined text-xs")
 
                     def get_available_models(v_filter: str) -> Dict[str, str]:
                         presets = ChassisCatalog.get_presets_by_vendor(v_filter)
@@ -691,15 +705,10 @@ def render_case_builder_view(
 
                     model_options = get_available_models(vendor_select.value)
                     initial_model = list(model_options.keys())[0] if model_options else ""
-                    model_select = ui.select(options=model_options, value=initial_model, label="Chassis Model Preset").classes("w-80").props("dense outlined")
+                    model_select = ui.select(options=model_options, value=initial_model, label="Chassis Model Preset").classes("w-80").props("dense outlined text-xs")
 
-                    def on_vendor_changed(v_val):
-                        new_models = get_available_models(v_val)
-                        model_select.options = new_models
-                        model_select.value = list(new_models.keys())[0] if new_models else ""
-                        model_select.update()
-
-                    vendor_select.on_value_change(lambda e: on_vendor_changed(e.value))
+                    # Reactive Action Buttons (Apply Preset & Delete Custom Preset)
+                    preset_actions_container = ui.row().classes("items-center gap-2")
 
                     def apply_catalog_preset():
                         if not model_select.value:
@@ -715,7 +724,66 @@ def render_case_builder_view(
                             render_calibration_cluster.refresh()
                             render_editor.refresh()
 
-                    ui.button("Apply Preset", icon="view_quilt", on_click=apply_catalog_preset).props("dense flat color=secondary")
+                    delete_target_id = {"id": ""}
+
+                    @ui.refreshable
+                    def render_preset_actions():
+                        preset_actions_container.clear()
+                        current_id = model_select.value
+                        target_preset = ChassisCatalog.get_preset_by_id(current_id) if current_id else None
+                        is_custom = target_preset and getattr(target_preset, "is_custom", False)
+
+                        with preset_actions_container:
+                            ui.button("Apply Preset", icon="view_quilt", on_click=apply_catalog_preset).props("dense flat color=secondary text-xs")
+
+                            if is_custom:
+                                def confirm_delete_preset(pid=current_id, pname=target_preset.model_name):
+                                    delete_preset_dialog_title.set_text(f"Delete Custom Preset: '{pname}'?")
+                                    delete_target_id["id"] = pid
+                                    delete_preset_confirm_dialog.open()
+
+                                ui.button("Delete Preset", icon="delete_forever", on_click=confirm_delete_preset).props(
+                                    "dense flat color=red text-xs"
+                                ).tooltip(f"Permanently delete custom preset '{target_preset.model_name}'")
+
+                    render_preset_actions()
+
+                    def on_vendor_changed(v_val):
+                        new_models = get_available_models(v_val)
+                        model_select.options = new_models
+                        model_select.value = list(new_models.keys())[0] if new_models else ""
+                        model_select.update()
+                        render_preset_actions.refresh()
+
+                    vendor_select.on_value_change(lambda e: on_vendor_changed(e.value))
+                    model_select.on_value_change(lambda _: render_preset_actions.refresh())
+
+        # Modal for Confirming Custom Preset Deletion
+        with ui.dialog() as delete_preset_confirm_dialog, ui.card().classes("w-[500px] p-6 gap-3 border-2 border-red-500 shadow-2xl"):
+            with ui.row().classes("items-center gap-2 text-red-700"):
+                ui.icon("warning", size="1.8rem")
+                delete_preset_dialog_title = ui.label("Delete Custom Preset?").classes("text-base font-bold")
+            ui.label("This will permanently delete this custom layout from /config/user/presets/. This action cannot be undone.").classes("text-xs text-slate-700")
+
+            with ui.row().classes("justify-end w-full gap-2 mt-2"):
+                ui.button("Cancel", on_click=delete_preset_confirm_dialog.close).props("flat dense text-xs")
+
+                def do_delete_preset():
+                    pid = delete_target_id["id"]
+                    if not pid:
+                        return
+                    ok, msg = ChassisCatalog.delete_user_preset(pid)
+                    delete_preset_confirm_dialog.close()
+                    if ok:
+                        ui.notify(msg, type="positive")
+                        new_vendors = ["All Vendors"] + ChassisCatalog.get_vendors()
+                        vendor_select.options = new_vendors
+                        vendor_select.value = "All Vendors"
+                        on_vendor_changed("All Vendors")
+                    else:
+                        ui.notify(msg, type="negative")
+
+                ui.button("Delete Permanently", color="red", on_click=do_delete_preset).props("dense text-xs")
 
         # =========================================================
         # 6. ENHANCED AUTO-DISCOVERY MODAL (PRESET DROPDOWN + WIZARD)
@@ -739,7 +807,6 @@ def render_case_builder_view(
                 discovery_modal_body.clear()
                 snapshot: Optional[HardwareTopologySnapshot] = snapshot_state["snapshot"]
 
-                # Build dictionary of all available presets (custom user presets at top)
                 all_catalog_presets = ChassisCatalog.list_presets()
                 preset_options: Dict[str, str] = {}
 
@@ -830,7 +897,6 @@ def render_case_builder_view(
                                 target_cfg.name = chassis_engine.config.name or target_cfg.name
                                 target_cfg.rack_location = chassis_engine.config.rack_location
 
-                                # Populate with snapshot drives
                                 if snapshot_state["snapshot"]:
                                     disks = cached_telemetry["disks"]
                                     TopologyMapper.populate_chassis_from_snapshot(target_cfg, snapshot_state["snapshot"], disks)
@@ -961,7 +1027,7 @@ def render_case_builder_view(
                         custom_chassis = ChassisConfig(
                             id=f"custom_{uuid.uuid4().hex[:6]}",
                             name=wiz_model_inp.value.strip() or "Custom Storage Chassis",
-                            vendor="Custom",
+                            vendor="Custom User Presets",
                             model_name=wiz_model_inp.value.strip() or "Custom Layout",
                             form_factor="Custom",
                             description=f"Tailored layout with {len(slots)} slots and pre-stamped hardware addresses.",
@@ -969,7 +1035,6 @@ def render_case_builder_view(
                             is_custom=True,
                         )
 
-                        # Save as user preset permanently so future auto-detects recognize it
                         ChassisCatalog.save_user_preset(
                             config=custom_chassis,
                             preset_id=custom_chassis.id,
@@ -1147,13 +1212,13 @@ def render_case_builder_view(
                     ui.label("Save Current Layout as Preset").classes("text-lg font-bold text-slate-800")
                 ui.button(icon="close", on_click=save_preset_dialog.close).props("flat dense round")
 
-            preset_vendor_inp = ui.input(label="Vendor / Category", value="Custom User Presets").classes("w-full").props("dense outlined")
-            preset_model_inp = ui.input(label="Chassis Model Name", placeholder="e.g. ThinkPad Laptop P73").classes("w-full").props("dense outlined")
-            preset_ff_inp = ui.select(options=["Laptop / Desktop", "1U", "2U", "3U", "4U", "JBOD Shelf", "Custom"], value="Laptop / Desktop", label="Form Factor").classes("w-full").props("dense outlined")
-            preset_id_inp = ui.input(label="Preset Identifier (Slug)", placeholder="e.g. thinkpad_p73_2nvme").classes("w-full").props("dense outlined")
+            preset_vendor_inp = ui.input(label="Vendor / Category", value="Custom User Presets").classes("w-full").props("dense outlined text-xs")
+            preset_model_inp = ui.input(label="Chassis Model Name", placeholder="e.g. ThinkPad Laptop P73").classes("w-full").props("dense outlined text-xs")
+            preset_ff_inp = ui.select(options=["Laptop / Desktop", "1U", "2U", "3U", "4U", "JBOD Shelf", "Custom"], value="Laptop / Desktop", label="Form Factor").classes("w-full").props("dense outlined text-xs")
+            preset_id_inp = ui.input(label="Preset Identifier (Slug)", placeholder="e.g. thinkpad_p73_2nvme").classes("w-full").props("dense outlined text-xs")
 
             with ui.row().classes("justify-end w-full gap-2 mt-2"):
-                ui.button("Cancel", on_click=save_preset_dialog.close).props("flat dense")
+                ui.button("Cancel", on_click=save_preset_dialog.close).props("flat dense text-xs")
 
                 def do_save_preset():
                     if not preset_model_inp.value.strip():
@@ -1173,7 +1238,7 @@ def render_case_builder_view(
                     else:
                         ui.notify(msg, type="negative")
 
-                ui.button("Save Preset", icon="save", on_click=do_save_preset).props("dense color=purple-8")
+                ui.button("Save Preset", icon="save", on_click=do_save_preset).props("dense color=purple-8 text-xs")
 
         # Enhanced Add Chassis Compartment Modal
         with ui.dialog() as add_comp_dialog, ui.card().classes("w-[560px] max-w-full p-6 gap-3 border border-slate-300 shadow-2xl"):
@@ -1183,10 +1248,10 @@ def render_case_builder_view(
                     ui.label("Add Chassis Compartment").classes("text-lg font-bold text-slate-800")
                 ui.button(icon="close", on_click=add_comp_dialog.close).props("flat dense round")
 
-            c_name_inp = ui.input(label="Compartment Name", value="Front Bays").classes("w-full").props("dense outlined")
+            c_name_inp = ui.input(label="Compartment Name", value="Front Bays").classes("w-full").props("dense outlined text-xs")
             with ui.row().classes("w-full gap-4"):
-                c_rows_inp = ui.number(label="Rows", value=1, min=1, max=24).classes("flex-1").props("dense outlined")
-                c_cols_inp = ui.number(label="Columns", value=4, min=1, max=24).classes("flex-1").props("dense outlined")
+                c_rows_inp = ui.number(label="Rows", value=1, min=1, max=24).classes("flex-1").props("dense outlined text-xs")
+                c_cols_inp = ui.number(label="Columns", value=4, min=1, max=24).classes("flex-1").props("dense outlined text-xs")
 
             with ui.row().classes("w-full gap-4"):
                 add_st_options = {
@@ -1210,7 +1275,7 @@ def render_case_builder_view(
                 c_internal_cb = ui.checkbox("Internal Bracket / Lid Required", value=False).props("dense text-xs")
 
             with ui.row().classes("justify-end w-full gap-2 mt-2 border-t pt-2"):
-                ui.button("Cancel", on_click=add_comp_dialog.close).props("flat dense")
+                ui.button("Cancel", on_click=add_comp_dialog.close).props("flat dense text-xs")
 
                 def do_add_comp():
                     new_id = f"comp_{uuid.uuid4().hex[:6]}"
@@ -1220,7 +1285,6 @@ def render_case_builder_view(
                     st_enum = SlotType(c_slot_type_select.value)
                     il_enum = IlluminationMode(c_illum_select.value)
 
-                    # Find unassigned drives from live snapshot
                     snapshot = snapshot_state.get("snapshot")
                     assigned_serials = {s.serial for comp in chassis_engine.config.compartments for s in comp.slots if s.serial}
                     unassigned_drives = [d for d in snapshot.drives if d.serial not in assigned_serials] if snapshot else []
@@ -1240,6 +1304,8 @@ def render_case_builder_view(
                                     address=d.canonical_address,
                                     has_led=(il_enum != IlluminationMode.NONE),
                                     illumination_mode=il_enum,
+                                    is_mounted=getattr(d, "is_mounted", True),
+                                    mount_point=getattr(d, "mount_point", ""),
                                 )
                             )
                         else:
@@ -1297,7 +1363,6 @@ def render_case_builder_view(
                 if sn_clean:
                     disk_options[sn_clean] = f"S/N: {sn_clean} — /dev/{d.name} ({d.model}) [{d.pool or 'No Pool'}]"
 
-            # Retain configured offline/standby serials in the dropdown options
             for comp in cfg.compartments:
                 for s in comp.slots:
                     if s.serial:
@@ -1323,7 +1388,6 @@ def render_case_builder_view(
                             with ui.row().classes("items-center gap-2 flex-wrap"):
                                 ui.icon("dns" if not comp.is_internal else "memory", size="1.4rem").classes("text-blue-700")
 
-                                # Inline Editable Compartment Name
                                 def on_name_changed(new_val: str, c=comp):
                                     c.name = new_val.strip() or c.name
                                     render_calibration_cluster.refresh()
@@ -1393,7 +1457,7 @@ def render_case_builder_view(
 
                                 ui.button(icon="delete", on_click=delete_comp).props("flat dense color=red text-xs").tooltip("Delete compartment")
 
-                        # If external shelf is in standby, render a collapsed info card by default
+                        # Collapsed card for standby expansion shelves
                         if is_standby and not is_expanded:
                             with ui.card().classes("w-full p-4 bg-slate-50 border border-dashed border-slate-300 rounded text-center my-2"):
                                 with ui.row().classes("justify-between items-center w-full"):
@@ -1410,7 +1474,6 @@ def render_case_builder_view(
                                     ui.button("Show Grid", icon="visibility", on_click=toggle_expand).props("dense flat text-xs color=slate")
                             continue
 
-                        # If external shelf is in standby and expanded, provide button to re-collapse
                         if is_standby and is_expanded:
                             with ui.row().classes("w-full justify-between items-center px-2 py-1 bg-slate-100 rounded mb-2 text-xs text-slate-500"):
                                 ui.label(f"Displaying offline slots for standby shelf '{comp.name}' (WWN: {comp.enclosure_wwn or 'N/A'})")
@@ -1425,9 +1488,14 @@ def render_case_builder_view(
                         with ui.column().classes("w-full overflow-x-auto pb-2"):
                             with ui.element("div").style(f"display: grid; grid-template-columns: repeat({comp.cols}, 210px); gap: 8px; justify-content: start; min-width: fit-content;"):
                                 for slot in comp.slots:
+                                    is_mounted = getattr(slot, "is_mounted", True)
+
                                     with ui.card().classes("w-[210px] p-2 bg-slate-50 border border-slate-200 shadow-2xs rounded"):
                                         with ui.row().classes("justify-between items-center w-full mb-1"):
-                                            ui.input(value=slot.slot_id).bind_value(slot, "slot_id").classes("w-20").props("dense outlined text-xs")
+                                            with ui.row().classes("items-center gap-1"):
+                                                ui.input(value=slot.slot_id).bind_value(slot, "slot_id").classes("w-20").props("dense outlined text-xs")
+                                                if not is_mounted and slot.is_occupied:
+                                                    ui.badge("UNMOUNTED", color="slate").props("text-color=white text-[8px] px-1").tooltip("Drive is detected but has no active pool or filesystem mountpoint")
 
                                             mode_val = getattr(slot, "illumination_mode", comp.illumination_mode)
 
@@ -1531,6 +1599,8 @@ def render_case_builder_view(
                                                     target_slot.capacity = d.capacity_human
                                                     target_slot.temp = d.temperature_c if d.temperature_c > 0 else None
                                                     target_slot.pool = d.pool
+                                                    target_slot.is_mounted = getattr(d, "is_mounted", True)
+                                                    target_slot.mount_point = getattr(d, "mount_point", "")
 
                                                 # Pre-stamp canonical hardware address and slot type from live snapshot
                                                 snapshot = snapshot_state.get("snapshot")
@@ -1550,6 +1620,8 @@ def render_case_builder_view(
                                                 target_slot.pool = ""
                                                 target_slot.temp = None
                                                 target_slot.address = ""
+                                                target_slot.is_mounted = False
+                                                target_slot.mount_point = ""
 
                                         slot_selected = normalize_serial(slot.serial)
                                         if slot_selected not in disk_options:
@@ -1577,6 +1649,20 @@ def render_case_builder_view(
                                                 ui.label("Empty Bay").classes("text-[10px] text-slate-400 italic truncate")
                                                 ui.label("")
 
+                                        # Pool / Mount State & Capacity Line
+                                        with ui.row().classes("justify-between items-center w-full text-[10px] text-slate-500 mt-0.5"):
+                                            if slot.pool:
+                                                ui.label(slot.pool).classes("font-semibold text-indigo-900 truncate")
+                                            elif not is_mounted and slot.is_occupied:
+                                                ui.label("Unmounted").classes("font-semibold text-slate-500 italic")
+                                            elif slot.mount_point:
+                                                ui.label(slot.mount_point).classes("font-semibold text-slate-600 truncate")
+                                            else:
+                                                ui.label("No Pool").classes("text-slate-400")
+
+                                            if slot.capacity:
+                                                ui.label(slot.capacity).classes("text-slate-500")
+
                 ui.label("Live Layout Preview").classes("text-lg font-bold text-slate-800 mt-4")
                 ChassisRenderer.render_gui_chassis(cfg)
 
@@ -1586,7 +1672,6 @@ def render_case_builder_view(
             render_controllers_strip.refresh()
             render_editor.refresh()
 
-            # Non-blocking scan in worker thread
             snapshot = await HardwareScanner.scan()
             snapshot_state["snapshot"] = snapshot
             StateCacheManager.save_topology(snapshot)
