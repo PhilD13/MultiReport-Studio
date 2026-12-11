@@ -5,7 +5,7 @@ full-featured surface testing suite (LBA slamming, badblocks, SMART, NVMe self-t
 one-click in-browser raw SMART exports (JSON and Text formats),
 serial-number-locked destructive safety verification, and universal OpenZFS pool maintenance.
 Features multi-mode outlier filtering, encapsulated tooltip pills, fullscreen dialog,
-density heatmap, and dedicated safeguards for RAM disks (zram) and hypervisor virtual disks.
+density heatmap, dedicated safeguards for RAM/virtual disks, and a live in-place terminal progress line.
 """
 
 import os
@@ -853,7 +853,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         )
                     )
 
-            # Live Diagnostics Routine Execution Output
+            # Live Diagnostics Routine Execution Output with In-Place Active Line Prompt
             ui.separator().classes("my-2")
             with ui.row().classes("justify-between items-center w-full"):
                 with ui.row().classes("items-center gap-2"):
@@ -862,9 +862,15 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
 
                 progress_label = ui.label("Progress: 0%").classes("font-mono text-xs font-semibold text-slate-600")
 
-            test_log_view = ui.log(max_lines=2000).classes(
-                "w-full h-72 bg-slate-950 text-emerald-400 font-mono text-xs p-3 rounded border border-slate-800 shadow-inner"
-            )
+            with ui.card().classes("w-full bg-slate-950 p-3 rounded-lg border border-slate-800 shadow-inner"):
+                test_log_view = ui.log(max_lines=2000).classes(
+                    "w-full h-64 bg-transparent text-emerald-400 font-mono text-xs p-0 border-none"
+                )
+
+                with ui.row().classes("w-full items-center gap-2 text-emerald-300 font-mono text-xs border-t border-slate-800/80 pt-2 mt-2"):
+                    active_diag_icon = ui.icon("terminal", size="1rem").classes("text-emerald-500")
+                    diag_active_line = ui.label("Ready").classes("font-mono text-xs truncate flex-1")
+
             supervisor.register_listener(test_log_view.push)
 
             # Populate log buffer on mount
@@ -872,10 +878,22 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                 test_log_view.push(line)
 
             def tick_supervisor_progress():
+                is_running = supervisor.state == TaskState.RUNNING
+
                 if supervisor.current_progress:
                     progress_label.set_text(f"Progress: {supervisor.current_progress}")
 
-            ui.timer(1.0, tick_supervisor_progress)
+                if is_running:
+                    active_diag_icon.classes(add="animate-pulse")
+                    if supervisor.active_line:
+                        diag_active_line.set_text(supervisor.active_line)
+                    else:
+                        diag_active_line.set_text("Executing...")
+                else:
+                    active_diag_icon.classes(remove="animate-pulse")
+                    diag_active_line.set_text("Idle" if supervisor.state == TaskState.IDLE else f"Task {supervisor.state}")
+
+            ui.timer(0.5, tick_supervisor_progress)
 
         # =========================================================
         # SECTION 4: UNIVERSAL OPENZFS POOL MAINTENANCE WIZARD
