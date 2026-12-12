@@ -5,6 +5,7 @@ full-featured surface testing suite supporting parallel batches up to 8 drives,
 5-character serial suffix verification gates, live in-place terminal stream emulation,
 one-click in-browser raw SMART exports (JSON and Text formats),
 and universal OpenZFS pool maintenance.
+Features media-type routine gating (hiding badblocks on NVMe/SSD) and dynamic tile-click diagnostics.
 """
 
 import os
@@ -34,6 +35,8 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
     test_state: Dict[str, Any] = {
         "is_batch_mode": False,
         "selected_device": None,
+        "selected_disk": None,
+        "safety_assessment": DeviceSafetyAssessment(),
         "batch_selected_devs": set(),           # Set of device paths e.g. {"/dev/sdb", "/dev/sdc"}
         "mode": "Non-Destructive Surface Sweep (badblocks -sv)",
         "lba_start": 0,
@@ -55,6 +58,25 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
     active_blink_dev = {"name": None, "countdown": 0, "mode": "oob_ses"}
     matrix_filter = {"show_all": False}
     zpool_expanded_views: Dict[str, bool] = {}
+
+    async def select_drive_for_diagnostics(target_path: str):
+        """Switches selection to a specific drive, triggers safety audit, and updates UI."""
+        if not target_path:
+            return
+        disks = telemetry.latest_disks or await hal.get_disks()
+        target = next((d for d in disks if d.device_path == target_path), None)
+        test_state["selected_device"] = target_path
+        test_state["selected_disk"] = target
+        test_state["is_batch_mode"] = False
+
+        if target:
+            ass = await DeviceSafetyChecker.assess_device(target)
+            test_state["safety_assessment"] = ass
+        else:
+            test_state["safety_assessment"] = DeviceSafetyAssessment()
+
+        render_selector_mode.refresh()
+        render_methodology_selector.refresh()
 
     with ui.column().classes("w-full gap-4"):
 
@@ -202,10 +224,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
 
                             def on_tile_click(dev_name=t["name"]):
                                 target_path = f"/dev/{dev_name}"
-                                test_state["selected_device"] = target_path
-                                test_state["is_batch_mode"] = False
-                                asyncio.create_task(on_single_disk_select(target_path))
-                                render_selector_mode.refresh()
+                                asyncio.create_task(select_drive_for_diagnostics(target_path))
                                 ui.notify(f"Selected /dev/{dev_name} for diagnostics", type="info")
 
                             with ui.card().classes(
@@ -525,10 +544,11 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     ui.label("Execute single-drive or concurrent multi-drive batch sweeps (capped at 8 drives) with ZFS state awareness").classes("text-xs text-slate-500")
 
                 with ui.row().classes("items-center gap-2"):
+                    single_safety_badge_ui = ui.badge("ANALYZING...", color="slate").props("text-xs text-color=white")
                     batch_mode_switch = ui.switch(
                         "Batch Mode (up to 8 drives)",
                         value=test_state["is_batch_mode"],
-                        on_change=lambda e: (test_state.update(is_batch_mode=e.value), render_selector_mode.refresh())
+                        on_change=lambda e: (test_state.update(is_batch_mode=e.value), render_selector_mode.refresh(), render_methodology_selector.refresh())
                     ).props("dense text-xs color=indigo")
 
             selector_container = ui.column().classes("w-full")
@@ -542,6 +562,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                 with selector_container:
                     if is_batch:
                         # BATCH SELECTION MODE (Up to 8 drives)
+                        single_safety_badge_ui.set_visibility(False)
                         with ui.card().classes("w-full p-3 bg-slate-50 border border-slate-200 rounded gap-2"):
                             with ui.row().classes("justify-between items-center w-full"):
                                 selected_cnt = len(test_state["batch_selected_devs"])
@@ -555,9 +576,10 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                             if not d.pool and getattr(d, "is_mounted", True) is False and d.drive_type != "RAM":
                                                 test_state["batch_selected_devs"].add(d.device_path)
                                         render_selector_mode.refresh()
+                                        render_methodology_selector.refresh()
 
                                     ui.button("Select Unassigned Drives", icon="done_all", on_click=select_all_unassigned).props("dense flat text-xs color=indigo")
-                                    ui.button("Clear Selection", icon="clear", on_click=lambda: (test_state["batch_selected_devs"].clear(), render_selector_mode.refresh())).props("dense flat text-xs color=slate")
+                                    ui.button("Clear Selection", icon="clear", on_click=lambda: (test_state["batch_selected_devs"].clear(), render_selector_mode.refresh(), render_methodology_selector.refresh())).props("dense flat text-xs color=slate")
 
                             with ui.grid().classes("w-full grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2 mt-1"):
                                 for d in disks:
@@ -567,13 +589,12 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                     dev_path = d.device_path
                                     is_checked = dev_path in test_state["batch_selected_devs"]
 
-                                    # Status tag
                                     is_mounted = getattr(d, "is_mounted", True)
                                     if d.pool:
                                         tag_str = f"Pool: {d.pool}"
                                         tag_col = "text-indigo-800"
                                     elif not is_mounted:
-                                        tag_str = "Unassigned"
+                                        tag_str = "Unassigned (Safe)"
                                         tag_col = "text-green-700 font-bold"
                                     else:
                                         tag_str = "Mounted"
@@ -589,6 +610,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                         else:
                                             test_state["batch_selected_devs"].discard(path)
                                         render_selector_mode.refresh()
+                                        render_methodology_selector.refresh()
 
                                     card_border = "border-indigo-500 bg-indigo-50/50" if is_checked else "border-slate-200 bg-white"
                                     with ui.card().classes(f"p-2 border {card_border} rounded shadow-2xs gap-1"):
@@ -606,6 +628,11 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
 
                     else:
                         # SINGLE DRIVE SELECTION MODE
+                        single_safety_badge_ui.set_visibility(True)
+                        ass: DeviceSafetyAssessment = test_state["safety_assessment"]
+                        single_safety_badge_ui.set_text(ass.status_badge or "ANALYZING...")
+                        single_safety_badge_ui.props(f"color={ass.status_color or 'slate'}")
+
                         with ui.row().classes("w-full gap-4 items-center"):
                             disk_options = {d.device_path: f"/dev/{d.name} ({d.model} - S/N: {d.serial}) [{d.pool or 'No Pool'}]" for d in disks if d.drive_type != "RAM"}
                             if not test_state["selected_device"] and disk_options:
@@ -615,7 +642,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                 options=disk_options,
                                 value=test_state["selected_device"],
                                 label="Target Block Device",
-                                on_change=lambda e: (test_state.update(selected_device=e.value), render_methodology_selector.refresh())
+                                on_change=lambda e: asyncio.create_subprocess_exec and asyncio.create_task(select_drive_for_diagnostics(e.value))
                             ).classes("flex-1 min-w-[320px]").props("dense outlined text-xs")
 
                             # One-Click Raw SMART Export Buttons
@@ -659,7 +686,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
 
             render_selector_mode()
 
-            # Diagnostic Methodology Parameters
+            # Diagnostic Methodology Parameters (Dynamically Gated by Media Type & In-Use State)
             ui.separator().classes("my-1")
             methodology_container = ui.column().classes("w-full gap-2")
 
@@ -669,18 +696,62 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                 disks = telemetry.latest_disks
                 is_batch = test_state["is_batch_mode"]
 
-                options = [
-                    "Non-Destructive Surface Sweep (badblocks -sv)",
-                    "In-Place Read-Write Triage (badblocks -nsv -f)",
-                    "Destructive Multi-Pass Burn-In (badblocks -wsv -f)",
-                    "Focused LBA Slamming (Force Sector Remap)",
-                    "SMART Self-Test (smartctl)",
-                    "NVMe Device Self-Test (nvme-cli)",
-                ]
+                # Resolve target media type and in-use states
+                is_any_flash = False
+                is_nvme_only = False
+                is_any_mounted = False
+                is_any_online_zfs = False
 
-                # In batch mode, disable LBA slamming (LBA slamming is focused on a single drive's bad sector)
+                if is_batch:
+                    selected_disks = [d for d in disks if d.device_path in test_state["batch_selected_devs"]]
+                    is_any_flash = any(d.drive_type in ("SSD", "NVME") or "DOM" in d.model.upper() for d in selected_disks)
+                    is_any_mounted = any(getattr(d, "is_mounted", False) for d in selected_disks)
+                    is_any_online_zfs = any(bool(d.pool) for d in selected_disks)
+                else:
+                    dp = test_state["selected_device"]
+                    target = next((d for d in disks if d.device_path == dp), None)
+                    if target:
+                        is_any_flash = target.drive_type in ("SSD", "NVME") or "DOM" in target.model.upper()
+                        is_nvme_only = target.drive_type == "NVME"
+                        ass = test_state.get("safety_assessment", DeviceSafetyAssessment())
+                        is_any_mounted = ass.is_mounted or bool(getattr(target, "is_mounted", False))
+                        is_any_online_zfs = ass.is_zfs_online
+
+                # Build filtered routine options list based on physical media reality
+                options = []
+                if is_any_flash:
+                    # SOLID-STATE FLASH: Badblocks routines are completely hidden!
+                    if is_nvme_only:
+                        options.append("NVMe Device Self-Test (nvme-cli)")
+                    options.append("SMART Self-Test (smartctl)")
+                elif is_any_online_zfs:
+                    # ACTIVE ONLINE ZFS: Badblocks blocked; scrub or SMART recommended
+                    options = [
+                        "OpenZFS Pool Scrub (Recommended for Live Vdevs)",
+                        "SMART Self-Test (smartctl)",
+                        "Focused LBA Slamming (Force Sector Remap)",
+                    ]
+                elif is_any_mounted:
+                    # MOUNTED FILESYSTEM: Write/Destructive routines blocked
+                    options = [
+                        "Non-Destructive Surface Sweep (badblocks -sv)",
+                        "SMART Self-Test (smartctl)",
+                    ]
+                else:
+                    # UNMOUNTED / OFFLINE SPINNERS: Full routine suite available
+                    options = [
+                        "Non-Destructive Surface Sweep (badblocks -sv)",
+                        "In-Place Read-Write Triage (badblocks -nsv -f)",
+                        "Destructive Multi-Pass Burn-In (badblocks -wsv -f)",
+                        "Focused LBA Slamming (Force Sector Remap)",
+                        "SMART Self-Test (smartctl)",
+                    ]
+
                 if is_batch:
                     options = [o for o in options if "LBA Slamming" not in o]
+
+                if not options:
+                    options = ["SMART Self-Test (smartctl)"]
 
                 if test_state["mode"] not in options:
                     test_state["mode"] = options[0]
@@ -694,7 +765,6 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             on_change=lambda e: (test_state.update(mode=e.value), render_params.refresh())
                         ).classes("flex-1 min-w-[340px]").props("outlined dense text-xs")
 
-                        # Safety advice / tier indicator
                         mode = test_state["mode"]
                         if "In-Place Read-Write" in mode:
                             ui.badge("Tier 1: Preserves ZFS Labels & Data", color="amber-9").props("text-color=white text-xs")
@@ -702,6 +772,8 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             ui.badge("Tier 2: Wipes All Partitions & Data", color="red").props("text-color=white text-xs")
                         elif "Non-Destructive" in mode:
                             ui.badge("Safe: Read-Only Surface Verification", color="green-8").props("text-color=white text-xs")
+                        elif is_any_flash:
+                            ui.badge("Solid State: S.M.A.R.T. Routines Only", color="blue-8").props("text-color=white text-xs")
 
                     params_container = ui.column().classes("w-full mt-2")
 
@@ -721,7 +793,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                         "Passes -f flag to allow testing on disks with existing partition tables."
                                     ).classes("text-amber-900 leading-relaxed")
 
-                            # 2. DESTRUCTIVE BURN-IN (badblocks -wsv -f)
+                            # 2. DESTRUCTIVE BURN-IN (badblocks -wsv -f) - Rendered ONLY when Destructive mode is active
                             elif "Destructive" in mode:
                                 with ui.card().classes("w-full p-3 bg-red-50 border border-red-300 gap-2 rounded text-xs"):
                                     with ui.row().classes("items-center justify-between w-full"):
@@ -782,6 +854,15 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                         value=test_state["nvme_test_type"]
                                     ).bind_value(test_state, "nvme_test_type").props("dense inline text-xs")
 
+                            # 6. OPENZFS POOL SCRUB
+                            elif "OpenZFS Pool Scrub" in mode:
+                                with ui.card().classes("w-full p-3 bg-blue-50 border border-blue-200 gap-1 rounded text-xs"):
+                                    ui.label("Cryptographic End-to-End Pool Verification").classes("font-bold text-blue-900")
+                                    ui.label(
+                                        "Scrubbing verifies all data blocks against ZFS checksums and repairs silent corruption from parity/mirrors "
+                                        "without raw disk contention. Use the ZFS Wizard in Section 5 below to initiate a scrub."
+                                    ).classes("text-blue-800 leading-relaxed")
+
                     render_params()
 
             render_methodology_selector()
@@ -795,7 +876,6 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     is_batch = test_state["is_batch_mode"]
                     mode = test_state["mode"]
 
-                    # 1. Resolve target drives
                     targets: List[DiskTelemetry] = []
                     if is_batch:
                         if not test_state["batch_selected_devs"]:
@@ -815,7 +895,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         ui.notify("No valid target drives found.", type="warning")
                         return
 
-                    # 2. Safety Audit across targets
+                    # Safety Audit across targets
                     for t in targets:
                         ass = await DeviceSafetyChecker.assess_device(t)
                         if "Destructive" in mode and not ass.is_safe_destructive:
@@ -825,12 +905,12 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             ui.notify(f"Drive /dev/{t.name} cannot run read-write triage: {ass.status_badge}", type="negative")
                             return
 
-                    # 3. Destructive Confirmation Gate (5-Character Serial Number Suffix)
+                    # Destructive Confirmation Gate (5-Character Serial Number Suffix)
                     if "Destructive" in mode:
                         open_batch_destructive_modal(targets)
                         return
 
-                    # 4. Launch Non-Destructive or Read-Only Tasks
+                    # Launch Non-Destructive or Read-Only Tasks
                     tasks_to_run = []
                     for t in targets:
                         if "Non-Destructive" in mode:
@@ -1048,7 +1128,6 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
             all_tasks = supervisor.get_all_tasks()
             active_dev = test_state["active_inspect_dev"]
 
-            # Select first available task if none selected
             target_task: Optional[DiagnosticDriveTask] = None
             if active_dev:
                 target_task = supervisor.get_task(active_dev)
@@ -1115,12 +1194,20 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
 
         render_batch_matrix()
 
-        # Update batch progress bars continuously
         def tick_batch_matrix_polling():
             if any(t.state == TaskState.RUNNING for t in supervisor.get_all_tasks()):
                 render_batch_matrix.refresh()
 
         ui.timer(1.0, tick_batch_matrix_polling)
+
+        # Initial probe on mount
+        async def initial_diag_probe():
+            disks = telemetry.latest_disks or await hal.get_disks()
+            if disks:
+                first_dev = next((d.device_path for d in disks if d.drive_type != "RAM"), disks[0].device_path)
+                await select_drive_for_diagnostics(first_dev)
+
+        ui.timer(0.2, initial_diag_probe, once=True)
 
         # =========================================================
         # SECTION 5: UNIVERSAL OPENZFS POOL MAINTENANCE WIZARD
