@@ -5,7 +5,8 @@ full-featured surface testing suite supporting parallel batches up to 8 drives,
 5-character serial suffix verification gates, live in-place terminal stream emulation,
 one-click in-browser raw SMART exports (JSON and Text formats),
 and universal OpenZFS pool maintenance.
-Features media-type routine gating (hiding badblocks on NVMe/SSD) and dynamic tile-click diagnostics.
+Features media-type routine gating, strict prefix-based mode discrimination,
+and dynamic tile-click diagnostics.
 """
 
 import os
@@ -629,7 +630,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     else:
                         # SINGLE DRIVE SELECTION MODE
                         single_safety_badge_ui.set_visibility(True)
-                        ass: DeviceSafetyAssessment = test_state["safety_assessment"]
+                        ass: DeviceSafetyAssessment = test_state.get("safety_assessment", DeviceSafetyAssessment())
                         single_safety_badge_ui.set_text(ass.status_badge or "ANALYZING...")
                         single_safety_badge_ui.props(f"color={ass.status_color or 'slate'}")
 
@@ -642,7 +643,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                 options=disk_options,
                                 value=test_state["selected_device"],
                                 label="Target Block Device",
-                                on_change=lambda e: asyncio.create_subprocess_exec and asyncio.create_task(select_drive_for_diagnostics(e.value))
+                                on_change=lambda e: asyncio.create_task(select_drive_for_diagnostics(e.value))
                             ).classes("flex-1 min-w-[320px]").props("dense outlined text-xs")
 
                             # One-Click Raw SMART Export Buttons
@@ -713,7 +714,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     if target:
                         is_any_flash = target.drive_type in ("SSD", "NVME") or "DOM" in target.model.upper()
                         is_nvme_only = target.drive_type == "NVME"
-                        ass = test_state.get("safety_assessment", DeviceSafetyAssessment())
+                        ass: DeviceSafetyAssessment = test_state.get("safety_assessment", DeviceSafetyAssessment())
                         is_any_mounted = ass.is_mounted or bool(getattr(target, "is_mounted", False))
                         is_any_online_zfs = ass.is_zfs_online
 
@@ -725,7 +726,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         options.append("NVMe Device Self-Test (nvme-cli)")
                     options.append("SMART Self-Test (smartctl)")
                 elif is_any_online_zfs:
-                    # ACTIVE ONLINE ZFS: Badblocks blocked; scrub or SMART recommended
+                    # ACTIVE ONLINE ZFS: Raw badblocks blocked; scrub or SMART recommended
                     options = [
                         "OpenZFS Pool Scrub (Recommended for Live Vdevs)",
                         "SMART Self-Test (smartctl)",
@@ -748,7 +749,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     ]
 
                 if is_batch:
-                    options = [o for o in options if "LBA Slamming" not in o]
+                    options = [o for o in options if not o.startswith("Focused LBA Slamming")]
 
                 if not options:
                     options = ["SMART Self-Test (smartctl)"]
@@ -765,12 +766,13 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             on_change=lambda e: (test_state.update(mode=e.value), render_params.refresh())
                         ).classes("flex-1 min-w-[340px]").props("outlined dense text-xs")
 
-                        mode = test_state["mode"]
-                        if "In-Place Read-Write" in mode:
+                        # Strict Prefix-Based Badge Gating (Eliminating Substring Bugs)
+                        curr_mode = test_state["mode"]
+                        if curr_mode.startswith("In-Place Read-Write"):
                             ui.badge("Tier 1: Preserves ZFS Labels & Data", color="amber-9").props("text-color=white text-xs")
-                        elif "Destructive" in mode:
+                        elif curr_mode.startswith("Destructive"):
                             ui.badge("Tier 2: Wipes All Partitions & Data", color="red").props("text-color=white text-xs")
-                        elif "Non-Destructive" in mode:
+                        elif curr_mode.startswith("Non-Destructive"):
                             ui.badge("Safe: Read-Only Surface Verification", color="green-8").props("text-color=white text-xs")
                         elif is_any_flash:
                             ui.badge("Solid State: S.M.A.R.T. Routines Only", color="blue-8").props("text-color=white text-xs")
@@ -784,7 +786,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
 
                         with params_container:
                             # 1. IN-PLACE READ-WRITE TRIAGE (badblocks -nsv -f)
-                            if "In-Place Read-Write" in mode:
+                            if mode.startswith("In-Place Read-Write"):
                                 with ui.card().classes("w-full p-3 bg-amber-50 border border-amber-300 gap-1 rounded text-xs"):
                                     ui.label("Tier 1 In-Chassis Triage: Non-Destructive Read-Write Verification").classes("font-bold text-amber-950")
                                     ui.label(
@@ -794,7 +796,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                     ).classes("text-amber-900 leading-relaxed")
 
                             # 2. DESTRUCTIVE BURN-IN (badblocks -wsv -f) - Rendered ONLY when Destructive mode is active
-                            elif "Destructive" in mode:
+                            elif mode.startswith("Destructive"):
                                 with ui.card().classes("w-full p-3 bg-red-50 border border-red-300 gap-2 rounded text-xs"):
                                     with ui.row().classes("items-center justify-between w-full"):
                                         ui.label("Tier 2 Deep Burn-In: Multi-Pass Destructive Pattern Sweep").classes("font-bold text-red-900")
@@ -810,7 +812,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                     ).classes("text-red-800 leading-relaxed")
 
                             # 3. FOCUSED LBA SLAMMING
-                            elif "LBA Slamming" in mode:
+                            elif mode.startswith("Focused LBA Slamming"):
                                 with ui.row().classes("w-full gap-3 items-center flex-wrap"):
                                     ui.number("Target LBA", value=test_state["lba_start"], min=0).bind_value(
                                         test_state, "lba_start"
@@ -839,7 +841,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                     btn_detect_lba = ui.button("Auto-Detect Failing LBA", icon="search", on_click=auto_detect_lba_action).props("dense flat color=indigo text-xs")
 
                             # 4. SMART SELF-TEST
-                            elif "SMART Self-Test" in mode:
+                            elif mode.startswith("SMART Self-Test"):
                                 with ui.row().classes("gap-4 items-center"):
                                     ui.radio(
                                         {"short": "Short Test (2 mins)", "long": "Extended / Long Test", "abort": "Abort Active Test"},
@@ -847,7 +849,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                     ).bind_value(test_state, "smart_test_type").props("dense inline text-xs")
 
                             # 5. NVME DEVICE SELF-TEST
-                            elif "NVMe Device Self-Test" in mode:
+                            elif mode.startswith("NVMe Device Self-Test"):
                                 with ui.row().classes("gap-4 items-center"):
                                     ui.radio(
                                         {"short": "Short Self-Test", "long": "Extended Self-Test", "abort": "Abort Test"},
@@ -855,7 +857,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                     ).bind_value(test_state, "nvme_test_type").props("dense inline text-xs")
 
                             # 6. OPENZFS POOL SCRUB
-                            elif "OpenZFS Pool Scrub" in mode:
+                            elif mode.startswith("OpenZFS Pool Scrub"):
                                 with ui.card().classes("w-full p-3 bg-blue-50 border border-blue-200 gap-1 rounded text-xs"):
                                     ui.label("Cryptographic End-to-End Pool Verification").classes("font-bold text-blue-900")
                                     ui.label(
@@ -875,6 +877,10 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     disks = telemetry.latest_disks
                     is_batch = test_state["is_batch_mode"]
                     mode = test_state["mode"]
+
+                    is_destructive = mode.startswith("Destructive")
+                    is_inplace = mode.startswith("In-Place Read-Write")
+                    is_non_destructive = mode.startswith("Non-Destructive")
 
                     targets: List[DiskTelemetry] = []
                     if is_batch:
@@ -898,34 +904,34 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     # Safety Audit across targets
                     for t in targets:
                         ass = await DeviceSafetyChecker.assess_device(t)
-                        if "Destructive" in mode and not ass.is_safe_destructive:
+                        if is_destructive and not ass.is_safe_destructive:
                             ui.notify(f"Drive /dev/{t.name} cannot be wiped: {ass.status_badge}", type="negative")
                             return
-                        if "In-Place Read-Write" in mode and not ass.is_safe_non_destructive_rw:
+                        if is_inplace and not ass.is_safe_non_destructive_rw:
                             ui.notify(f"Drive /dev/{t.name} cannot run read-write triage: {ass.status_badge}", type="negative")
                             return
 
                     # Destructive Confirmation Gate (5-Character Serial Number Suffix)
-                    if "Destructive" in mode:
+                    if is_destructive:
                         open_batch_destructive_modal(targets)
                         return
 
-                    # Launch Non-Destructive or Read-Only Tasks
+                    # Launch Non-Destructive, Triage, or SMART Tasks
                     tasks_to_run = []
                     for t in targets:
-                        if "Non-Destructive" in mode:
+                        if is_non_destructive:
                             cmd = CommandBuilder.build_badblocks_cmd(t.device_path, t.capacity_bytes, mode="read_only", force=True)
                             t_name = f"Read Sweep ({t.name})"
-                        elif "In-Place Read-Write" in mode:
+                        elif is_inplace:
                             cmd = CommandBuilder.build_badblocks_cmd(t.device_path, t.capacity_bytes, mode="non_destructive", force=True)
                             t_name = f"R/W Triage ({t.name})"
-                        elif "LBA Slamming" in mode:
+                        elif mode.startswith("Focused LBA Slamming"):
                             cmd = CommandBuilder.build_lba_slam_cmd(t.device_path, test_state["lba_start"], test_state["lba_count"], test_state["lba_loops"])
                             t_name = f"LBA Slam ({t.name})"
-                        elif "SMART Self-Test" in mode:
+                        elif mode.startswith("SMART Self-Test"):
                             cmd = CommandBuilder.build_smartctl_test_cmd(t.device_path, test_state["smart_test_type"])
                             t_name = f"SMART {test_state['smart_test_type'].upper()} ({t.name})"
-                        elif "NVMe Device Self-Test" in mode:
+                        elif mode.startswith("NVMe Device Self-Test"):
                             cmd = CommandBuilder.build_nvme_test_cmd(t.device_path, test_state["nvme_test_type"])
                             t_name = f"NVMe Test ({t.name})"
                         else:
@@ -1065,7 +1071,6 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
             running_tasks = supervisor.get_active_tasks()
 
             with matrix_display_container:
-                # 1. PARALLEL DRIVE PROGRESS MATRIX
                 with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm gap-2"):
                     with ui.row().classes("justify-between items-center w-full mb-1"):
                         with ui.row().classes("items-center gap-2"):
@@ -1087,7 +1092,6 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                         ui.label(f"/dev/{t.device}").classes("font-mono font-bold text-xs text-slate-800")
                                         ui.badge(t.state, color=stat_badge_col).props("text-color=white text-[9px]")
 
-                                    # Progress Bar & Percentage
                                     prog_val = t.progress_pct / 100.0 if t.progress_pct > 0 else 0.0
                                     ui.linear_progress(value=prog_val, show_value=False).props("rounded").classes("w-full")
 
@@ -1117,7 +1121,6 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                                 on_click=lambda _, dev=t.device: supervisor.abort_drive_task(dev)
                                             ).props("dense flat round text-[10px] color=red").tooltip(f"Abort /dev/{t.device}")
 
-                # 2. INTEGRATED TERMINAL WINDOW WITH PER-DRIVE SWITCHER
                 render_terminal_card()
 
         terminal_card_container = ui.column().classes("w-full")
