@@ -3,6 +3,7 @@ src/utils/notifications.py
 Handles TrueNAS middlewared mail auto-discovery, manual SMTP & OAuth 2.0 configuration,
 SASL XOAUTH2 token exchange, and direct email delivery.
 Standardized for MultiReport Studio with dynamic source attribution and two-way config synchronization.
+Uses RFC-compliant email.utils.formataddr to prevent ill-formed From address DKIM failures.
 """
 
 import os
@@ -15,6 +16,7 @@ import logging
 from pathlib import Path
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+from email.utils import formataddr
 from typing import Tuple, Dict, Any, Optional
 import requests
 
@@ -240,25 +242,28 @@ class EmailNotifier:
         notif_cfg: NotificationConfig,
         host_name: str = "",
     ) -> Tuple[bool, str]:
-        """Dispatches an instant test message to verify mail delivery."""
+        """Dispatches an instant test message to verify mail delivery using RFC-compliant formataddr."""
         creds = cls.get_smtp_credentials(notif_cfg, host_name=host_name)
         server_host = creds["server"]
         port = creds["port"]
         security = creds["security"]
         user = creds["user"]
-        from_email = creds["from_addr"] or user
-        from_name = creds.get("from_name") or "MultiReport Studio"
-        to_addrs = notif_cfg.to_addresses
+        from_email = (creds["from_addr"] or user or "").strip()
+        from_name = (creds.get("from_name") or f"MultiReport [{host_name or 'Server'}]").strip()
+        to_addrs = [a.strip() for a in notif_cfg.to_addresses if a.strip()]
 
         if not to_addrs:
             return False, "No recipient email address configured."
         if not server_host:
             return False, "No outgoing SMTP server configured. Please enter SMTP details below."
+        if not from_email:
+            return False, "No sender From Address configured."
 
         try:
             msg = MIMEMultipart("alternative")
             msg["Subject"] = f"[MultiReport Studio] SMTP Test Notification ({host_name or 'Server'})"
-            msg["From"] = f"{from_name} <{from_email}>"
+            # Format From address compliant with RFC 5322 / RFC 6376 (handles special chars like '!')
+            msg["From"] = formataddr((from_name, from_email))
             msg["To"] = ", ".join(to_addrs)
 
             auth_mode = "OAuth 2.0 (XOAUTH2)" if creds.get("oauth", {}).get("client_id") else "Password / App Password"
@@ -274,7 +279,7 @@ class EmailNotifier:
                         <tr><td style="padding: 6px; font-weight: bold;">Authentication Mode:</td><td style="padding: 6px;">{auth_mode}</td></tr>
                         <tr><td style="padding: 6px; font-weight: bold;">Outgoing SMTP Server:</td><td style="padding: 6px;">{server_host}:{port}</td></tr>
                         <tr><td style="padding: 6px; font-weight: bold;">Security Protocol:</td><td style="padding: 6px;">{security}</td></tr>
-                        <tr><td style="padding: 6px; font-weight: bold;">Sender:</td><td style="padding: 6px;">{from_name} &lt;{from_email}&gt;</td></tr>
+                        <tr><td style="padding: 6px; font-weight: bold;">Sender:</td><td style="padding: 6px;">{msg['From']}</td></tr>
                         <tr><td style="padding: 6px; font-weight: bold;">Recipients:</td><td style="padding: 6px;">{', '.join(to_addrs)}</td></tr>
                     </table>
                     <p style="margin-top: 20px; font-size: 12px; color: #64748b;">Dispatched by MultiReport Studio Native Engine</p>
@@ -295,7 +300,7 @@ class EmailNotifier:
                     cls._authenticate_smtp(s, creds)
                     s.sendmail(from_email, to_addrs, msg.as_string())
 
-            logger.info(f"Test email successfully sent to {to_addrs}")
+            logger.info(f"Test email successfully sent to {to_addrs} from {msg['From']}")
             return True, f"Test email successfully delivered to {', '.join(to_addrs)}!"
 
         except smtplib.SMTPAuthenticationError as auth_err:
@@ -312,25 +317,28 @@ class EmailNotifier:
         html_body: str,
         host_name: str = "",
     ) -> Tuple[bool, str]:
-        """Dispatches the compiled HTML storage report."""
+        """Dispatches the compiled HTML storage report using RFC-compliant formataddr."""
         creds = cls.get_smtp_credentials(notif_cfg, host_name=host_name)
         server_host = creds["server"]
         port = creds["port"]
         security = creds["security"]
         user = creds["user"]
-        from_email = creds["from_addr"] or user
-        from_name = creds.get("from_name") or "MultiReport Studio"
-        to_addrs = notif_cfg.to_addresses
+        from_email = (creds["from_addr"] or user or "").strip()
+        from_name = (creds.get("from_name") or f"MultiReport [{host_name or 'Server'}]").strip()
+        to_addrs = [a.strip() for a in notif_cfg.to_addresses if a.strip()]
 
         if not to_addrs:
             return False, "No recipient email address configured."
         if not server_host:
             return False, "No outgoing SMTP server configured."
+        if not from_email:
+            return False, "No sender From Address configured."
 
         try:
             msg = MIMEMultipart("alternative")
             msg["Subject"] = subject
-            msg["From"] = f"{from_name} <{from_email}>"
+            # Format From address compliant with RFC 5322 / RFC 6376
+            msg["From"] = formataddr((from_name, from_email))
             msg["To"] = ", ".join(to_addrs)
             msg.attach(MIMEText(html_body, "html"))
 
@@ -345,7 +353,7 @@ class EmailNotifier:
                     cls._authenticate_smtp(s, creds)
                     s.sendmail(from_email, to_addrs, msg.as_string())
 
-            logger.info(f"Report email successfully delivered to {to_addrs}")
+            logger.info(f"Report email successfully delivered to {to_addrs} from {msg['From']}")
             return True, f"Report emailed to {', '.join(to_addrs)}"
 
         except Exception as e:
