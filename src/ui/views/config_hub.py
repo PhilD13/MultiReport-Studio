@@ -153,13 +153,16 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
     oauth_data = creds.get("oauth", {})
     has_oauth_init = bool(oauth_data.get("client_id") and oauth_data.get("refresh_token"))
 
+    # Prefer user configured from_address if non-default
+    initial_from = notif.from_address if (notif.from_address and notif.from_address != "email@example.com") else creds.get("from_addr", notif.from_address)
+
     smtp_state = {
         "server": creds.get("server", ""),
         "port": creds.get("port", 587),
         "security": creds.get("security", "TLS"),
         "user": creds.get("user", ""),
         "password": creds.get("password", ""),
-        "from_addr": creds.get("from_addr", notif.from_address),
+        "from_addr": initial_from,
         "from_name": creds.get("from_name", f"MultiReport [{host_name}]"),
         "auth_mode": "OAuth 2.0" if has_oauth_init else "Password",
         "client_id": oauth_data.get("client_id", ""),
@@ -187,6 +190,13 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                     test_btn = ui.button("Send Test Email", icon="send", on_click=test_mail_action).props("dense flat color=secondary text-xs")
 
                     def save_server_and_mail():
+                        clean_from = (smtp_state["from_addr"] or notif.from_address or "").strip()
+                        if not clean_from:
+                            clean_from = "email@example.com"
+
+                        notif.from_address = clean_from
+                        smtp_state["from_addr"] = clean_from
+
                         # 1. Update master_config.json notifications section
                         notif.smtp_server = smtp_state["server"].strip()
                         notif.smtp_port = int(smtp_state["port"])
@@ -194,7 +204,6 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                         notif.use_auth = (smtp_state["auth_mode"] == "Password")
                         notif.smtp_username = smtp_state["user"].strip()
                         notif.smtp_password = smtp_state["password"] if smtp_state["auth_mode"] == "Password" else ""
-                        notif.from_address = smtp_state["from_addr"].strip()
                         config_mgr.save()
                         chassis_engine.save_config()
 
@@ -215,7 +224,7 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                             "smtp": smtp_state["auth_mode"] == "Password",
                             "user": smtp_state["user"].strip(),
                             "pass": smtp_state["password"] if smtp_state["auth_mode"] == "Password" else "",
-                            "fromemail": smtp_state["from_addr"].strip(),
+                            "fromemail": clean_from,
                             "fromname": smtp_state["from_name"].strip() or f"MultiReport [{sys_cfg.host_display_name}]",
                             "source": "MultiReport Studio (/config/user/mail_config.json)",
                             "oauth": oauth_block,
@@ -225,7 +234,7 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                         # 3. Update active UI state reactively
                         smtp_state["source"] = "MultiReport Studio (/config/user/mail_config.json)"
                         render_smtp_header.refresh()
-                        ui.notify("Server identity and email delivery configuration saved to both master and mail configs!", type="positive")
+                        ui.notify(f"Server identity and email delivery configuration saved (From: {clean_from})!", type="positive")
 
                     ui.button("Save Page", icon="save", on_click=save_server_and_mail).props("dense color=primary text-xs")
 
@@ -262,7 +271,12 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                             smtp_state["security"] = data.get("security", "TLS")
                             smtp_state["user"] = data.get("user", "")
                             smtp_state["password"] = data.get("pass", "")
-                            smtp_state["from_addr"] = data.get("fromemail", notif.from_address)
+
+                            imported_from = (data.get("fromemail") or "").strip()
+                            if imported_from and imported_from != "email@example.com":
+                                smtp_state["from_addr"] = imported_from
+                                notif.from_address = imported_from
+
                             smtp_state["from_name"] = data.get("fromname", f"MultiReport [{sys_cfg.host_display_name}]")
                             smtp_state["source"] = data.get("source", "TrueNAS middlewared (Auto-Imported)")
 
@@ -275,7 +289,6 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                             else:
                                 smtp_state["auth_mode"] = "Password"
 
-                            notif.from_address = smtp_state["from_addr"]
                             notif.smtp_server = smtp_state["server"]
                             notif.smtp_port = smtp_state["port"]
                             config_mgr.save()
@@ -346,12 +359,34 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                 ui.switch("Enable Email Delivery", value=notif.email_enabled).bind_value(notif, "email_enabled").props("dense color=primary")
 
             with ui.row().classes("w-full gap-4 flex-wrap"):
-                ui.input(label="Primary Recipient Email(s) (Comma-separated)", value=", ".join(notif.to_addresses) if notif.to_addresses else "").classes("flex-1 min-w-[260px]").props("dense outlined").on_value_change(
+                ui.input(
+                    label="Primary Recipient Email(s) (Comma-separated)",
+                    value=", ".join(notif.to_addresses) if notif.to_addresses else ""
+                ).classes("flex-1 min-w-[260px]").props("dense outlined").on_value_change(
                     lambda e: setattr(notif, "to_addresses", [x.strip() for x in e.value.split(",") if x.strip()])
                 )
-                ui.input(label="Alert / Warning Recipient Email", value=notif.alert_email).bind_value(notif, "alert_email").classes("flex-1 min-w-[240px]").props("dense outlined")
-                ui.input(label="From Address", value=notif.from_address).bind_value(notif, "from_address").classes("flex-1 min-w-[240px]").props("dense outlined")
-                ui.input(label="Sender Display Name (From Name)", value=smtp_state["from_name"]).bind_value(smtp_state, "from_name").classes("flex-1 min-w-[240px]").props("dense outlined")
+
+                ui.input(
+                    label="Alert / Warning Recipient Email",
+                    value=notif.alert_email
+                ).bind_value(notif, "alert_email").classes("flex-1 min-w-[240px]").props("dense outlined")
+
+                # Synchronize From Address input simultaneously across smtp_state and notif
+                def on_from_address_changed(val: str):
+                    clean_val = (val or "").strip()
+                    smtp_state["from_addr"] = clean_val
+                    notif.from_address = clean_val
+
+                ui.input(
+                    label="From Address",
+                    value=smtp_state["from_addr"] or notif.from_address,
+                    on_change=lambda e: on_from_address_changed(e.value)
+                ).classes("flex-1 min-w-[240px]").props("dense outlined")
+
+                ui.input(
+                    label="Sender Display Name (From Name)",
+                    value=smtp_state["from_name"]
+                ).bind_value(smtp_state, "from_name").classes("flex-1 min-w-[240px]").props("dense outlined")
 
         # 4. Alarms & Filters
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
@@ -400,7 +435,9 @@ def render_quickstart_wizard(config_mgr: ConfigManager, chassis_engine: ChassisE
             def quick_mail_import():
                 success, msg, data = EmailNotifier.auto_discover_truenas_mail()
                 if success:
-                    notif.from_address = data.get("fromemail", notif.from_address)
+                    imported_from = (data.get("fromemail") or "").strip()
+                    if imported_from and imported_from != "email@example.com":
+                        notif.from_address = imported_from
                     notif.smtp_server = data.get("outgoingserver", notif.smtp_server)
                     notif.smtp_port = int(data.get("port", notif.smtp_port))
                     config_mgr.save()

@@ -126,6 +126,7 @@ class EmailNotifier:
         """
         Resolves active SMTP credentials from /config/user/mail_config.json
         or master_config.json fallback with dynamic source attribution and host-branded sender name.
+        Guarantees that a user-configured notif_cfg.from_address is not shadowed by a stale default.
         """
         default_from_name = f"MultiReport [{host_name}]" if host_name else "MultiReport Storage Monitor"
         mail_file = _get_mail_config_path()
@@ -141,6 +142,12 @@ class EmailNotifier:
                             source = "MultiReport Studio (/config/user/mail_config.json)"
 
                         from_name = data.get("fromname") or default_from_name
+                        from_email = (data.get("fromemail") or data.get("from_addr") or "").strip()
+
+                        # Prevent stale "email@example.com" in mail_config.json from overriding user configuration
+                        configured_from = (notif_cfg.from_address or "").strip()
+                        if (not from_email or from_email == "email@example.com") and configured_from and configured_from != "email@example.com":
+                            from_email = configured_from
 
                         return {
                             "server": server,
@@ -148,7 +155,7 @@ class EmailNotifier:
                             "security": data.get("security", "TLS"),
                             "user": data.get("user", ""),
                             "password": data.get("pass") or data.get("password", ""),
-                            "from_addr": data.get("fromemail") or data.get("from_addr", notif_cfg.from_address),
+                            "from_addr": from_email or configured_from or "email@example.com",
                             "from_name": from_name,
                             "source": source,
                             "oauth": data.get("oauth", {}),
