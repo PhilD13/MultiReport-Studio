@@ -4,7 +4,7 @@ Disk diagnostics, thermal telemetry charts, protocol-aware failure triage matrix
 full-featured surface testing suite supporting parallel batches up to 8 drives,
 5-character serial suffix verification gates, live in-place terminal stream emulation,
 one-click in-browser raw SMART exports (JSON and Text formats),
-and universal OpenZFS pool maintenance.
+direct diagnostic report previews, and universal OpenZFS pool maintenance.
 Features media-type routine gating, strict prefix-based mode discrimination,
 and dynamic tile-click diagnostics.
 """
@@ -1060,6 +1060,54 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                 batch_confirm_dialog.open()
 
         # =========================================================
+        # MODAL: DIRECT DIAGNOSTIC REPORT VIEWER
+        # =========================================================
+        with ui.dialog() as diag_preview_dialog, ui.card().classes("w-[92vw] max-w-[1280px] h-[85vh] p-4 gap-2"):
+            with ui.row().classes("justify-between items-center w-full border-b pb-2"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.icon("description", size="1.6rem").classes("text-blue-700")
+                    preview_title = ui.label("Drive Diagnostic Report").classes("text-base font-bold text-slate-800")
+                with ui.row().classes("items-center gap-2"):
+                    def trigger_preview_print():
+                        ui.run_javascript("const f = document.getElementById('diag-report-frame'); if (f) f.contentWindow.print();")
+
+                    def trigger_preview_download():
+                        target_p = preview_state.get("path")
+                        if target_p and target_p.exists():
+                            ui.download(target_p, filename=target_p.name)
+
+                    ui.button("Print", icon="print", on_click=trigger_preview_print).props("flat dense color=primary text-xs")
+                    ui.button("Download HTML", icon="download", on_click=trigger_preview_download).props("flat dense color=secondary text-xs")
+                    ui.button(icon="close", on_click=diag_preview_dialog.close).props("flat dense round")
+
+            preview_state: Dict[str, Any] = {"path": None}
+            preview_frame_container = ui.column().classes("w-full flex-1")
+
+        def open_diagnostic_report_preview(task: DiagnosticDriveTask):
+            # Locate report file path
+            report_p = task.report_path
+            if not report_p or not report_p.exists():
+                diag_dir = Path("/reports/diagnostics")
+                matches = list(diag_dir.glob(f"diag_*{task.device}*.html")) if diag_dir.exists() else []
+                if matches:
+                    matches.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+                    report_p = matches[0]
+
+            if not report_p or not report_p.exists():
+                ui.notify(f"No archived report found for /dev/{task.device}", type="warning")
+                return
+
+            preview_state["path"] = report_p
+            preview_title.set_text(f"Diagnostic Report: /dev/{task.device} ({task.serial or 'unknown'}) — {report_p.name}")
+            preview_frame_container.clear()
+            with preview_frame_container:
+                ui.element("iframe").props(
+                    f'id="diag-report-frame" src="/api/reports/diagnostics/{report_p.name}" '
+                    'style="width: 100%; height: 100%; min-height: 580px; border: 1px solid #cbd5e1; border-radius: 6px; background: white;"'
+                )
+            diag_preview_dialog.open()
+
+        # =========================================================
         # SECTION 4: PARALLEL PROGRESS MATRIX & LIVE TERMINAL
         # =========================================================
         matrix_display_container = ui.column().classes("w-full gap-3")
@@ -1067,25 +1115,40 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
         @ui.refreshable
         def render_batch_matrix():
             matrix_display_container.clear()
-            all_tasks = supervisor.get_all_tasks()
-            running_tasks = supervisor.get_active_tasks()
+
+            # Filter out phantom system/default tasks
+            all_tasks = [t for t in supervisor.get_all_tasks() if t.device not in ("system", "default")]
+            running_tasks = [t for t in all_tasks if t.state == TaskState.RUNNING]
 
             with matrix_display_container:
                 with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm gap-2"):
-                    with ui.row().classes("justify-between items-center w-full mb-1"):
+                    with ui.row().classes("justify-between items-center w-full mb-1 flex-wrap gap-2"):
                         with ui.row().classes("items-center gap-2"):
                             ui.icon("speed", size="1.4rem").classes("text-indigo-700")
                             ui.label("Batch Execution Status & Progress Matrix").classes("font-bold text-base text-slate-800")
-                        ui.badge(f"{len(running_tasks)} Active / {len(all_tasks)} Total Workers", color="indigo-8").props("text-color=white text-xs")
+
+                        with ui.row().classes("items-center gap-2"):
+                            ui.badge(f"{len(running_tasks)} Active / {len(all_tasks)} Total Workers", color="indigo-8").props("text-color=white text-xs")
+
+                            if all_tasks and not running_tasks:
+                                def clear_finished_action():
+                                    count = supervisor.clear_finished_tasks()
+                                    test_state["active_inspect_dev"] = ""
+                                    render_batch_matrix.refresh()
+                                    render_terminal_card.refresh()
+                                    ui.notify(f"Cleared {count} finished task card(s).", type="info")
+
+                                ui.button("Clear Finished Tasks", icon="delete_sweep", on_click=clear_finished_action).props("dense flat color=slate text-xs")
 
                     if not all_tasks:
-                        ui.label("No active diagnostic workers running. Select drives above and click Start Routine.").classes("text-xs text-slate-400 italic p-2")
+                        ui.label("No active diagnostic workers running. Select drives above and click Start Diagnostics Routine.").classes("text-xs text-slate-400 italic p-2")
                     else:
                         with ui.grid().classes("w-full grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 mt-1"):
                             for t in all_tasks:
                                 is_run = t.state == TaskState.RUNNING
-                                border_col = "border-indigo-400 bg-indigo-50/40" if is_run else ("border-green-400 bg-green-50/30" if t.state == TaskState.COMPLETED else "border-slate-200 bg-slate-50")
-                                stat_badge_col = "indigo-8" if is_run else ("positive" if t.state == TaskState.COMPLETED else "slate")
+                                is_completed = t.state == TaskState.COMPLETED
+                                border_col = "border-indigo-400 bg-indigo-50/40" if is_run else ("border-green-400 bg-green-50/30" if is_completed else "border-slate-200 bg-slate-50")
+                                stat_badge_col = "indigo-8" if is_run else ("positive" if is_completed else ("negative" if t.state == TaskState.FAILED else "slate"))
 
                                 with ui.card().classes(f"p-3 border {border_col} rounded shadow-2xs gap-1.5"):
                                     with ui.row().classes("justify-between items-center w-full"):
@@ -1103,7 +1166,8 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                     if t.current_progress:
                                         ui.label(t.current_progress).classes("text-[10px] text-slate-500 font-mono truncate w-full")
 
-                                    with ui.row().classes("justify-between items-center w-full mt-1 border-t pt-1"):
+                                    # Action Buttons (Inspect Terminal, View Report, Download, Abort)
+                                    with ui.row().classes("justify-between items-center w-full mt-1 border-t pt-1 flex-wrap gap-1"):
                                         def switch_inspect(dev=t.device):
                                             test_state["active_inspect_dev"] = dev
                                             render_terminal_card.refresh()
@@ -1114,6 +1178,13 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                             icon="terminal",
                                             on_click=lambda _, dev=t.device: switch_inspect(dev)
                                         ).props(f"dense flat text-[10px] color={'indigo-9' if is_selected else 'slate'}")
+
+                                        if is_completed:
+                                            ui.button(
+                                                "View Report",
+                                                icon="description",
+                                                on_click=lambda _, task_obj=t: open_diagnostic_report_preview(task_obj)
+                                            ).props("dense flat text-[10px] color=positive").tooltip("Open formatted HTML diagnostic report")
 
                                         if is_run:
                                             ui.button(
@@ -1128,7 +1199,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
         @ui.refreshable
         def render_terminal_card():
             terminal_card_container.clear()
-            all_tasks = supervisor.get_all_tasks()
+            all_tasks = [t for t in supervisor.get_all_tasks() if t.device not in ("system", "default")]
             active_dev = test_state["active_inspect_dev"]
 
             target_task: Optional[DiagnosticDriveTask] = None
@@ -1198,7 +1269,9 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
         render_batch_matrix()
 
         def tick_batch_matrix_polling():
-            if any(t.state == TaskState.RUNNING for t in supervisor.get_all_tasks()):
+            # Refresh if tasks are running or if any completed in background
+            tasks = [t for t in supervisor.get_all_tasks() if t.device not in ("system", "default")]
+            if any(t.state == TaskState.RUNNING for t in tasks):
                 render_batch_matrix.refresh()
 
         ui.timer(1.0, tick_batch_matrix_polling)

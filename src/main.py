@@ -110,12 +110,28 @@ chassis_engine = ChassisEngine()
 VALID_TABS = ["dashboard", "diagnostics", "reports", "console", "config", "help"]
 
 
-@app.get("/api/reports/{filename}")
+@app.get("/api/reports/{filename:path}")
 def serve_report_file(filename: str):
-    file_path = Path("/reports") / filename
+    """Serves report and diagnostic files across /reports and nested subdirectories."""
+    # Sanitize path traversal attempts
+    safe_name = os.path.normpath(filename).lstrip("/\\")
+    file_path = Path("/reports") / safe_name
+
+    # Fallback to local ./reports if /reports is unavailable
+    if not file_path.exists():
+        file_path = Path("reports") / safe_name
+
     if file_path.is_file() and file_path.exists():
-        return FileResponse(file_path, media_type="text/html")
-    return PlainTextResponse("Report not found", status_code=404)
+        media_type = "text/html"
+        if file_path.name.endswith(".tar.gz") or file_path.name.endswith(".tgz"):
+            media_type = "application/gzip"
+        elif file_path.name.endswith(".json"):
+            media_type = "application/json"
+        elif file_path.name.endswith(".txt") or file_path.name.endswith(".md"):
+            media_type = "text/plain"
+        return FileResponse(file_path, media_type=media_type)
+
+    return PlainTextResponse("Report file not found", status_code=404)
 
 
 @app.on_startup

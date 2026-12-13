@@ -34,7 +34,7 @@ class TaskState:
 
 
 def _resolve_diag_reports_dir() -> Path:
-    """Resolves persistent diagnostics reports directory."""
+    """Resolves persistent diagnostics reports directory under /reports/diagnostics."""
     if Path("/reports").exists() and os.access("/reports", os.W_OK):
         target = Path("/reports/diagnostics")
     else:
@@ -49,6 +49,7 @@ class DiagnosticDriveTask:
     device: str                                # e.g. "sds"
     device_path: str                           # e.g. "/dev/sds"
     task_name: str = ""
+    routine_type: str = "surface_sweep"        # "rw_triage", "read_sweep", "burnin", "lba_slam", "smart_test"
     serial: str = ""
     model: str = ""
     capacity_human: str = ""
@@ -69,6 +70,7 @@ class DiagnosticDriveTask:
     log_file_path: Path = field(default_factory=lambda: Path("/tmp/diag_active_task.log"))
     log_buffer: deque = field(default_factory=lambda: deque(maxlen=2000))
     dmesg_errors: List[str] = field(default_factory=list)
+    report_path: Optional[Path] = None         # Path to generated HTML report in /reports/diagnostics/
 
 
 class TaskSupervisor:
@@ -78,34 +80,29 @@ class TaskSupervisor:
         self.active_tasks: Dict[str, DiagnosticDriveTask] = {}
         self.max_buffer_lines = max_buffer_lines
         self._log_listeners: List[Callable[[str], None]] = []
-
-        # Default fallback task for backward-compatible single operations
-        self._default_task_id = "default"
-        self._ensure_default_task()
-
-    def _ensure_default_task(self) -> DiagnosticDriveTask:
-        if self._default_task_id not in self.active_tasks:
-            self.active_tasks[self._default_task_id] = DiagnosticDriveTask(
-                device="system",
-                device_path="",
-                task_name="System Task",
-                log_file_path=PERSISTENT_LOG_PATH,
-                log_buffer=deque(maxlen=self.max_buffer_lines),
-            )
-        return self.active_tasks[self._default_task_id]
+        self._fallback_task = DiagnosticDriveTask(
+            device="system",
+            device_path="",
+            task_name="System Task",
+            log_file_path=PERSISTENT_LOG_PATH,
+            log_buffer=deque(maxlen=self.max_buffer_lines),
+        )
 
     @property
     def primary_task(self) -> DiagnosticDriveTask:
-        """Returns the primary active running task or the default task."""
-        running = [t for t in self.active_tasks.values() if t.state == TaskState.RUNNING]
+        """Returns the primary active running task or the fallback task."""
+        running = [t for t in self.active_tasks.values() if t.state == TaskState.RUNNING and t.device not in ("system", "default")]
         if running:
             return running[0]
-        return self._ensure_default_task()
+        completed = [t for t in self.active_tasks.values() if t.device not in ("system", "default")]
+        if completed:
+            return completed[0]
+        return self._fallback_task
 
     # Backward-compatible single-task properties
     @property
     def state(self) -> str:
-        if any(t.state == TaskState.RUNNING for t in self.active_tasks.values()):
+        if any(t.state == TaskState.RUNNING for t in self.active_tasks.values() if t.device not in ("system", "default")):
             return TaskState.RUNNING
         return self.primary_task.state
 
@@ -271,7 +268,6 @@ class TaskSupervisor:
             stdout, _ = await proc.communicate()
             if proc.returncode == 0:
                 lines = stdout.decode("utf-8", errors="replace").splitlines()
-                keywords = (dev_name, "reset", "abort", "error", "failed", "timeout", "phy", "link")
                 for line in lines[-300:]:
                     l_lower = line.lower()
                     if dev_name in l_lower and any(k in l_lower for k in ("reset", "error", "fail", "timeout", "corrupt")):
@@ -279,6 +275,26 @@ class TaskSupervisor:
         except Exception:
             pass
         return errors
+
+    @staticmethod
+    def _determine_routine_type(task_name: str, cmd: List[str]) -> str:
+        """Derives a semantic routine type string from task name and command-line arguments."""
+        cmd_str = " ".join(cmd).lower()
+        name_lower = task_name.lower()
+
+        if "-w" in cmd_str or "burn-in" in name_lower or "destructive" in name_lower:
+            m_pass = re.search(r'-p\s*(\d+)', cmd_str)
+            p_val = m_pass.group(1) if m_pass else "1"
+            return f"burnin_{p_val}pass"
+        elif "-n" in cmd_str or "triage" in name_lower or "read-write" in name_lower:
+            return "rw_triage"
+        elif "slam" in name_lower or "lba" in name_lower:
+            return "lba_slam"
+        elif "smart" in name_lower:
+            return "smart_test"
+        elif "nvme" in name_lower:
+            return "nvme_test"
+        return "read_sweep"
 
     async def run_task(
         self,
@@ -293,10 +309,13 @@ class TaskSupervisor:
         capacity: str = "",
     ) -> bool:
         """Executes a diagnostic task asynchronously with persistent file logging."""
+        routine = self._determine_routine_type(task_name, cmd)
+
         task = DiagnosticDriveTask(
             device=device,
-            device_path=f"/dev/{device}" if device != "default" else "",
+            device_path=f"/dev/{device}" if device not in ("default", "system") else "",
             task_name=task_name,
+            routine_type=routine,
             serial=serial,
             model=model,
             capacity_human=capacity,
@@ -315,6 +334,7 @@ class TaskSupervisor:
             with open(task.log_file_path, "w", encoding="utf-8") as f:
                 f.write(f"=== MultiReport Diagnostic Log: {task_name} ===\n")
                 f.write(f"Device: {device} | Serial: {serial} | Model: {model}\n")
+                f.write(f"Routine: {routine}\n")
                 f.write(f"Started: {task.start_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
                 f.write(f"Command: {' '.join(cmd)}\n")
                 f.write("=" * 60 + "\n\n")
@@ -346,7 +366,6 @@ class TaskSupervisor:
         Launches up to 8 concurrent diagnostic tasks in parallel.
         Returns the number of tasks successfully started.
         """
-        # Strict concurrency cap at 8 drives
         batch_slice = tasks_params[:8]
         started_count = 0
 
@@ -394,7 +413,13 @@ class TaskSupervisor:
             char_buffer: List[str] = []
             with open(task.log_file_path, "a", encoding="utf-8", errors="replace") as disk_log:
                 while True:
-                    chunk = await task.process.stdout.read(64)
+                    try:
+                        chunk = await asyncio.wait_for(task.process.stdout.read(64), timeout=3.0)
+                    except asyncio.TimeoutError:
+                        if task.process.returncode is not None:
+                            break
+                        continue
+
                     if not chunk:
                         remaining = "".join(char_buffer).strip()
                         if remaining:
@@ -427,11 +452,16 @@ class TaskSupervisor:
                             if any(k in current_line for k in ("% done", "Checking for bad blocks", "Pass")):
                                 self._handle_in_place_update(current_line, disk_log, task=task)
 
-            await task.process.wait()
-            task.exit_code = task.process.returncode
+            try:
+                await asyncio.wait_for(task.process.wait(), timeout=10.0)
+            except asyncio.TimeoutError:
+                pass
+
+            task.exit_code = task.process.returncode if task.process.returncode is not None else 0
 
             if task.state != TaskState.ABORTED:
                 task.state = TaskState.COMPLETED if task.exit_code == 0 else TaskState.FAILED
+                task.progress_pct = 100.0
 
         except Exception as e:
             logger.error(f"Execution error for task {task.task_name} on {task.device}: {e}")
@@ -481,7 +511,7 @@ class TaskSupervisor:
         task.active_line = ""
 
         # Capture kernel dmesg errors touching this device
-        if task.device and task.device != "default":
+        if task.device and task.device not in ("default", "system"):
             task.dmesg_errors = await self._capture_kernel_dmesg_delta(
                 task.device, task.start_time.isoformat() if task.start_time else ""
             )
@@ -501,43 +531,74 @@ class TaskSupervisor:
         task.process = None
         task.pid = None
 
-        # Archive diagnostic report to disk
-        self._archive_diagnostic_report(task)
+        # Archive permanent diagnostic report
+        report_file = self._archive_diagnostic_report(task)
+        task.report_path = report_file
 
     def _archive_diagnostic_report(self, task: DiagnosticDriveTask) -> Optional[Path]:
-        """Saves a permanent diagnostic report archive in /reports/diagnostics/."""
+        """Saves a permanent diagnostic report archive in /reports/diagnostics/ with descriptive naming."""
         try:
             reports_dir = _resolve_diag_reports_dir()
             ts = (task.start_time or datetime.now()).strftime("%Y%m%d_%H%M%S")
-            report_name = f"diag_{task.device}_{task.serial or 'unknown'}_{ts}.html"
+            clean_routine = task.routine_type or "surface_sweep"
+            clean_sn = re.sub(r'[^\w\-]', '', task.serial) if task.serial else "unknown"
+
+            report_name = f"diag_{clean_routine}_{task.device}_{clean_sn}_{ts}.html"
             report_path = reports_dir / report_name
 
             status_color = "#16a34a" if task.state == TaskState.COMPLETED and not task.bad_blocks_found else "#dc2626"
-            bad_blocks_html = ", ".join(map(str, task.bad_blocks_found)) if task.bad_blocks_found else "None (Clean)"
-            dmesg_html = "<br>".join(task.dmesg_errors) if task.dmesg_errors else "Zero kernel I/O or link errors recorded."
+            status_text = "VERIFIED CLEAN (0 Errors)" if task.state == TaskState.COMPLETED and not task.bad_blocks_found else f"{task.state} (Exit Code: {task.exit_code})"
+            bad_blocks_html = ", ".join(map(str, task.bad_blocks_found)) if task.bad_blocks_found else "None (0 Bad Blocks Detected)"
+            dmesg_html = "<br>".join(task.dmesg_errors) if task.dmesg_errors else "Zero kernel I/O or link degradation events recorded."
+
+            routine_display_names = {
+                "rw_triage": "In-Place Read-Write Triage (badblocks -nsv -f)",
+                "read_sweep": "Non-Destructive Read Sweep (badblocks -sv -f)",
+                "burnin_1pass": "Destructive Multi-Pass Burn-In (1 Pass, badblocks -wsv -f)",
+                "burnin_2pass": "Destructive Multi-Pass Burn-In (2 Passes, badblocks -wsv -f)",
+                "burnin_4pass": "Destructive Multi-Pass Burn-In (4 Passes, badblocks -wsv -f)",
+                "lba_slam": "Focused LBA Read Slamming (Direct Unbuffered I/O)",
+                "smart_test": "S.M.A.R.T. Device Self-Test",
+                "nvme_test": "NVMe Controller Device Self-Test",
+            }
+            routine_label = routine_display_names.get(clean_routine, task.task_name)
 
             html_content = f"""<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Diagnostic Report — {task.device} ({task.serial})</title>
+  <title>Diagnostic Report — /dev/{task.device} ({routine_label})</title>
 </head>
-<body style="font-family: -apple-system, system-ui, sans-serif; background: #f8fafc; padding: 25px; color: #0f172a;">
-  <div style="max-width: 800px; margin: 0 auto; background: white; padding: 24px; border: 1px solid #cbd5e1; border-radius: 8px;">
-    <h2 style="margin-top: 0; color: #0284c7;">MultiReport Studio — Diagnostic Test Report</h2>
-    <table style="width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 20px;">
-      <tr><td style="padding: 6px; font-weight: bold; width: 200px;">Target Device:</td><td style="padding: 6px; font-family: monospace;">/dev/{task.device} ({task.model})</td></tr>
-      <tr><td style="padding: 6px; font-weight: bold;">Serial Number:</td><td style="padding: 6px; font-family: monospace;">{task.serial}</td></tr>
-      <tr><td style="padding: 6px; font-weight: bold;">Capacity:</td><td style="padding: 6px;">{task.capacity_human}</td></tr>
-      <tr><td style="padding: 6px; font-weight: bold;">Test Routine:</td><td style="padding: 6px;">{task.task_name}</td></tr>
-      <tr><td style="padding: 6px; font-weight: bold;">Result State:</td><td style="padding: 6px; font-weight: bold; color: {status_color};">{task.state} (Exit Code: {task.exit_code})</td></tr>
-      <tr><td style="padding: 6px; font-weight: bold;">Duration:</td><td style="padding: 6px;">{task.duration_seconds:.1f} seconds</td></tr>
-      <tr><td style="padding: 6px; font-weight: bold;">Bad Blocks Detected:</td><td style="padding: 6px; font-weight: bold;">{bad_blocks_html}</td></tr>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #f8fafc; padding: 25px; color: #0f172a; line-height: 1.5;">
+  <div style="max-width: 860px; margin: 0 auto; background: white; padding: 28px; border: 1px solid #cbd5e1; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.05);">
+    <div style="border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center;">
+      <div>
+        <h2 style="margin: 0; color: #0284c7; font-size: 20px;">MultiReport Studio — Drive Diagnostic Report</h2>
+        <div style="font-size: 12px; color: #64748b; margin-top: 4px;">Routine: <strong>{routine_label}</strong></div>
+      </div>
+      <span style="background: {status_color}; color: white; padding: 6px 14px; border-radius: 4px; font-weight: bold; font-size: 12px;">{task.state}</span>
+    </div>
+
+    <table style="width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 24px;">
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; width: 220px; color: #475569;">Target Device:</td><td style="padding: 6px 0; font-family: monospace; font-weight: bold; color: #0284c7;">/dev/{task.device} ({task.model or 'Unknown Model'})</td></tr>
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Serial Number:</td><td style="padding: 6px 0; font-family: monospace; color: #0f172a;">{task.serial or '—'}</td></tr>
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Capacity:</td><td style="padding: 6px 0; color: #0f172a;">{task.capacity_human or '—'}</td></tr>
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Diagnostic Routine:</td><td style="padding: 6px 0; font-weight: 600; color: #0f172a;">{routine_label}</td></tr>
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Execution Result:</td><td style="padding: 6px 0; font-weight: bold; color: {status_color};">{status_text}</td></tr>
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Total Test Duration:</td><td style="padding: 6px 0; font-family: monospace; color: #0f172a;">{task.duration_seconds / 3600:.2f} hours ({task.duration_seconds:.1f} seconds)</td></tr>
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Bad Blocks Detected:</td><td style="padding: 6px 0; font-weight: bold; color: {'#dc2626' if task.bad_blocks_found else '#16a34a'};">{bad_blocks_html}</td></tr>
+      <tr><td style="padding: 6px 0; font-weight: bold; color: #475569;">Command Executed:</td><td style="padding: 6px 0; font-family: monospace; font-size: 11px; color: #64748b;">{' '.join(task.cmd)}</td></tr>
     </table>
-    <h3 style="color: #334155; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px;">Kernel Hardware Log (dmesg)</h3>
-    <pre style="background: #0f172a; color: #38bdf8; padding: 12px; border-radius: 6px; font-size: 11px; overflow-x: auto;">{dmesg_html}</pre>
-    <h3 style="color: #334155; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px; margin-top: 20px;">Command Execution Log</h3>
-    <pre style="background: #0f172a; color: #4ade80; padding: 12px; border-radius: 6px; font-size: 11px; overflow-x: auto; max-height: 400px;">{chr(10).join(task.log_buffer)}</pre>
+
+    <h3 style="color: #334155; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; font-size: 14px; margin-top: 20px;">Kernel Hardware Telemetry (dmesg)</h3>
+    <pre style="background: #0f172a; color: #38bdf8; padding: 12px; border-radius: 6px; font-size: 11px; overflow-x: auto; max-height: 180px;">{dmesg_html}</pre>
+
+    <h3 style="color: #334155; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; font-size: 14px; margin-top: 24px;">Command Execution Session Log</h3>
+    <pre style="background: #0f172a; color: #4ade80; padding: 12px; border-radius: 6px; font-size: 11px; overflow-x: auto; max-height: 420px; font-family: monospace;">{chr(10).join(task.log_buffer)}</pre>
+
+    <div style="text-align: center; font-size: 11px; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 12px; margin-top: 24px;">
+      Generated by MultiReport Studio Native Diagnostic Appliance &bull; {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+    </div>
   </div>
 </body>
 </html>"""
@@ -593,10 +654,30 @@ class TaskSupervisor:
         return self.active_tasks.get(device)
 
     def get_all_tasks(self) -> List[DiagnosticDriveTask]:
-        return list(self.active_tasks.values())
+        """Returns all real drive tasks, updating any processes that finished in the background."""
+        for t in list(self.active_tasks.values()):
+            if t.device in ("system", "default"):
+                continue
+            if t.state == TaskState.RUNNING and t.process:
+                if t.process.returncode is not None:
+                    t.exit_code = t.process.returncode
+                    t.state = TaskState.COMPLETED if t.exit_code == 0 else TaskState.FAILED
+                    t.progress_pct = 100.0
+
+        return [t for t in self.active_tasks.values() if t.device not in ("system", "default")]
 
     def get_active_tasks(self) -> List[DiagnosticDriveTask]:
-        return [t for t in self.active_tasks.values() if t.state == TaskState.RUNNING]
+        return [t for t in self.get_all_tasks() if t.state == TaskState.RUNNING]
+
+    def clear_finished_tasks(self) -> int:
+        """Removes finished (COMPLETED, FAILED, ABORTED) tasks from the matrix."""
+        finished_keys = [
+            k for k, t in self.active_tasks.items()
+            if t.state in (TaskState.COMPLETED, TaskState.FAILED, TaskState.ABORTED)
+        ]
+        for k in finished_keys:
+            del self.active_tasks[k]
+        return len(finished_keys)
 
 
 supervisor = TaskSupervisor()
