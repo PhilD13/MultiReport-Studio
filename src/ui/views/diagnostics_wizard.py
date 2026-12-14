@@ -6,7 +6,7 @@ full-featured surface testing suite supporting parallel batches up to 8 drives,
 one-click in-browser raw SMART exports (JSON and Text formats),
 direct diagnostic report previews, and universal OpenZFS pool maintenance.
 Features media-type routine gating, strict prefix-based mode discrimination,
-and dynamic tile-click diagnostics.
+flicker-free terminal streaming, and dynamic tile-click diagnostics.
 """
 
 import os
@@ -469,7 +469,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                     ui.label("—").classes("w-20 text-center text-slate-400 italic")
                                 else:
                                     pending_color = "text-red-600 font-bold" if d.current_pending_sectors > 0 else "text-slate-500"
-                                    ui.label(str(d.current_pending_sectors)).classes(f"w-20 text-center {pending_color}")
+                                ui.label(str(d.current_pending_sectors)).classes(f"w-20 text-center {pending_color}")
 
                                 if is_sas:
                                     ui.label("—").classes("w-20 text-center text-slate-400 italic")
@@ -951,6 +951,8 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         test_state["active_inspect_dev"] = tasks_to_run[0]["device"]
                         ui.notify(f"Launched {started} diagnostic task(s) successfully!", type="positive")
                         render_batch_matrix.refresh()
+                        update_drive_tabs()
+                        switch_terminal_target(tasks_to_run[0]["device"])
 
                 ui.button("Start Diagnostics Routine", icon="play_arrow", on_click=prepare_and_launch_routine).props("color=primary dense text-xs")
 
@@ -1040,6 +1042,8 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         test_state["active_inspect_dev"] = tasks_to_run[0]["device"]
                         ui.notify(f"Initiated verified destructive wipe on {started} drive(s)!", type="negative")
                         render_batch_matrix.refresh()
+                        update_drive_tabs()
+                        switch_terminal_target(tasks_to_run[0]["device"])
 
                     master_wipe_btn = ui.button(
                         f"CONFIRM & DESTROY ALL DATA ({len(target_disks)} DRIVES)",
@@ -1108,7 +1112,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
             diag_preview_dialog.open()
 
         # =========================================================
-        # SECTION 4: PARALLEL PROGRESS MATRIX & LIVE TERMINAL
+        # SECTION 4: PARALLEL PROGRESS MATRIX & STEADY TERMINAL
         # =========================================================
         matrix_display_container = ui.column().classes("w-full gap-3")
 
@@ -1135,7 +1139,8 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                     count = supervisor.clear_finished_tasks()
                                     test_state["active_inspect_dev"] = ""
                                     render_batch_matrix.refresh()
-                                    render_terminal_card.refresh()
+                                    update_drive_tabs()
+                                    switch_terminal_target("")
                                     ui.notify(f"Cleared {count} finished task card(s).", type="info")
 
                                 ui.button("Clear Finished Tasks", icon="delete_sweep", on_click=clear_finished_action).props("dense flat color=slate text-xs")
@@ -1166,17 +1171,13 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                     if t.current_progress:
                                         ui.label(t.current_progress).classes("text-[10px] text-slate-500 font-mono truncate w-full")
 
-                                    # Action Buttons (Inspect Terminal, View Report, Download, Abort)
+                                    # Action Buttons (Inspect Terminal, View Report, Abort)
                                     with ui.row().classes("justify-between items-center w-full mt-1 border-t pt-1 flex-wrap gap-1"):
-                                        def switch_inspect(dev=t.device):
-                                            test_state["active_inspect_dev"] = dev
-                                            render_terminal_card.refresh()
-
                                         is_selected = test_state["active_inspect_dev"] == t.device
                                         ui.button(
                                             "Inspect" if not is_selected else "Inspecting",
                                             icon="terminal",
-                                            on_click=lambda _, dev=t.device: switch_inspect(dev)
+                                            on_click=lambda _, dev=t.device: switch_terminal_target(dev)
                                         ).props(f"dense flat text-[10px] color={'indigo-9' if is_selected else 'slate'}")
 
                                         if is_completed:
@@ -1192,87 +1193,103 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                                 on_click=lambda _, dev=t.device: supervisor.abort_drive_task(dev)
                                             ).props("dense flat round text-[10px] color=red").tooltip(f"Abort /dev/{t.device}")
 
-                render_terminal_card()
-
-        terminal_card_container = ui.column().classes("w-full")
-
-        @ui.refreshable
-        def render_terminal_card():
-            terminal_card_container.clear()
-            all_tasks = [t for t in supervisor.get_all_tasks() if t.device not in ("system", "default")]
-            active_dev = test_state["active_inspect_dev"]
-
-            target_task: Optional[DiagnosticDriveTask] = None
-            if active_dev:
-                target_task = supervisor.get_task(active_dev)
-            if not target_task and all_tasks:
-                target_task = all_tasks[0]
-                test_state["active_inspect_dev"] = target_task.device
-
-            with terminal_card_container:
-                with ui.card().classes("w-full p-4 bg-slate-900 rounded-lg border border-slate-800 shadow-md gap-2"):
-                    with ui.row().classes("justify-between items-center w-full flex-wrap gap-2"):
-                        with ui.row().classes("items-center gap-2"):
-                            ui.icon("terminal", size="1.3rem").classes("text-emerald-400")
-                            title_tag = f"Live Terminal Stream: /dev/{target_task.device}" if target_task else "Live Terminal Stream"
-                            ui.label(title_tag).classes("font-mono font-bold text-xs text-slate-200")
-
-                        # Drive Tabs Selector
-                        if all_tasks:
-                            with ui.row().classes("items-center gap-1 flex-wrap"):
-                                for t in all_tasks:
-                                    is_active = (target_task and target_task.device == t.device)
-                                    btn_col = "bg-indigo-600 text-white font-bold" if is_active else "bg-slate-800 text-slate-300"
-
-                                    def on_switch(dev=t.device):
-                                        test_state["active_inspect_dev"] = dev
-                                        render_terminal_card.refresh()
-
-                                    ui.button(
-                                        f"/dev/{t.device}",
-                                        on_click=lambda _, dev=t.device: on_switch(dev)
-                                    ).classes(f"text-[10px] px-2 py-0.5 rounded {btn_col}").props("dense flat")
-
-                    # Terminal Box with Log History and In-Place Active Line Prompt
-                    with ui.card().classes("w-full bg-slate-950 p-3 rounded-lg border border-slate-800 shadow-inner"):
-                        log_view = ui.log(max_lines=2000).classes(
-                            "w-full h-64 bg-transparent text-emerald-400 font-mono text-xs p-0 border-none"
-                        )
-
-                        if target_task:
-                            for line in target_task.log_buffer:
-                                log_view.push(line)
-
-                        with ui.row().classes("w-full items-center gap-2 text-emerald-300 font-mono text-xs border-t border-slate-800/80 pt-2 mt-2"):
-                            active_icon = ui.icon("terminal", size="1rem").classes("text-emerald-500")
-                            active_prompt_line = ui.label("Ready").classes("font-mono text-xs truncate flex-1")
-
-                    def tick_terminal_line():
-                        if not target_task:
-                            active_prompt_line.set_text("No task active")
-                            active_icon.classes(remove="animate-pulse")
-                            return
-
-                        is_run = target_task.state == TaskState.RUNNING
-                        if is_run:
-                            active_icon.classes(add="animate-pulse")
-                            if target_task.active_line:
-                                active_prompt_line.set_text(target_task.active_line)
-                            else:
-                                active_prompt_line.set_text("Executing...")
-                        else:
-                            active_icon.classes(remove="animate-pulse")
-                            active_prompt_line.set_text("Idle" if target_task.state == TaskState.IDLE else f"Task {target_task.state}")
-
-                    ui.timer(0.5, tick_terminal_line)
-
         render_batch_matrix()
 
+        # ---------------------------------------------------------
+        # LIVE TERMINAL STREAM (STATIC DOM - FLICKER-FREE)
+        # ---------------------------------------------------------
+        with ui.card().classes("w-full p-4 bg-slate-900 rounded-lg border border-slate-800 shadow-md gap-2"):
+            with ui.row().classes("justify-between items-center w-full flex-wrap gap-2"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.icon("terminal", size="1.3rem").classes("text-emerald-400")
+                    terminal_title = ui.label("Live Terminal Stream").classes("font-mono font-bold text-xs text-slate-200")
+
+                # Drive Tabs Row
+                drive_tabs_row = ui.row().classes("items-center gap-1 flex-wrap")
+
+            # Terminal Box
+            with ui.card().classes("w-full bg-slate-950 p-3 rounded-lg border border-slate-800 shadow-inner"):
+                log_view = ui.log(max_lines=2000).classes(
+                    "w-full h-64 bg-transparent text-emerald-400 font-mono text-xs p-0 border-none"
+                )
+
+                # Prompt Line at bottom
+                with ui.row().classes("w-full items-center gap-2 text-emerald-300 font-mono text-xs border-t border-slate-800/80 pt-2 mt-2"):
+                    active_icon = ui.icon("terminal", size="1rem").classes("text-emerald-500")
+                    active_prompt_line = ui.label("Ready").classes("font-mono text-xs truncate flex-1")
+
+        def switch_terminal_target(dev_name: str):
+            test_state["active_inspect_dev"] = dev_name
+            target = supervisor.get_task(dev_name) if dev_name else None
+            if target:
+                routine_name = target.routine_type or target.task_name
+                terminal_title.set_text(f"Live Terminal Stream: /dev/{target.device} ({routine_name})")
+                log_view.clear()
+                for line in target.log_buffer:
+                    log_view.push(line)
+            else:
+                terminal_title.set_text("Live Terminal Stream")
+                log_view.clear()
+            update_drive_tabs()
+
+        def update_drive_tabs():
+            drive_tabs_row.clear()
+            tasks = [t for t in supervisor.get_all_tasks() if t.device not in ("system", "default")]
+            active_dev = test_state.get("active_inspect_dev", "")
+            if not active_dev and tasks:
+                active_dev = tasks[0].device
+                test_state["active_inspect_dev"] = active_dev
+
+            with drive_tabs_row:
+                for t in tasks:
+                    is_active = (active_dev == t.device)
+                    btn_col = "bg-indigo-600 text-white font-bold" if is_active else "bg-slate-800 text-slate-300 hover:bg-slate-700"
+
+                    ui.button(
+                        f"/dev/{t.device}",
+                        on_click=lambda _, d=t.device: switch_terminal_target(d)
+                    ).classes(f"text-[10px] px-2.5 py-0.5 rounded {btn_col}").props("dense flat")
+
+        def on_log_line_arrived(line: str):
+            active_dev = test_state.get("active_inspect_dev", "")
+            if not active_dev or f"[{active_dev}]" in line or f"/dev/{active_dev}" in line or f"on {active_dev}" in line:
+                log_view.push(line)
+
+        supervisor.register_listener(on_log_line_arrived)
+
+        def update_terminal_prompt():
+            active_dev = test_state.get("active_inspect_dev")
+            target_task = supervisor.get_task(active_dev) if active_dev else None
+            if not target_task:
+                all_t = [t for t in supervisor.get_all_tasks() if t.device not in ("system", "default")]
+                if all_t:
+                    target_task = all_t[0]
+                    test_state["active_inspect_dev"] = target_task.device
+
+            if not target_task:
+                active_prompt_line.set_text("Idle")
+                active_icon.classes(remove="animate-pulse")
+                return
+
+            is_run = target_task.state == TaskState.RUNNING
+            if is_run:
+                active_icon.classes(add="animate-pulse")
+                if target_task.active_line:
+                    active_prompt_line.set_text(target_task.active_line)
+                else:
+                    active_prompt_line.set_text("Executing...")
+            else:
+                active_icon.classes(remove="animate-pulse")
+                active_prompt_line.set_text("Idle" if target_task.state == TaskState.IDLE else f"Task {target_task.state}")
+
+        ui.timer(0.5, update_terminal_prompt)
+
+        # Polling for matrix cards only (Terminal is NOT rebuilt)
         def tick_batch_matrix_polling():
-            # Refresh if tasks are running or if any completed in background
             tasks = [t for t in supervisor.get_all_tasks() if t.device not in ("system", "default")]
             if any(t.state == TaskState.RUNNING for t in tasks):
                 render_batch_matrix.refresh()
+                update_drive_tabs()
 
         ui.timer(1.0, tick_batch_matrix_polling)
 
@@ -1282,6 +1299,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
             if disks:
                 first_dev = next((d.device_path for d in disks if d.drive_type != "RAM"), disks[0].device_path)
                 await select_drive_for_diagnostics(first_dev)
+            update_drive_tabs()
 
         ui.timer(0.2, initial_diag_probe, once=True)
 
