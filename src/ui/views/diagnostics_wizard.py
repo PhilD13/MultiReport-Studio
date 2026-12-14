@@ -4,9 +4,10 @@ Disk diagnostics, thermal telemetry charts, protocol-aware failure triage matrix
 full-featured surface testing suite supporting parallel batches up to 8 drives,
 5-character serial suffix verification gates, live in-place terminal stream emulation,
 one-click in-browser raw SMART exports (JSON and Text formats),
+cluster-aware failing LBA auto-detection, targeted zero-write sector remapping,
 direct diagnostic report previews, and universal OpenZFS pool maintenance.
 Features media-type routine gating, strict prefix-based mode discrimination,
-flicker-free terminal streaming, and dynamic tile-click diagnostics.
+flicker-free terminal streaming, kernel dmesg error extraction, and dynamic tile-click diagnostics.
 """
 
 import os
@@ -43,6 +44,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
         "lba_start": 0,
         "lba_count": 64,
         "lba_loops": 10,
+        "lba_action": "read_slam",              # "read_slam" or "zero_write_remap"
         "badblocks_passes": 1,
         "smart_test_type": "short",
         "nvme_test_type": "short",
@@ -697,7 +699,6 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                 disks = telemetry.latest_disks
                 is_batch = test_state["is_batch_mode"]
 
-                # Resolve target media type and in-use states
                 is_any_flash = False
                 is_nvme_only = False
                 is_any_mounted = False
@@ -718,28 +719,23 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         is_any_mounted = ass.is_mounted or bool(getattr(target, "is_mounted", False))
                         is_any_online_zfs = ass.is_zfs_online
 
-                # Build filtered routine options list based on physical media reality
                 options = []
                 if is_any_flash:
-                    # SOLID-STATE FLASH: Badblocks routines are completely hidden!
                     if is_nvme_only:
                         options.append("NVMe Device Self-Test (nvme-cli)")
                     options.append("SMART Self-Test (smartctl)")
                 elif is_any_online_zfs:
-                    # ACTIVE ONLINE ZFS: Raw badblocks blocked; scrub or SMART recommended
                     options = [
                         "OpenZFS Pool Scrub (Recommended for Live Vdevs)",
                         "SMART Self-Test (smartctl)",
                         "Focused LBA Slamming (Force Sector Remap)",
                     ]
                 elif is_any_mounted:
-                    # MOUNTED FILESYSTEM: Write/Destructive routines blocked
                     options = [
                         "Non-Destructive Surface Sweep (badblocks -sv)",
                         "SMART Self-Test (smartctl)",
                     ]
                 else:
-                    # UNMOUNTED / OFFLINE SPINNERS: Full routine suite available
                     options = [
                         "Non-Destructive Surface Sweep (badblocks -sv)",
                         "In-Place Read-Write Triage (badblocks -nsv -f)",
@@ -766,7 +762,6 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             on_change=lambda e: (test_state.update(mode=e.value), render_params.refresh())
                         ).classes("flex-1 min-w-[340px]").props("outlined dense text-xs")
 
-                        # Strict Prefix-Based Badge Gating (Eliminating Substring Bugs)
                         curr_mode = test_state["mode"]
                         if curr_mode.startswith("In-Place Read-Write"):
                             ui.badge("Tier 1: Preserves ZFS Labels & Data", color="amber-9").props("text-color=white text-xs")
@@ -795,7 +790,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                         "Passes -f flag to allow testing on disks with existing partition tables."
                                     ).classes("text-amber-900 leading-relaxed")
 
-                            # 2. DESTRUCTIVE BURN-IN (badblocks -wsv -f) - Rendered ONLY when Destructive mode is active
+                            # 2. DESTRUCTIVE BURN-IN (badblocks -wsv -f)
                             elif mode.startswith("Destructive"):
                                 with ui.card().classes("w-full p-3 bg-red-50 border border-red-300 gap-2 rounded text-xs"):
                                     with ui.row().classes("items-center justify-between w-full"):
@@ -811,40 +806,75 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                         "Requires 5-character serial number confirmation per drive before execution."
                                     ).classes("text-red-800 leading-relaxed")
 
-                            # 3. FOCUSED LBA SLAMMING
+                            # 3. FOCUSED LBA SLAMMING & TARGETED REMAPPING
                             elif mode.startswith("Focused LBA Slamming"):
-                                with ui.row().classes("w-full gap-3 items-center flex-wrap"):
-                                    ui.number("Target LBA", value=test_state["lba_start"], min=0).bind_value(
-                                        test_state, "lba_start"
-                                    ).classes("w-48").props("outlined dense text-xs")
-                                    ui.number("Block Count", value=test_state["lba_count"], min=1, max=2048).bind_value(
-                                        test_state, "lba_count"
-                                    ).classes("w-28").props("outlined dense text-xs")
-                                    ui.number("Iterations", value=test_state["lba_loops"], min=1, max=100).bind_value(
-                                        test_state, "lba_loops"
-                                    ).classes("w-28").props("outlined dense text-xs")
+                                with ui.card().classes("w-full p-3 bg-slate-50 border border-slate-200 rounded gap-2 text-xs"):
+                                    with ui.row().classes("w-full justify-between items-center flex-wrap gap-2"):
+                                        ui.label("LBA Defect Action:").classes("font-bold text-slate-800")
+                                        action_radio = ui.radio(
+                                            {
+                                                "read_slam": "Direct Read Slamming (Unbuffered Read Stress)",
+                                                "zero_write_remap": "Force Sector Remap (Targeted Direct Zero-Write)",
+                                            },
+                                            value=test_state["lba_action"],
+                                        ).bind_value(test_state, "lba_action").props("dense inline text-xs")
 
-                                    async def auto_detect_lba_action():
-                                        dp = test_state["selected_device"]
-                                        if not dp:
-                                            return
-                                        btn_detect_lba.props("loading")
-                                        lba = await asyncio.to_thread(CommandBuilder.extract_failing_lba, dp)
-                                        btn_detect_lba.props(remove="loading")
-                                        if lba is not None:
-                                            test_state["lba_start"] = lba
-                                            render_params.refresh()
-                                            ui.notify(f"Found failing LBA {lba} from S.M.A.R.T. error logs!", type="positive")
-                                        else:
-                                            ui.notify("No failing LBA found in SMART logs; enter target LBA manually.", type="info")
+                                    if test_state["lba_action"] == "zero_write_remap":
+                                        ui.label(
+                                            "⚠️ Targeted Zero-Write writes unbuffered zeroes to this exact LBA range. "
+                                            "This gives drive firmware the required write command to verify and remap weak sectors to spare tracks."
+                                        ).classes("text-amber-900 font-semibold")
 
-                                    btn_detect_lba = ui.button("Auto-Detect Failing LBA", icon="search", on_click=auto_detect_lba_action).props("dense flat color=indigo text-xs")
+                                    with ui.row().classes("w-full gap-3 items-center flex-wrap mt-1"):
+                                        ui.number("Target Start LBA", value=test_state["lba_start"], min=0).bind_value(
+                                            test_state, "lba_start"
+                                        ).classes("w-44").props("outlined dense text-xs")
+
+                                        ui.number("Sector Count", value=test_state["lba_count"], min=1, max=1000000).bind_value(
+                                            test_state, "lba_count"
+                                        ).classes("w-32").props("outlined dense text-xs")
+
+                                        if test_state["lba_action"] == "read_slam":
+                                            ui.number("Read Loops", value=test_state["lba_loops"], min=1, max=100).bind_value(
+                                                test_state, "lba_loops"
+                                            ).classes("w-28").props("outlined dense text-xs")
+
+                                        async def auto_detect_lba_action():
+                                            dp = test_state["selected_device"]
+                                            if not dp:
+                                                return
+                                            btn_detect_lba.props("loading")
+                                            start_lba, count, all_lbas = await asyncio.to_thread(CommandBuilder.extract_failing_lba_range, dp)
+                                            btn_detect_lba.props(remove="loading")
+                                            if start_lba is not None:
+                                                test_state["lba_start"] = start_lba
+                                                test_state["lba_count"] = count
+                                                render_params.refresh()
+                                                if len(all_lbas) > 1:
+                                                    kb_size = round(count * 512 / 1024, 1)
+                                                    mb_size = round(kb_size / 1024, 2)
+                                                    ui.notify(
+                                                        f"Auto-detected {len(all_lbas)} failing sectors! Cluster range: {start_lba} to {start_lba + count} ({mb_size} MB)",
+                                                        type="positive"
+                                                    )
+                                                else:
+                                                    ui.notify(f"Auto-detected failing sector LBA {all_lbas[0]}!", type="positive")
+                                            else:
+                                                ui.notify("No failing LBA found in dmesg or SMART logs; enter target LBA manually.", type="info")
+
+                                        btn_detect_lba = ui.button(
+                                            "Auto-Detect Failing LBA Cluster",
+                                            icon="search",
+                                            on_click=auto_detect_lba_action,
+                                        ).props("dense flat color=indigo text-xs").tooltip(
+                                            "Scans dmesg and SMART error logs for all failing sectors and sets the cluster bounds"
+                                        )
 
                             # 4. SMART SELF-TEST
                             elif mode.startswith("SMART Self-Test"):
                                 with ui.row().classes("gap-4 items-center"):
                                     ui.radio(
-                                        {"short": "Short Test (2 mins)", "long": "Extended / Long Test", "abort": "Abort Active Test"},
+                                        {"short": "Short Test (Monitored countdown)", "long": "Extended / Long Test", "abort": "Abort Active Test"},
                                         value=test_state["smart_test_type"]
                                     ).bind_value(test_state, "smart_test_type").props("dense inline text-xs")
 
@@ -881,6 +911,8 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     is_destructive = mode.startswith("Destructive")
                     is_inplace = mode.startswith("In-Place Read-Write")
                     is_non_destructive = mode.startswith("Non-Destructive")
+                    is_lba_tool = mode.startswith("Focused LBA Slamming")
+                    is_zero_write = is_lba_tool and test_state.get("lba_action") == "zero_write_remap"
 
                     targets: List[DiskTelemetry] = []
                     if is_batch:
@@ -910,13 +942,16 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         if is_inplace and not ass.is_safe_non_destructive_rw:
                             ui.notify(f"Drive /dev/{t.name} cannot run read-write triage: {ass.status_badge}", type="negative")
                             return
+                        if is_zero_write and (ass.is_zfs_online or ass.is_mounted or t.pool):
+                            ui.notify(f"Drive /dev/{t.name} is in an active pool or mounted! Zero-writes are blocked.", type="negative")
+                            return
 
                     # Destructive Confirmation Gate (5-Character Serial Number Suffix)
                     if is_destructive:
                         open_batch_destructive_modal(targets)
                         return
 
-                    # Launch Non-Destructive, Triage, or SMART Tasks
+                    # Launch Non-Destructive, Triage, LBA, or SMART Tasks
                     tasks_to_run = []
                     for t in targets:
                         if is_non_destructive:
@@ -925,9 +960,13 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         elif is_inplace:
                             cmd = CommandBuilder.build_badblocks_cmd(t.device_path, t.capacity_bytes, mode="non_destructive", force=True)
                             t_name = f"R/W Triage ({t.name})"
-                        elif mode.startswith("Focused LBA Slamming"):
-                            cmd = CommandBuilder.build_lba_slam_cmd(t.device_path, test_state["lba_start"], test_state["lba_count"], test_state["lba_loops"])
-                            t_name = f"LBA Slam ({t.name})"
+                        elif is_lba_tool:
+                            if is_zero_write:
+                                cmd = CommandBuilder.build_lba_repair_cmd(t.device_path, test_state["lba_start"], test_state["lba_count"])
+                                t_name = f"LBA Remap ({t.name})"
+                            else:
+                                cmd = CommandBuilder.build_lba_slam_cmd(t.device_path, test_state["lba_start"], test_state["lba_count"], test_state["lba_loops"])
+                                t_name = f"LBA Slam ({t.name})"
                         elif mode.startswith("SMART Self-Test"):
                             cmd = CommandBuilder.build_smartctl_test_cmd(t.device_path, test_state["smart_test_type"])
                             t_name = f"SMART {test_state['smart_test_type'].upper()} ({t.name})"
@@ -1088,7 +1127,6 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
             preview_frame_container = ui.column().classes("w-full flex-1")
 
         def open_diagnostic_report_preview(task: DiagnosticDriveTask):
-            # Locate report file path
             report_p = task.report_path
             if not report_p or not report_p.exists():
                 diag_dir = Path("/reports/diagnostics")
@@ -1196,7 +1234,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
         render_batch_matrix()
 
         # ---------------------------------------------------------
-        # LIVE TERMINAL STREAM (STATIC DOM - FLICKER-FREE)
+        # LIVE TERMINAL STREAM (STATIC DOM - FLICKER-FREE & UNFILTERED)
         # ---------------------------------------------------------
         with ui.card().classes("w-full p-4 bg-slate-900 rounded-lg border border-slate-800 shadow-md gap-2"):
             with ui.row().classes("justify-between items-center w-full flex-wrap gap-2"):
@@ -1250,9 +1288,13 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                         on_click=lambda _, d=t.device: switch_terminal_target(d)
                     ).classes(f"text-[10px] px-2.5 py-0.5 rounded {btn_col}").props("dense flat")
 
-        def on_log_line_arrived(line: str):
+        # Unfiltered, device-targeted log listener
+        def on_log_line_arrived(line: str, dev: Optional[str] = None):
             active_dev = test_state.get("active_inspect_dev", "")
-            if not active_dev or f"[{active_dev}]" in line or f"/dev/{active_dev}" in line or f"on {active_dev}" in line:
+            if dev is not None:
+                if not active_dev or dev == active_dev:
+                    log_view.push(line)
+            else:
                 log_view.push(line)
 
         supervisor.register_listener(on_log_line_arrived)
@@ -1284,7 +1326,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
 
         ui.timer(0.5, update_terminal_prompt)
 
-        # Polling for matrix cards only (Terminal is NOT rebuilt)
+        # Polling for matrix cards only (Terminal DOM is preserved)
         def tick_batch_matrix_polling():
             tasks = [t for t in supervisor.get_all_tasks() if t.device not in ("system", "default")]
             if any(t.state == TaskState.RUNNING for t in tasks):

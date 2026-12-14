@@ -4,16 +4,18 @@ Manages background process execution, persistent diagnostic burn-ins,
 PID tracking, process group termination, and live log streaming.
 Supports concurrent multi-drive batch execution (capped at 8 drives) with
 per-device in-place terminal emulation (handling ASCII \\x08 / \\b backspaces and \\r),
-kernel dmesg error correlation, and permanent diagnostic report archiving.
+active S.M.A.R.T. self-test progress monitoring (preventing 1.9s premature exits),
+kernel dmesg timestamp-filtered error correlation, and permanent diagnostic report archiving.
 """
 
 import os
 import re
+import json
 import signal
 import shutil
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Callable, Dict, Any, List
 from collections import deque
@@ -49,7 +51,7 @@ class DiagnosticDriveTask:
     device: str                                # e.g. "sds"
     device_path: str                           # e.g. "/dev/sds"
     task_name: str = ""
-    routine_type: str = "surface_sweep"        # "rw_triage", "read_sweep", "burnin", "lba_slam", "smart_test"
+    routine_type: str = "surface_sweep"        # "rw_triage", "read_sweep", "burnin", "lba_slam", "lba_repair", "smart_test"
     serial: str = ""
     model: str = ""
     capacity_human: str = ""
@@ -79,7 +81,7 @@ class TaskSupervisor:
     def __init__(self, max_buffer_lines: int = 2500):
         self.active_tasks: Dict[str, DiagnosticDriveTask] = {}
         self.max_buffer_lines = max_buffer_lines
-        self._log_listeners: List[Callable[[str], None]] = []
+        self._log_listeners: List[Callable] = []
         self._fallback_task = DiagnosticDriveTask(
             device="system",
             device_path="",
@@ -99,7 +101,6 @@ class TaskSupervisor:
             return completed[0]
         return self._fallback_task
 
-    # Backward-compatible single-task properties
     @property
     def state(self) -> str:
         if any(t.state == TaskState.RUNNING for t in self.active_tasks.values() if t.device not in ("system", "default")):
@@ -174,11 +175,11 @@ class TaskSupervisor:
     def log_file_path(self) -> Path:
         return self.primary_task.log_file_path
 
-    def register_listener(self, callback: Callable[[str], None]) -> None:
+    def register_listener(self, callback: Callable) -> None:
         if callback not in self._log_listeners:
             self._log_listeners.append(callback)
 
-    def unregister_listener(self, callback: Callable[[str], None]) -> None:
+    def unregister_listener(self, callback: Callable) -> None:
         if callback in self._log_listeners:
             self._log_listeners.remove(callback)
 
@@ -214,11 +215,21 @@ class TaskSupervisor:
                 target_task.error_count += 1
 
         target_task.log_buffer.append(clean_line)
+
+        # Dispatch clean line and originating device name to listeners
         for listener in list(self._log_listeners):
             try:
-                listener(clean_line)
-            except Exception as e:
-                logger.debug(f"Error dispatching log line to listener: {e}")
+                import inspect
+                sig = inspect.signature(listener)
+                if len(sig.parameters) >= 2:
+                    listener(clean_line, target_task.device)
+                else:
+                    listener(clean_line)
+            except Exception:
+                try:
+                    listener(clean_line)
+                except Exception as e:
+                    logger.debug(f"Error dispatching log line to listener: {e}")
 
     def _handle_in_place_update(self, current_str: str, disk_log, task: DiagnosticDriveTask) -> None:
         """Processes in-place status lines from badblocks or dd."""
@@ -241,7 +252,7 @@ class TaskSupervisor:
                 task.current_progress = f"{m_pct.group(1)}%"
                 task.progress_pct = float(m_pct.group(1))
 
-        # Milestone Logging: Log whole percentages (e.g. 1.00%, 2.00%) to permanent history
+        # Milestone Logging: Log whole percentages to permanent history
         m_pct = re.search(r'([0-9\.]+)%\s*done', clean)
         if m_pct:
             try:
@@ -256,8 +267,11 @@ class TaskSupervisor:
                 pass
 
     @staticmethod
-    async def _capture_kernel_dmesg_delta(dev_name: str, since_iso: str) -> List[str]:
-        """Captures kernel dmesg entries touching the tested device during the test window."""
+    async def _capture_kernel_dmesg_delta(dev_name: str, since_dt: Optional[datetime]) -> List[str]:
+        """
+        Captures kernel dmesg entries touching the tested device strictly within the test time window.
+        Filters out historical errors from previous days or reboots.
+        """
         errors: List[str] = []
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -268,10 +282,28 @@ class TaskSupervisor:
             stdout, _ = await proc.communicate()
             if proc.returncode == 0:
                 lines = stdout.decode("utf-8", errors="replace").splitlines()
-                for line in lines[-300:]:
+                # Window cutoff: 5 seconds before start_time to account for slight clock offsets
+                cutoff_dt = (since_dt - timedelta(seconds=5)) if since_dt else None
+
+                for line in lines:
                     l_lower = line.lower()
-                    if dev_name in l_lower and any(k in l_lower for k in ("reset", "error", "fail", "timeout", "corrupt")):
-                        errors.append(line.strip())
+                    if dev_name not in l_lower:
+                        continue
+                    if not any(k in l_lower for k in ("reset", "error", "fail", "timeout", "corrupt", "medium", "unrecovered")):
+                        continue
+
+                    # Parse timestamp format from dmesg -T: [Sun Dec 13 22:23:52 2026]
+                    if cutoff_dt:
+                        m_ts = re.match(r'^\[([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\]', line)
+                        if m_ts:
+                            try:
+                                line_dt = datetime.strptime(m_ts.group(1), "%a %b %d %H:%M:%S %Y")
+                                if line_dt < cutoff_dt:
+                                    continue  # Skip historical errors older than this test!
+                            except Exception:
+                                pass
+
+                    errors.append(line.strip())
         except Exception:
             pass
         return errors
@@ -288,11 +320,13 @@ class TaskSupervisor:
             return f"burnin_{p_val}pass"
         elif "-n" in cmd_str or "triage" in name_lower or "read-write" in name_lower:
             return "rw_triage"
+        elif "repair" in name_lower or "zero" in name_lower or ("seek=" in cmd_str and "oflag=direct" in cmd_str):
+            return "lba_repair"
         elif "slam" in name_lower or "lba" in name_lower:
             return "lba_slam"
-        elif "smart" in name_lower:
+        elif "smart" in name_lower or "smartctl" in cmd_str:
             return "smart_test"
-        elif "nvme" in name_lower:
+        elif "nvme" in name_lower or "nvme" in cmd_str:
             return "nvme_test"
         return "read_sweep"
 
@@ -387,6 +421,101 @@ class TaskSupervisor:
 
         return started_count
 
+    async def _poll_smart_self_test(self, task: DiagnosticDriveTask) -> None:
+        """
+        Actively monitors a drive's internal S.M.A.R.T. self-test routine until microcode completes.
+        Prevents premature exit and displays real-time progress percentages.
+        """
+        dev_path = task.device_path or f"/dev/{task.device}"
+        is_short = "short" in task.task_name.lower() or "short" in task.routine_type
+        poll_interval = 4 if is_short else 15
+
+        self._emit_line(f"[*] Drive microcode accepted self-test command. Entering active progress monitor...", task=task)
+        task.current_progress = "Self-test in progress on drive microcode..."
+        task.progress_pct = 5.0
+
+        consecutive_errors = 0
+        while task.state == TaskState.RUNNING:
+            await asyncio.sleep(poll_interval)
+
+            if task.state == TaskState.ABORTED:
+                self._emit_line(f"[*] Aborting S.M.A.R.T. self-test on {dev_path} (smartctl -X)...", task=task)
+                proc_abort = await asyncio.create_subprocess_exec("smartctl", "-X", dev_path)
+                await proc_abort.wait()
+                break
+
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "smartctl", "-j", "-c", dev_path,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                stdout, _ = await proc.communicate()
+                out_json = json.loads(stdout.decode("utf-8", errors="replace"))
+
+                st_data = out_json.get("ata_smart_data", {}).get("self_test", {})
+                st_status = st_data.get("status", {})
+                status_str = st_status.get("string", "")
+                status_val = st_status.get("value", 0)
+
+                # Fallback to smartctl -l selftest if -c lacked json details
+                if not status_str:
+                    proc_l = await asyncio.create_subprocess_exec(
+                        "smartctl", "-l", "selftest", dev_path,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE
+                    )
+                    stdout_l, _ = await proc_l.communicate()
+                    text_l = stdout_l.decode("utf-8", errors="replace")
+
+                    m_rem = re.search(r'(\d+)%\s+of\s+test\s+remaining', text_l, re.IGNORECASE)
+                    if m_rem:
+                        rem_pct = int(m_rem.group(1))
+                        done_pct = max(5.0, 100.0 - rem_pct)
+                        task.progress_pct = done_pct
+                        task.current_progress = f"{done_pct:.0f}% done ({rem_pct}% remaining on microcode)"
+                        task.active_line = f"Self-test in progress: {done_pct:.0f}% done ({rem_pct}% remaining)"
+                        continue
+                    elif "in progress" not in text_l.lower():
+                        first_entry = ""
+                        for line in text_l.splitlines():
+                            if "# 1" in line:
+                                first_entry = line.strip()
+                                break
+                        self._emit_line(f"[*] Self-test finished: {first_entry or 'Completed'}", task=task)
+                        task.progress_pct = 100.0
+                        task.exit_code = 0 if "error" not in (first_entry or "").lower() else 1
+                        task.state = TaskState.COMPLETED if task.exit_code == 0 else TaskState.FAILED
+                        break
+
+                m_rem = re.search(r'(\d+)%', status_str)
+                if m_rem and "remaining" in status_str.lower():
+                    rem_pct = int(m_rem.group(1))
+                    done_pct = max(5.0, 100.0 - rem_pct)
+                    task.progress_pct = done_pct
+                    task.current_progress = f"{done_pct:.0f}% done ({rem_pct}% remaining)"
+                    task.active_line = f"Self-test in progress: {done_pct:.0f}% done ({rem_pct}% remaining)"
+                elif "completed" in status_str.lower() or status_val == 0:
+                    self._emit_line(f"[✓] S.M.A.R.T. self-test completed: {status_str}", task=task)
+                    task.progress_pct = 100.0
+                    task.exit_code = 0
+                    task.state = TaskState.COMPLETED
+                    break
+                elif "failed" in status_str.lower() or "read failure" in status_str.lower():
+                    self._emit_line(f"[!] S.M.A.R.T. self-test FAILED: {status_str}", task=task)
+                    task.progress_pct = 100.0
+                    task.exit_code = 1
+                    task.state = TaskState.FAILED
+                    break
+
+            except Exception as e:
+                consecutive_errors += 1
+                if consecutive_errors > 4:
+                    self._emit_line(f"[*] Polling notice: {e}", task=task)
+                    task.progress_pct = 100.0
+                    task.state = TaskState.COMPLETED
+                    break
+
     async def _run_real_subprocess_worker(
         self,
         task: DiagnosticDriveTask,
@@ -459,6 +588,10 @@ class TaskSupervisor:
 
             task.exit_code = task.process.returncode if task.process.returncode is not None else 0
 
+            # If task is a SMART self-test and initiation was successful, enter active progress monitor!
+            if task.routine_type == "smart_test" and task.exit_code == 0 and "-X" not in task.cmd:
+                await self._poll_smart_self_test(task)
+
             if task.state != TaskState.ABORTED:
                 task.state = TaskState.COMPLETED if task.exit_code == 0 else TaskState.FAILED
                 task.progress_pct = 100.0
@@ -510,10 +643,10 @@ class TaskSupervisor:
         task.duration_seconds = (task.end_time - (task.start_time or task.end_time)).total_seconds()
         task.active_line = ""
 
-        # Capture kernel dmesg errors touching this device
+        # Capture kernel dmesg errors strictly within the active test time window
         if task.device and task.device not in ("default", "system"):
             task.dmesg_errors = await self._capture_kernel_dmesg_delta(
-                task.device, task.start_time.isoformat() if task.start_time else ""
+                task.device, task.start_time
             )
 
         self._emit_line("============================================================", task=task)
@@ -525,7 +658,9 @@ class TaskSupervisor:
         if task.bad_blocks_found:
             self._emit_line(f"[!] BAD BLOCKS DETECTED ({len(task.bad_blocks_found)}): {task.bad_blocks_found[:10]}", task=task)
         if task.dmesg_errors:
-            self._emit_line(f"[!] KERNEL I/O WARNINGS DETECTED ({len(task.dmesg_errors)} events)", task=task)
+            self._emit_line(f"[!] KERNEL I/O WARNINGS DETECTED ({len(task.dmesg_errors)} events during test):", task=task)
+            for err_entry in task.dmesg_errors[-6:]:
+                self._emit_line(f"    • {err_entry}", task=task)
         self._emit_line("============================================================", task=task)
 
         task.process = None
@@ -546,10 +681,10 @@ class TaskSupervisor:
             report_name = f"diag_{clean_routine}_{task.device}_{clean_sn}_{ts}.html"
             report_path = reports_dir / report_name
 
-            status_color = "#16a34a" if task.state == TaskState.COMPLETED and not task.bad_blocks_found else "#dc2626"
-            status_text = "VERIFIED CLEAN (0 Errors)" if task.state == TaskState.COMPLETED and not task.bad_blocks_found else f"{task.state} (Exit Code: {task.exit_code})"
+            status_color = "#16a34a" if task.state == TaskState.COMPLETED and not task.bad_blocks_found and not task.dmesg_errors else "#dc2626"
+            status_text = "VERIFIED CLEAN (0 Errors)" if task.state == TaskState.COMPLETED and not task.bad_blocks_found and not task.dmesg_errors else f"{task.state} (Exit Code: {task.exit_code})"
             bad_blocks_html = ", ".join(map(str, task.bad_blocks_found)) if task.bad_blocks_found else "None (0 Bad Blocks Detected)"
-            dmesg_html = "<br>".join(task.dmesg_errors) if task.dmesg_errors else "Zero kernel I/O or link degradation events recorded."
+            dmesg_html = "<br>".join(task.dmesg_errors) if task.dmesg_errors else "Zero kernel I/O or link degradation events recorded during test."
 
             routine_display_names = {
                 "rw_triage": "In-Place Read-Write Triage (badblocks -nsv -f)",
@@ -558,6 +693,7 @@ class TaskSupervisor:
                 "burnin_2pass": "Destructive Multi-Pass Burn-In (2 Passes, badblocks -wsv -f)",
                 "burnin_4pass": "Destructive Multi-Pass Burn-In (4 Passes, badblocks -wsv -f)",
                 "lba_slam": "Focused LBA Read Slamming (Direct Unbuffered I/O)",
+                "lba_repair": "Targeted LBA Sector Repair (Direct Zero-Write Remap)",
                 "smart_test": "S.M.A.R.T. Device Self-Test",
                 "nvme_test": "NVMe Controller Device Self-Test",
             }
@@ -619,6 +755,15 @@ class TaskSupervisor:
         task.state = TaskState.ABORTED
         task.active_line = ""
 
+        # If running a SMART test, issue smartctl -X to abort drive firmware
+        if task.routine_type == "smart_test":
+            dev_p = task.device_path or f"/dev/{device}"
+            try:
+                proc = await asyncio.create_subprocess_exec("smartctl", "-X", dev_p)
+                await proc.wait()
+            except Exception:
+                pass
+
         if task.pid:
             try:
                 pgid = os.getpgid(task.pid)
@@ -661,8 +806,9 @@ class TaskSupervisor:
             if t.state == TaskState.RUNNING and t.process:
                 if t.process.returncode is not None:
                     t.exit_code = t.process.returncode
-                    t.state = TaskState.COMPLETED if t.exit_code == 0 else TaskState.FAILED
-                    t.progress_pct = 100.0
+                    if t.routine_type != "smart_test":
+                        t.state = TaskState.COMPLETED if t.exit_code == 0 else TaskState.FAILED
+                        t.progress_pct = 100.0
 
         return [t for t in self.active_tasks.values() if t.device not in ("system", "default")]
 

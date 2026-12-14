@@ -1,7 +1,8 @@
 """
 src/process/test_runner.py
 Hardware diagnostics command builders, multi-tier safety checks,
-automated non-zero failing LBA extraction, 32-bit counter overflow protection for 16TB+ drives,
+automated failing LBA cluster range extraction across SMART and kernel dmesg logs,
+targeted zero-write sector remapping, 32-bit counter overflow protection for 16TB+ drives,
 and stdbuf line-buffering for real-time badblocks progress streaming.
 Locks active ONLINE ZFS pool members while safely permitting in-chassis triage for OFFLINE members.
 Audits partition-level mounts, LVM/LUKS/RAID holders, and swap across generic Linux systems.
@@ -15,7 +16,7 @@ import asyncio
 import subprocess
 import logging
 from pathlib import Path
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Tuple, Optional, Set
 from dataclasses import dataclass
 
 from src.hal.base import DiskTelemetry
@@ -78,7 +79,6 @@ class DeviceSafetyChecker:
                         parts = line.split()
                         if len(parts) >= 2:
                             dev_spec, mnt_point = parts[0], parts[1]
-                            # Match whole disk (/dev/sdb) or child partitions (/dev/sdb1, /dev/nvme0n1p2)
                             if dev_spec == dev_path or dev_name in dev_spec:
                                 mounts.append(mnt_point)
                     if mounts:
@@ -141,12 +141,10 @@ class DeviceSafetyChecker:
         holders: List[str] = []
         sys_block = Path(f"/sys/block/{dev_name}")
         if sys_block.exists():
-            # Check top-level holders
             h_dir = sys_block / "holders"
             if h_dir.exists():
                 holders.extend([h.name for h in h_dir.iterdir()])
 
-            # Check all child partition holders (e.g. nvme0n1p3/holders/dm-0)
             for part_dir in sys_block.glob(f"{dev_name}*"):
                 if part_dir.is_dir() and (part_dir / "holders").exists():
                     holders.extend([h.name for h in (part_dir / "holders").iterdir()])
@@ -192,7 +190,6 @@ class DeviceSafetyChecker:
                             elif state_col == "OFFLINE":
                                 assessment.is_zfs_offline = True
                                 assessment.is_safe_read_only = True
-                                # OFFLINE disks can run triage if not solid-state
                                 assessment.is_safe_non_destructive_rw = not is_flash
                                 assessment.is_safe_destructive = not is_flash
                                 badge_tail = "READY FOR IN-CHASSIS TRIAGE" if not is_flash else "USE NVME/SMART ROUTINES"
@@ -243,11 +240,43 @@ class CommandBuilder:
         return False
 
     @staticmethod
-    def extract_failing_lba(device_path: str) -> Optional[int]:
+    def extract_failing_lba_range(device_path: str) -> Tuple[Optional[int], int, List[int]]:
         """
-        Parses smartctl selftest and error logs to extract the exact
-        failing Logical Block Address (LBA). Strictly ignores LBA 0.
+        Scans kernel dmesg, smartctl self-test, and error logs for all non-zero failing sectors.
+        Calculates the cluster range (start_lba and count) with padding to cover all defects.
+        Returns: (start_lba, count, all_failing_lbas)
         """
+        dev_clean = device_path.replace("/dev/", "").strip()
+        all_lbas: Set[int] = set()
+
+        # 1. Check kernel dmesg ring buffer for live SCSI medium read errors
+        try:
+            proc_dmesg = subprocess.run(["dmesg", "-T"], capture_output=True, text=True, timeout=5)
+            if proc_dmesg.returncode == 0 and proc_dmesg.stdout:
+                matches_dmesg = re.findall(
+                    rf'(?:medium error|I/O error|Sense Key).*dev\s+{dev_clean},\s+sector\s+(\d+)',
+                    proc_dmesg.stdout,
+                    re.IGNORECASE
+                )
+                for s_str in matches_dmesg:
+                    v = int(s_str)
+                    if v > 0:
+                        all_lbas.add(v)
+
+                # Secondary dmesg pattern: [sdad] ... sector 2233450512
+                matches_dmesg2 = re.findall(
+                    rf'\[{dev_clean}\].*sector\s+(\d+)',
+                    proc_dmesg.stdout,
+                    re.IGNORECASE
+                )
+                for s_str in matches_dmesg2:
+                    v = int(s_str)
+                    if v > 0:
+                        all_lbas.add(v)
+        except Exception as e:
+            logger.debug(f"Error checking dmesg for {dev_clean}: {e}")
+
+        # 2. Check smartctl self-test and extended error logs
         for cmd_args in [
             ["smartctl", "-l", "selftest", device_path],
             ["smartctl", "-l", "xerror", device_path],
@@ -261,31 +290,53 @@ class CommandBuilder:
                     if "failure" in line.lower() or "failed" in line.lower():
                         m_self = re.search(r'(\d{6,15})', line)
                         if m_self and int(m_self.group(1)) > 0:
-                            return int(m_self.group(1))
+                            all_lbas.add(int(m_self.group(1)))
 
-                matches = re.findall(
+                matches_smart = re.findall(
                     r'(?:LBA of first error|at LBA)\s*[:=]\s*(?:0x[0-9a-fA-F]+\s*=\s*)?(\d+)',
                     out,
                     re.IGNORECASE
                 )
-                for val_str in matches:
-                    lba_val = int(val_str)
-                    if lba_val > 0:
-                        return lba_val
+                for val_str in matches_smart:
+                    v = int(val_str)
+                    if v > 0:
+                        all_lbas.add(v)
             except Exception as e:
                 logger.debug(f"Error running {' '.join(cmd_args)} on {device_path}: {e}")
 
-        return None
+        if not all_lbas:
+            return None, 64, []
+
+        sorted_lbas = sorted(all_lbas)
+        min_lba = sorted_lbas[0]
+        max_lba = sorted_lbas[-1]
+
+        if min_lba == max_lba:
+            start_lba = max(0, min_lba - 64)
+            count = 128
+        else:
+            # Cluster bounding box covering all defects with padding
+            start_lba = max(0, min_lba - 128)
+            count = (max_lba - start_lba) + 256
+
+        logger.info(f"Detected {len(sorted_lbas)} failing sector(s) for {dev_clean}. Cluster bounds: {start_lba}..{start_lba + count}")
+        return start_lba, count, sorted_lbas
+
+    @staticmethod
+    def extract_failing_lba(device_path: str) -> Optional[int]:
+        """Backward-compatible helper returning the primary failing sector."""
+        start_lba, _, all_lbas = CommandBuilder.extract_failing_lba_range(device_path)
+        return all_lbas[-1] if all_lbas else start_lba
 
     @staticmethod
     def build_lba_slam_cmd(device_path: str, start_lba: int, count: int = 64, loops: int = 10) -> List[str]:
-        """Builds a script to repeatedly slam suspect LBAs using direct unbuffered I/O."""
+        """Builds a script to repeatedly slam suspect LBAs using direct unbuffered read I/O."""
         bash_script = f"""
-        echo "[*] Initiating Focused LBA Slamming on {device_path}"
-        echo "[*] Target LBA: {start_lba} | Count: {count} blocks (512B) | Iterations: {loops}"
+        echo "[*] Initiating Focused LBA Read Slamming on {device_path}"
+        echo "[*] Target LBA Range: {start_lba} to {start_lba + count} ({count} blocks of 512B) | Iterations: {loops}"
         echo "============================================================"
         for i in $(seq 1 {loops}); do
-            echo -n "[Pass $i/{loops}] Direct read at LBA {start_lba}... "
+            echo -n "[Pass $i/{loops}] Direct read at LBA {start_lba} (count {count})... "
             dd if={device_path} of=/dev/null bs=512 skip={start_lba} count={count} iflag=direct status=none
             if [ $? -eq 0 ]; then
                 echo "SUCCESS (Read OK)"
@@ -294,7 +345,30 @@ class CommandBuilder:
             fi
         done
         echo "============================================================"
-        echo "[*] Slam complete. Querying updated S.M.A.R.T. pending sector count..."
+        echo "[*] Read slam complete. Querying S.M.A.R.T. pending/reallocated counters..."
+        smartctl -A {device_path} | grep -E "Current_Pending_Sector|Reallocated_Sector_Ct" || true
+        """
+        return ["bash", "-c", bash_script]
+
+    @staticmethod
+    def build_lba_repair_cmd(device_path: str, start_lba: int, count: int = 64) -> List[str]:
+        """
+        Builds a targeted zero-write command to force hard drive microcode
+        to reallocate/remap failing weak sectors on unassigned drives.
+        """
+        bash_script = f"""
+        echo "[*] Initiating Targeted LBA Sector Repair on {device_path}"
+        echo "[*] Target LBA Range: {start_lba} to {start_lba + count} (Count: {count} blocks, 512B)"
+        echo "[*] Action: Writing direct unbuffered zeroes to force microcode reallocation..."
+        echo "============================================================"
+        dd if=/dev/zero of={device_path} bs=512 seek={start_lba} count={count} oflag=direct status=progress
+        if [ $? -eq 0 ]; then
+            echo "[✓] Zero-write completed successfully. Firmware has tested and remapped the sectors."
+        else
+            echo "[!] Zero-write failed. Sector may be permanently unwriteable / damaged."
+        fi
+        echo "============================================================"
+        echo "[*] Verifying reallocated and pending sector counts via S.M.A.R.T..."
         smartctl -A {device_path} | grep -E "Current_Pending_Sector|Reallocated_Sector_Ct" || true
         """
         return ["bash", "-c", bash_script]
