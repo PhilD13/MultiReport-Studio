@@ -15,7 +15,8 @@
     "schedule_time": "08:00",
     "schedule_days": ["1", "2", "3", "4", "5", "6", "7"],
     "schedule_cron": "0 8 * * *",
-    "schedule_auto_email": true
+    "schedule_auto_email": true,
+    "schedule_catchup_missed": false
   },
   "notifications": {
     "email_enabled": true,

@@ -1,8 +1,8 @@
 """
 src/core/cache.py
-Persistent hardware topology and telemetry state caching under /config/user/cache/.
-Enables cold-boot instant UI mounting (< 50ms) across 200+ drive installations
-before background hardware scanning and smartctl subprocesses complete.
+Persistent hardware topology, telemetry state, and scheduler run history caching
+under /config/user/cache/.
+Enables cold-boot instant UI mounting (< 50ms) and prevents redundant scheduled runs on reboot.
 """
 
 import os
@@ -31,6 +31,7 @@ def _resolve_cache_dir() -> Path:
 CACHE_DIR = _resolve_cache_dir()
 TOPOLOGY_CACHE_FILE = CACHE_DIR / "hardware_topology_snapshot.json"
 TELEMETRY_CACHE_FILE = CACHE_DIR / "telemetry_snapshot.json"
+SCHEDULER_STATE_FILE = CACHE_DIR / "scheduler_state.json"
 
 from src.core.chassis.models_hardware import HardwareTopologySnapshot
 from src.hal.base import DiskTelemetry, PoolTelemetry
@@ -65,7 +66,7 @@ def _read_json_file(filepath: Path) -> Optional[Dict[str, Any]]:
 
 
 class StateCacheManager:
-    """Manages persistent disk caching of hardware topologies and live telemetry."""
+    """Manages persistent disk caching of hardware topologies, live telemetry, and scheduler state."""
 
     @classmethod
     def save_topology(cls, snapshot: HardwareTopologySnapshot) -> bool:
@@ -146,3 +147,31 @@ class StateCacheManager:
             return "Cached (< 1m ago)"
         mins = int(elapsed // 60)
         return f"Cached ({mins}m ago)"
+
+    @classmethod
+    def save_scheduler_state(
+        cls,
+        date_str: str,
+        timestamp: Optional[float] = None,
+        status: str = "",
+        report_file: str = "",
+    ) -> bool:
+        """Persists scheduler execution state to /config/user/cache/scheduler_state.json."""
+        payload = {
+            "last_run_date": date_str,
+            "last_run_timestamp": timestamp or time.time(),
+            "last_run_status": status,
+            "last_run_file": report_file,
+        }
+        ok = _atomic_write_json(SCHEDULER_STATE_FILE, payload)
+        if ok:
+            logger.debug(f"Persisted scheduler state (Date: {date_str}, Status: {status}) to disk.")
+        return ok
+
+    @classmethod
+    def load_scheduler_state(cls) -> Dict[str, Any]:
+        """Loads persistent scheduler state from /config/user/cache/scheduler_state.json."""
+        data = _read_json_file(SCHEDULER_STATE_FILE)
+        if data and isinstance(data, dict):
+            return data
+        return {}

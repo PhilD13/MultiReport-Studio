@@ -1,7 +1,7 @@
 """
 src/ui/views/config_scheduler.py
 Automated S.M.A.R.T. self-test planner, 14-day rotation forecast,
-and Multi-Report execution scheduler.
+and Multi-Report execution scheduler with boot catch-up controls.
 """
 
 from datetime import datetime
@@ -241,7 +241,8 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                     countdown_label = ui.label(f"Next Run: {scheduler.get_next_run_display()}").classes(
                         "text-sm text-blue-700"
                     )
-                    last_run_label = ui.label(f"Last Status: {scheduler.last_run_status}").classes(
+                    today_tag = f"Report completed today ({scheduler.last_run_file})" if scheduler.last_run_date == datetime.now().strftime("%Y-%m-%d") else "Pending for scheduled window"
+                    last_run_label = ui.label(f"Status: {today_tag} | Last: {scheduler.last_run_status}").classes(
                         "text-xs text-blue-800 font-semibold mt-1"
                     )
 
@@ -250,7 +251,8 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                     ui.notify("Triggering scheduled report...", type="info")
                     await scheduler.trigger_scheduled_run(force_email=True)
                     run_sched_btn.props(remove="loading")
-                    last_run_label.set_text(f"Last Status: {scheduler.last_run_status}")
+                    today_tag_updated = f"Report completed today ({scheduler.last_run_file})"
+                    last_run_label.set_text(f"Status: {today_tag_updated} | Last: {scheduler.last_run_status}")
                     ui.notify(f"Report completed: {scheduler.last_run_status}", type="positive")
 
                 run_sched_btn = ui.button(
@@ -281,7 +283,14 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
 
                 ui.switch("Auto-Send Email on Schedule", value=sys_cfg.schedule_auto_email).bind_value(
                     sys_cfg, "schedule_auto_email"
-                ).props("dense color=blue")
+                ).props("dense color=blue text-xs")
+
+                ui.switch("Catch Up Missed Runs on Boot", value=sys_cfg.schedule_catchup_missed).bind_value(
+                    sys_cfg, "schedule_catchup_missed"
+                ).props("dense color=indigo text-xs").tooltip(
+                    "If the server was powered down or offline during the scheduled time, execute a report upon startup. "
+                    "When disabled (default), container restarts never send unexpected emails."
+                )
 
             ui.separator().classes("my-3")
             ui.label("Weekly Authorized Days").classes("text-xs font-semibold text-slate-500 mb-1")

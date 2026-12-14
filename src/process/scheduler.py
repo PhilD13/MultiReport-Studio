@@ -1,17 +1,21 @@
 """
 src/process/scheduler.py
 Background asyncio scheduler orchestrating native report generation and email delivery.
-Uses date-window triggers to guarantee daily and weekly runs never miss execution windows,
-even under heavy I/O or server time adjustments.
+Uses persistent state storage, ground-truth disk report auditing, a 15-minute tolerance
+window, and configurable boot catch-up to prevent container restarts from spamming emails.
 """
 
+import os
+import re
 import asyncio
 import logging
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Optional
 
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
+from src.core.cache import StateCacheManager
 
 logger = logging.getLogger("multireport.scheduler")
 
@@ -22,10 +26,45 @@ class AutomatedScheduler:
     def __init__(self, config_mgr: ConfigManager, hal: StorageHardwareBackend):
         self.config_mgr = config_mgr
         self.hal = hal
-        self.last_run_date: Optional[str] = None
-        self.last_run_status: str = "Never"
-        self.last_checked_time: Optional[str] = None
         self._running: bool = False
+        self.last_checked_time: Optional[str] = None
+
+        # Load persistent state from disk cache on initialization
+        state = StateCacheManager.load_scheduler_state()
+        self.last_run_date: Optional[str] = state.get("last_run_date")
+        self.last_run_status: str = state.get("last_run_status", "Never")
+        self.last_run_file: str = state.get("last_run_file", "")
+
+        # Audit disk ground-truth on startup (check if today's report already exists in /reports)
+        self._audit_todays_existing_reports()
+
+    def _audit_todays_existing_reports(self) -> None:
+        """Inspects /reports to verify if a report was already compiled today."""
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        report_dirs = [
+            Path(self.config_mgr.config.system.report_output_directory),
+            Path(self.config_mgr.config.system.report_output_directory) / "storage_reports",
+            Path("/reports"),
+        ]
+
+        for r_dir in report_dirs:
+            if not r_dir.exists():
+                continue
+            matching = list(r_dir.glob(f"multi_report_{today_str}_*.html"))
+            if matching:
+                matching.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+                latest = matching[0]
+                if self.last_run_date != today_str:
+                    self.last_run_date = today_str
+                    self.last_run_file = latest.name
+                    self.last_run_status = f"Completed earlier today ({latest.name})"
+                    StateCacheManager.save_scheduler_state(
+                        today_str,
+                        status=self.last_run_status,
+                        report_file=latest.name,
+                    )
+                    logger.info(f"[Scheduler] Detected existing report for today on disk: {latest.name}")
+                break
 
     async def start(self):
         """Starts the persistent background scheduling loop."""
@@ -33,6 +72,9 @@ class AutomatedScheduler:
             return
         self._running = True
         logger.info("Automated Scheduler background worker started.")
+
+        # Give container 5 seconds to settle on boot before initial schedule check
+        await asyncio.sleep(5)
 
         while self._running:
             try:
@@ -53,7 +95,11 @@ class AutomatedScheduler:
         current_dow_str = str(now.isoweekday())  # 1 = Mon, 7 = Sun
         self.last_checked_time = now.strftime("%Y-%m-%d %H:%M:%S")
 
-        # Parse configured schedule time (e.g. "08:00")
+        # 1. Has a report already run or been acknowledged today?
+        if self.last_run_date == today_str:
+            return
+
+        # Parse target schedule time (e.g. "08:00")
         try:
             target_hour, target_minute = map(int, sys_cfg.schedule_time.split(":"))
         except Exception:
@@ -62,27 +108,48 @@ class AutomatedScheduler:
         target_dt_today = now.replace(
             hour=target_hour, minute=target_minute, second=0, microsecond=0
         )
+        window_end = target_dt_today + timedelta(minutes=15)
 
-        should_trigger = False
+        # 2. Check if today is an authorized execution day
+        is_authorized_day = (
+            sys_cfg.schedule_mode == "Daily" or
+            (sys_cfg.schedule_mode == "Weekly" and current_dow_str in sys_cfg.schedule_days)
+        )
 
-        # Date-window triggering: execute once daily as soon as now >= target_time_today
-        if now >= target_dt_today:
-            if sys_cfg.schedule_mode == "Daily":
-                if self.last_run_date != today_str:
-                    should_trigger = True
-            elif sys_cfg.schedule_mode == "Weekly":
-                if current_dow_str in sys_cfg.schedule_days and self.last_run_date != today_str:
-                    should_trigger = True
+        if not is_authorized_day:
+            return
 
-        if should_trigger:
+        # 3. Check if we are inside the active 15-minute schedule window (e.g. 08:00 - 08:15)
+        is_in_window = target_dt_today <= now < window_end
+
+        if is_in_window:
+            logger.info(f"[Scheduler] Triggering scheduled report for {today_str} within active window ({sys_cfg.schedule_time})")
             self.last_run_date = today_str
-            logger.info(f"Triggering scheduled report for {today_str} (Target: {sys_cfg.schedule_time}, Current: {now.strftime('%H:%M:%S')})")
+            StateCacheManager.save_scheduler_state(today_str, status="Running")
             await self.trigger_scheduled_run()
+
+        # 4. Outside the window and past the scheduled time (e.g. container rebooted at 14:00)
+        elif now >= window_end:
+            if sys_cfg.schedule_catchup_missed:
+                logger.info(f"[Scheduler] Executing missed catch-up report for {today_str} (Target was {sys_cfg.schedule_time})")
+                self.last_run_date = today_str
+                StateCacheManager.save_scheduler_state(today_str, status="Catch-up on boot")
+                await self.trigger_scheduled_run()
+            else:
+                # Suppress on boot to prevent inbox spamming; wait for next scheduled window
+                self.last_run_date = today_str
+                self.last_run_status = f"Suppressed on startup (window passed, catch-up disabled)"
+                StateCacheManager.save_scheduler_state(today_str, status=self.last_run_status)
+                logger.info(
+                    f"[Scheduler] Container booted past schedule window ({sys_cfg.schedule_time}). "
+                    f"Boot catch-up is disabled; acknowledged today without sending email."
+                )
 
     async def trigger_scheduled_run(self, force_email: bool = False) -> bool:
         """Executes the native reporting pipeline and optional email dispatch."""
         sys_cfg = self.config_mgr.config.system
         now = datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
         send_email = True if force_email else sys_cfg.schedule_auto_email
         logger.info(f"Initiating native report at {now.strftime('%H:%M:%S')} (Send Email: {send_email})")
 
@@ -95,11 +162,24 @@ class AutomatedScheduler:
             report_path, snapshot, email_sent, status_msg = await generator.generate_report(
                 send_email=send_email
             )
+            self.last_run_date = today_str
             self.last_run_status = status_msg
+            self.last_run_file = report_path.name
+
+            # Persist state to disk
+            StateCacheManager.save_scheduler_state(
+                date_str=today_str,
+                status=status_msg,
+                report_file=report_path.name,
+            )
             logger.info(f"Scheduled Native Report completed: {self.last_run_status} -> {report_path.name}")
             return True
         except Exception as e:
             self.last_run_status = f"FAILED: {e}"
+            StateCacheManager.save_scheduler_state(
+                date_str=today_str,
+                status=self.last_run_status,
+            )
             logger.error(f"Scheduled Native Report error: {e}")
             return False
 
@@ -117,16 +197,19 @@ class AutomatedScheduler:
 
             candidates = []
             if sys_cfg.schedule_mode == "Daily":
-                for day_offset in range(2):
+                for day_offset in range(1, 3):
                     target_dt = (now + timedelta(days=day_offset)).replace(
                         hour=target_hour, minute=target_minute, second=0, microsecond=0
                     )
-                    if target_dt > now:
-                        candidates.append(target_dt)
-                        break
+                    candidates.append(target_dt)
+
+                # Also check today if now is still before today's window
+                target_today = now.replace(hour=target_hour, minute=target_minute, second=0, microsecond=0)
+                if now < target_today:
+                    candidates.append(target_today)
 
             elif sys_cfg.schedule_mode == "Weekly":
-                for day_offset in range(1, 8):
+                for day_offset in range(0, 8):
                     target_dt = (now + timedelta(days=day_offset)).replace(
                         hour=target_hour, minute=target_minute, second=0, microsecond=0
                     )

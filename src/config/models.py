@@ -24,6 +24,7 @@ class SystemConfig(BaseModel):
     schedule_days: List[str] = Field(default_factory=lambda: ["1", "2", "3", "4", "5", "6", "7"])
     schedule_cron: str = "0 8 * * *"
     schedule_auto_email: bool = True
+    schedule_catchup_missed: bool = False  # False = Container restarts never send emails unexpectedly
 
 
 class NotificationConfig(BaseModel):
