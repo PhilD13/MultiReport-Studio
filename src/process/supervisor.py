@@ -3,7 +3,7 @@ src/process/supervisor.py
 Manages background process execution, persistent diagnostic burn-ins,
 PID tracking, process group termination, and live log streaming.
 Supports concurrent multi-drive batch execution (capped at 8 drives) with
-per-device in-place terminal emulation (handling ASCII \\x08 / \\b backspaces and \\r),
+per-device in-place terminal emulation (handling ASCII \\x08 / \\b backspaces, \\r, and dd progress),
 active S.M.A.R.T. self-test progress monitoring (preventing 1.9s premature exits),
 kernel dmesg timestamp-filtered error correlation, and permanent diagnostic report archiving.
 """
@@ -190,7 +190,7 @@ class TaskSupervisor:
 
         target_task = task or self.primary_task
 
-        # Parse live progress indicators (badblocks percentage or dd passes)
+        # 1. Parse badblocks live progress indicators
         m_bb = re.search(r'([0-9\.]+% done[^\r\n\x08]*)', clean_line)
         if m_bb:
             target_task.current_progress = m_bb.group(1).strip()
@@ -206,6 +206,13 @@ class TaskSupervisor:
                 m_pass = re.search(r'\[(Pass\s*\d+/\d+)\]', clean_line)
                 if m_pass:
                     target_task.current_progress = m_pass.group(1)
+
+        # 2. Parse dd live progress indicators (e.g. "26677248 bytes (27 MB, 25 MiB) copied, 0.123 s, 216 MB/s")
+        m_dd = re.search(r'(\d+)\s+bytes\s+\([^)]+\)\s+copied,\s+([0-9\.]+)\s*s,\s+([0-9\.]+\s+[KMGT]?B/s)', clean_line)
+        if m_dd:
+            copied_mb = round(int(m_dd.group(1)) / (1024 * 1024), 1)
+            target_task.current_progress = f"{copied_mb} MB copied ({m_dd.group(3)})"
+            target_task.progress_pct = 95.0
 
         # Check if output line is a numeric bad block address reported by badblocks
         if clean_line.isdigit() and len(clean_line) >= 4:
@@ -239,7 +246,7 @@ class TaskSupervisor:
 
         task.active_line = clean
 
-        # Extract percentage, elapsed time, and error counters
+        # Extract badblocks percentage, elapsed time, and error counters
         m_bb = re.search(r'([0-9\.]+% done[^\r\n\x08]*)', clean)
         if m_bb:
             task.current_progress = m_bb.group(1).strip()
@@ -251,6 +258,13 @@ class TaskSupervisor:
             if m_pct:
                 task.current_progress = f"{m_pct.group(1)}%"
                 task.progress_pct = float(m_pct.group(1))
+
+        # Extract dd progress lines
+        m_dd = re.search(r'(\d+)\s+bytes\s+\([^)]+\)\s+copied,\s+([0-9\.]+)\s*s,\s+([0-9\.]+\s+[KMGT]?B/s)', clean)
+        if m_dd:
+            copied_mb = round(int(m_dd.group(1)) / (1024 * 1024), 1)
+            task.current_progress = f"{copied_mb} MB copied ({m_dd.group(3)})"
+            task.progress_pct = 95.0
 
         # Milestone Logging: Log whole percentages to permanent history
         m_pct = re.search(r'([0-9\.]+)%\s*done', clean)
@@ -282,7 +296,6 @@ class TaskSupervisor:
             stdout, _ = await proc.communicate()
             if proc.returncode == 0:
                 lines = stdout.decode("utf-8", errors="replace").splitlines()
-                # Window cutoff: 5 seconds before start_time to account for slight clock offsets
                 cutoff_dt = (since_dt - timedelta(seconds=5)) if since_dt else None
 
                 for line in lines:
@@ -292,14 +305,13 @@ class TaskSupervisor:
                     if not any(k in l_lower for k in ("reset", "error", "fail", "timeout", "corrupt", "medium", "unrecovered")):
                         continue
 
-                    # Parse timestamp format from dmesg -T: [Sun Dec 13 22:23:52 2026]
                     if cutoff_dt:
                         m_ts = re.match(r'^\[([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\]', line)
                         if m_ts:
                             try:
                                 line_dt = datetime.strptime(m_ts.group(1), "%a %b %d %H:%M:%S %Y")
                                 if line_dt < cutoff_dt:
-                                    continue  # Skip historical errors older than this test!
+                                    continue
                             except Exception:
                                 pass
 
@@ -314,16 +326,17 @@ class TaskSupervisor:
         cmd_str = " ".join(cmd).lower()
         name_lower = task_name.lower()
 
-        if "-w" in cmd_str or "burn-in" in name_lower or "destructive" in name_lower:
-            m_pass = re.search(r'-p\s*(\d+)', cmd_str)
-            p_val = m_pass.group(1) if m_pass else "1"
-            return f"burnin_{p_val}pass"
-        elif "-n" in cmd_str or "triage" in name_lower or "read-write" in name_lower:
-            return "rw_triage"
-        elif "repair" in name_lower or "zero" in name_lower or ("seek=" in cmd_str and "oflag=direct" in cmd_str):
+        # Prioritize targeted sector repair before checking for -w
+        if "repair" in name_lower or "remap" in name_lower or ("seek=" in cmd_str and "oflag=direct" in cmd_str):
             return "lba_repair"
         elif "slam" in name_lower or "lba" in name_lower:
             return "lba_slam"
+        elif re.search(r'\s-w(\s|$)', cmd_str) or "burn-in" in name_lower or "destructive" in name_lower:
+            m_pass = re.search(r'-p\s*(\d+)', cmd_str)
+            p_val = m_pass.group(1) if m_pass else "1"
+            return f"burnin_{p_val}pass"
+        elif re.search(r'\s-n(\s|$)', cmd_str) or "triage" in name_lower or "read-write" in name_lower:
+            return "rw_triage"
         elif "smart" in name_lower or "smartctl" in cmd_str:
             return "smart_test"
         elif "nvme" in name_lower or "nvme" in cmd_str:
@@ -578,7 +591,7 @@ class TaskSupervisor:
                         else:
                             char_buffer.append(char)
                             current_line = "".join(char_buffer)
-                            if any(k in current_line for k in ("% done", "Checking for bad blocks", "Pass")):
+                            if any(k in current_line for k in ("% done", "Checking for bad blocks", "Pass", "bytes", "copied")):
                                 self._handle_in_place_update(current_line, disk_log, task=task)
 
             try:
@@ -693,7 +706,7 @@ class TaskSupervisor:
                 "burnin_2pass": "Destructive Multi-Pass Burn-In (2 Passes, badblocks -wsv -f)",
                 "burnin_4pass": "Destructive Multi-Pass Burn-In (4 Passes, badblocks -wsv -f)",
                 "lba_slam": "Focused LBA Read Slamming (Direct Unbuffered I/O)",
-                "lba_repair": "Targeted LBA Sector Repair (Direct Zero-Write Remap)",
+                "lba_repair": "4K-Aligned Targeted LBA Sector Repair (Direct Zero-Write Remap)",
                 "smart_test": "S.M.A.R.T. Device Self-Test",
                 "nvme_test": "NVMe Controller Device Self-Test",
             }
@@ -755,7 +768,6 @@ class TaskSupervisor:
         task.state = TaskState.ABORTED
         task.active_line = ""
 
-        # If running a SMART test, issue smartctl -X to abort drive firmware
         if task.routine_type == "smart_test":
             dev_p = task.device_path or f"/dev/{device}"
             try:

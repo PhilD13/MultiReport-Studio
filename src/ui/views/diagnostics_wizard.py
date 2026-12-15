@@ -811,7 +811,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                 with ui.card().classes("w-full p-3 bg-slate-50 border border-slate-200 rounded gap-2 text-xs"):
                                     with ui.row().classes("w-full justify-between items-center flex-wrap gap-2"):
                                         ui.label("LBA Defect Action:").classes("font-bold text-slate-800")
-                                        action_radio = ui.radio(
+                                        ui.radio(
                                             {
                                                 "read_slam": "Direct Read Slamming (Unbuffered Read Stress)",
                                                 "zero_write_remap": "Force Sector Remap (Targeted Direct Zero-Write)",
