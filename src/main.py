@@ -190,7 +190,7 @@ def main_page():
             render_reports_view(config_mgr)
 
         with ui.tab_panel(tab_terminal):
-            render_terminal_view(config_mgr, hal)
+            render_terminal_view(scheduler)
 
         with ui.tab_panel(tab_config):
             render_config_hub_view(config_mgr, hal, scheduler, chassis_engine)

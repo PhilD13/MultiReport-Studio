@@ -5,13 +5,14 @@ and Multi-Report execution scheduler with boot catch-up controls.
 """
 
 from datetime import datetime
+from typing import Optional
 from nicegui import ui
 
 from src.config.manager import ConfigManager
 from src.process.scheduler import AutomatedScheduler
 from src.utils.notifications import EmailNotifier
 from src.hal.base import StorageHardwareBackend
-from src.core.selftest import SelfTestCoordinator, SelfTestConfig
+from src.core.selftest import SelfTestCoordinator, SelfTestConfig, DailyTestPlan
 
 
 def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedScheduler, hal: StorageHardwareBackend):
@@ -71,7 +72,7 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                     btn_refresh_plan = ui.button(icon="refresh").props("dense flat")
 
             plan_container = ui.column().classes("w-full")
-            current_plan = {"data": None}
+            current_plan: dict[str, Optional[DailyTestPlan]] = {"data": None}
 
             @ui.refreshable
             async def render_plan():
@@ -118,10 +119,12 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                 selftest_log.clear()
                 try:
                     ui.notify("Executing S.M.A.R.T. test plan...", type="info")
+                    coordinator.config.short_completion_delay_seconds = st_cfg.short_test_delay_seconds
                     await coordinator.execute_plan(
                         current_plan["data"],
                         dry_run=config.system.simulator_mode,
                         log_callback=selftest_log.push,
+                        on_long_failure=scheduler.notify_long_test_failure,
                     )
                     btn_run_plan.props(remove="loading")
                     ui.notify("Test plan completed successfully!", type="positive")
@@ -225,11 +228,65 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                 ).bind_value(st_cfg, "long_testing_order").classes("w-40").props("dense outlined")
 
                 ui.number(
-                    "Short Completion Delay (s)",
+                    "Maximum Short-Test Wait (s)",
                     value=st_cfg.short_test_delay_seconds,
                     min=1,
-                    max=600,
-                ).bind_value(st_cfg, "short_test_delay_seconds").classes("w-48").props("dense outlined")
+                    max=86400,
+                ).bind_value(st_cfg, "short_test_delay_seconds").classes("w-56").props("dense outlined").tooltip(
+                    "Maximum time to wait for short tests before reporting any that remain in progress."
+                )
+
+                async def determine_short_test_wait():
+                    disks = await hal.get_disks()
+                    estimates = await coordinator.get_short_test_time_estimates(disks)
+                    if not estimates:
+                        configured_wait = st_cfg.short_test_delay_seconds
+                        fallback_wait = max(configured_wait, 133)
+                        st_cfg.short_test_delay_seconds = fallback_wait
+                        fallback_action = "raised to" if fallback_wait > configured_wait else "left at"
+                        unreported_devices = ", ".join(
+                            f"/dev/{disk.name} ({disk.interface_type})"
+                            for disk in disks
+                            if disk.drive_type not in ("RAM", "VIRTUAL")
+                        )
+                        unreported_text = (
+                            f" Devices without estimates: {unreported_devices}."
+                            if unreported_devices else ""
+                        )
+                        ui.notify(
+                            "No drive advertised a short-test duration through smartctl. "
+                            f"The configured wait was {fallback_action} {fallback_wait}s as a fallback, "
+                            "not a drive-derived estimate. "
+                            "NVMe has a standard extended-test time field but no standard short-test duration; "
+                            "see the app log for query errors."
+                            f"{unreported_text}",
+                            type="warning",
+                        )
+                        return
+
+                    recommended_wait = max(estimates.values()) + 133
+                    st_cfg.short_test_delay_seconds = recommended_wait
+                    known = ", ".join(f"/dev/{name}: {seconds // 60}m" for name, seconds in sorted(estimates.items()))
+                    unreported = sorted(
+                        disk.name for disk in disks
+                        if disk.drive_type not in ("RAM", "VIRTUAL")
+                        and disk.name not in estimates
+                    )
+                    unreported_text = (
+                        f" No estimate reported by: {', '.join('/dev/' + name for name in unreported)}."
+                        if unreported else ""
+                    )
+                    ui.notify(
+                        f"Suggested maximum wait set to {recommended_wait}s (longest reported estimate + 133s). "
+                        f"Reported: {known}.{unreported_text}",
+                        type="positive",
+                    )
+
+                ui.button(
+                    "Determine Short-Test Wait",
+                    icon="timer",
+                    on_click=determine_short_test_wait,
+                ).props("dense outline color=primary")
 
         # =========================================================
         # SECTION 4: MULTI-REPORT AUTOMATED SCHEDULE ENGINE
@@ -249,11 +306,19 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                 async def trigger_manual_schedule():
                     run_sched_btn.props("loading")
                     ui.notify("Triggering scheduled report...", type="info")
-                    await scheduler.trigger_scheduled_run(force_email=True)
+                    succeeded = await scheduler.trigger_scheduled_run(force_email=True)
                     run_sched_btn.props(remove="loading")
-                    today_tag_updated = f"Report completed today ({scheduler.last_run_file})"
+                    today_tag_updated = (
+                        f"Report completed today ({scheduler.last_run_file})"
+                        if succeeded
+                        else "Report run failed"
+                    )
                     last_run_label.set_text(f"Status: {today_tag_updated} | Last: {scheduler.last_run_status}")
-                    ui.notify(f"Report completed: {scheduler.last_run_status}", type="positive")
+                    ui.notify(
+                        f"Report completed: {scheduler.last_run_status}"
+                        if succeeded else f"Report failed: {scheduler.last_run_status}",
+                        type="positive" if succeeded else "negative",
+                    )
 
                 run_sched_btn = ui.button(
                     "Run Scheduled Report Now",

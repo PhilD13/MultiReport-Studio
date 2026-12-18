@@ -59,7 +59,8 @@ MultiReport Studio features native support for SASL XOAUTH2 token exchange:
 Under **Section 3 & 4: Notification Routing & Filter Conditions**:
 
 * **Primary Recipient Email(s)**: Comma-separated list of email addresses that receive routine scheduled storage reports.
-* **Alert / Warning Recipient Email**: Secondary address designated for critical failure and threshold alerts.
+* **Alert / Warning Recipient Email**: Secondary address designated for critical failure and threshold alerts. If left at the example placeholder, self-test failure alerts use the primary recipients.
+* **Email on Long SMART Self-Test Failure**: Sends an alert when a monitored long self-test completes with a confirmed failure. This setting is independent of the routine report's **Auto-Send Email** setting; email delivery and SMTP must still be enabled.
 * **Send on Alarm Only**: 
   - When **checked**: MultiReport suppresses routine emails when all pools and drives are healthy (`ALL HEALTHY`), emailing you **only** when a drive develops a defect, temperature alert, or pool fault.
   - When **unchecked**: You receive status reports on every scheduled run regardless of health.

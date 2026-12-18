@@ -32,6 +32,7 @@
     "alert_on_warning_temp": true,
     "alert_on_warning_error": true,
     "alert_on_critical_error": true,
+    "email_on_long_test_failure": true,
     "email_on_alarm_only": false,
     "subject_critical": "*CRITICAL ERROR* SMART Testing Results for {hostname} *CRITICAL ERROR*",
     "subject_warning": "*WARNING* SMART Testing Results for {hostname} *WARNING*",
@@ -127,7 +128,7 @@
   "smart_selftest": {
     "short_test_mode": 2,
     "short_delay_between_drives": 0,
-    "short_test_delay_seconds": 130,
+    "short_test_delay_seconds": 133,
     "long_test_mode": 1,
     "long_delay_between_drives": 1,
     "long_testing_order": "Serial",

@@ -87,6 +87,32 @@
   </tbody>
   </table>
 
+  {% if snapshot.self_test_results %}
+  <h2 style="font-size: 15px; font-weight: bold; color: #1e293b; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; margin-top: 20px; margin-bottom: 12px;">S.M.A.R.T. Self-Test Results</h2>
+  <table style="width: 100%; border-collapse: collapse; font-size: 11px; margin-bottom: 25px;">
+  <thead>
+  <tr style="background-color: #f8fafc; border-bottom: 2px solid #cbd5e1; text-align: left;">
+  <th style="padding: 8px; color: #475569;">Device / Serial</th>
+  <th style="padding: 8px; color: #475569;">Model</th>
+  <th style="padding: 8px; color: #475569;">Test</th>
+  <th style="padding: 8px; color: #475569;">Status</th>
+  <th style="padding: 8px; color: #475569;">Details</th>
+  </tr>
+  </thead>
+  <tbody>
+  {% for test in snapshot.self_test_results %}
+  <tr style="border-bottom: 1px solid #e2e8f0;">
+  <td style="padding: 8px; font-family: monospace;">/dev/{{ test.device | e }}<br>{{ test.serial | e }}</td>
+  <td style="padding: 8px;">{{ test.model | e }}</td>
+  <td style="padding: 8px;">{{ test.test_type | e | upper }}</td>
+  <td style="padding: 8px; font-weight: bold;">{{ test.status | e | upper }}{% if test.progress_percent is not none %} ({{ "%.0f"|format(test.progress_percent) }}%){% endif %}</td>
+  <td style="padding: 8px;">{{ test.message | e }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+  </table>
+  {% endif %}
+
   <!-- 2. HARD DISK DRIVES (HDD) SECTION -->
   {% if snapshot.hdds %}
   <h2 style="font-size: 15px; font-weight: bold; color: #1e293b; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; margin-top: 20px; margin-bottom: 12px;">Spinning Hard Drives (HDD)</h2>

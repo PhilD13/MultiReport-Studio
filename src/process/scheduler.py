@@ -5,17 +5,19 @@ Uses persistent state storage, ground-truth disk report auditing, a 15-minute to
 window, and configurable boot catch-up to prevent container restarts from spamming emails.
 """
 
-import os
-import re
 import asyncio
 import logging
+import socket
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Callable
 
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
 from src.core.cache import StateCacheManager
+from src.core.selftest import SelfTestConfig, SelfTestCoordinator, TestResult
+from src.core.reporting.models import ReportTestResult
+from src.utils.notifications import EmailNotifier
 
 logger = logging.getLogger("multireport.scheduler")
 
@@ -65,6 +67,23 @@ class AutomatedScheduler:
                     )
                     logger.info(f"[Scheduler] Detected existing report for today on disk: {latest.name}")
                 break
+
+    async def notify_long_test_failure(self, result: TestResult) -> None:
+        """Sends the independently configured alert for a confirmed long-test failure."""
+        sys_cfg = self.config_mgr.config.system
+        host_name = sys_cfg.host_display_name or socket.gethostname()
+        success, message = await asyncio.to_thread(
+            EmailNotifier.send_self_test_failure_email,
+            self.config_mgr.config.notifications,
+            host_name,
+            result.device,
+            result.serial,
+            result.model,
+            result.test_type,
+            result.message,
+        )
+        log_message = f"Long SMART test failure email {'sent' if success else 'not sent'}: {message}"
+        logger.info(log_message)
 
     async def start(self):
         """Starts the persistent background scheduling loop."""
@@ -145,13 +164,23 @@ class AutomatedScheduler:
                     f"Boot catch-up is disabled; acknowledged today without sending email."
                 )
 
-    async def trigger_scheduled_run(self, force_email: bool = False) -> bool:
-        """Executes the native reporting pipeline and optional email dispatch."""
+    async def trigger_scheduled_run(
+        self,
+        force_email: bool = False,
+        log_callback: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Runs scheduled SMART tests, compiles the report, and optionally emails it."""
         sys_cfg = self.config_mgr.config.system
         now = datetime.now()
         today_str = now.strftime("%Y-%m-%d")
         send_email = True if force_email else sys_cfg.schedule_auto_email
-        logger.info(f"Initiating native report at {now.strftime('%H:%M:%S')} (Send Email: {send_email})")
+
+        def log(message: str) -> None:
+            logger.info(message)
+            if log_callback:
+                log_callback(message)
+
+        log(f"Initiating scheduled test/report run at {now.strftime('%H:%M:%S')} (Send Email: {send_email})")
 
         from src.core.reporting.generator import ReportGenerator
 
@@ -159,8 +188,39 @@ class AutomatedScheduler:
         self.last_run_status = "Running"
 
         try:
-            report_path, snapshot, email_sent, status_msg = await generator.generate_report(
-                send_email=send_email
+            selftest_cfg = SelfTestConfig.from_model(self.config_mgr.config.smart_selftest)
+            coordinator = SelfTestCoordinator(self.hal, selftest_cfg)
+            disks = await self.hal.get_disks()
+            pools = await self.hal.get_zpools()
+            plan = coordinator.plan_tests(disks, pools)
+            log(
+                f"Today's SMART plan: {len(plan.short_test_drives)} short test(s), "
+                f"{len(plan.long_test_drives)} long test(s)."
+            )
+
+            test_results = await coordinator.execute_plan(
+                plan,
+                dry_run=sys_cfg.simulator_mode,
+                log_callback=log,
+                on_long_failure=self.notify_long_test_failure,
+            )
+            report_test_results = [
+                ReportTestResult(
+                    device=result.device,
+                    serial=result.serial,
+                    model=result.model,
+                    test_type=result.test_type,
+                    status=result.status,
+                    message=result.message,
+                    progress_percent=result.progress_percent,
+                )
+                for result in test_results
+            ]
+
+            report_path, _, _, status_msg = await generator.generate_report(
+                send_email=send_email,
+                log_callback=log,
+                self_test_results=report_test_results,
             )
             self.last_run_date = today_str
             self.last_run_status = status_msg

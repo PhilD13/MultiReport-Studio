@@ -6,14 +6,10 @@ Features an integrated terminal card with scrollable history and live in-place a
 
 from nicegui import ui
 from src.process.supervisor import supervisor, TaskState
-from src.config.manager import ConfigManager
-from src.hal.base import StorageHardwareBackend
-from src.core.reporting import ReportGenerator
+from src.process.scheduler import AutomatedScheduler
 
 
-def render_terminal_view(config_mgr: ConfigManager, hal: StorageHardwareBackend):
-    native_generator = ReportGenerator(config_mgr, hal)
-
+def render_terminal_view(scheduler: AutomatedScheduler):
     with ui.column().classes("w-full gap-4"):
 
         with ui.card().classes("w-full p-4 bg-slate-50 border border-slate-200 shadow-sm"):
@@ -32,12 +28,15 @@ def render_terminal_view(config_mgr: ConfigManager, hal: StorageHardwareBackend)
                     btn_native.props("loading")
                     try:
                         ui.notify("Running Native Multi-Report Engine...", type="info")
-                        report_path, snapshot, sent, status = await native_generator.generate_report(
-                            send_email=True,
-                            log_callback=log_view.push
+                        succeeded = await scheduler.trigger_scheduled_run(
+                            force_email=True,
+                            log_callback=log_view.push,
                         )
                         btn_native.props(remove="loading")
-                        ui.notify(f"Native report completed! {status}", type="positive" if sent else "info")
+                        ui.notify(
+                            f"Native report completed! {scheduler.last_run_status}",
+                            type="positive" if succeeded else "negative",
+                        )
                     except Exception as e:
                         import traceback
                         btn_native.props(remove="loading")

@@ -41,6 +41,7 @@ class NotificationConfig(BaseModel):
     alert_on_warning_temp: bool = True
     alert_on_warning_error: bool = True
     alert_on_critical_error: bool = True
+    email_on_long_test_failure: bool = True
     email_on_alarm_only: bool = False
     subject_critical: str = "*CRITICAL ERROR* SMART Testing Results for {hostname} *CRITICAL ERROR*"
     subject_warning: str = "*WARNING* SMART Testing Results for {hostname} *WARNING*"
@@ -144,7 +145,7 @@ class CustomDriveOverride(BaseModel):
 class SmartSelftestConfig(BaseModel):
     short_test_mode: int = 2
     short_delay_between_drives: int = 0
-    short_test_delay_seconds: int = 130
+    short_test_delay_seconds: int = 133
     long_test_mode: int = 1
     long_delay_between_drives: int = 1
     long_testing_order: str = "Serial"

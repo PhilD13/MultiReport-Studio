@@ -123,6 +123,16 @@ class DiagnosticAppendix(BaseModel):
     flagged_drives_smart: Dict[str, str] = Field(default_factory=dict)
 
 
+class ReportTestResult(BaseModel):
+    device: str
+    serial: str
+    model: str
+    test_type: str
+    status: str
+    message: str = ""
+    progress_percent: Optional[float] = None
+
+
 class SystemReportMeta(BaseModel):
     hostname: str = "TrueNAS"
     app_name: str = "Multi-Report"
@@ -147,5 +157,6 @@ class StorageReportSnapshot(BaseModel):
     hdds: List[DriveReportItem] = Field(default_factory=list)
     ssds: List[DriveReportItem] = Field(default_factory=list)
     nvmes: List[DriveReportItem] = Field(default_factory=list)
+    self_test_results: List[ReportTestResult] = Field(default_factory=list)
     chassis_html: str = ""
     appendix: DiagnosticAppendix = Field(default_factory=DiagnosticAppendix)

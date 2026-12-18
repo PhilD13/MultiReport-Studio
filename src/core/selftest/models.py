@@ -8,7 +8,7 @@ class SelfTestConfig:
     """Config parameters mapped from MasterConfig / multi_report_config.txt."""
     short_test_mode: int = 2                       # 1=Daily N drives, 2=All drives, 3=Disabled
     short_delay_between_drives: int = 0            # Seconds delay between starting tests
-    short_completion_delay_seconds: int = 130      # Delay to wait for short test completion
+    short_completion_delay_seconds: int = 133      # Maximum wait for short test completion
     short_days_of_week: List[int] = field(default_factory=lambda: [1, 2, 3, 4, 5, 6, 7])
 
     long_test_mode: int = 1                        # 1=Daily N drives, 2=All drives, 3=Disabled
@@ -48,6 +48,7 @@ class DriveTestTarget:
     device_path: str                               # e.g., /dev/sda
     serial: str
     model: str
+    drive_type: str = "HDD"
     assigned_pool: Optional[str] = None
 
 
@@ -67,5 +68,8 @@ class TestResult:
     device: str
     serial: str
     test_type: str                                 # "short" or "long"
-    status: str                                    # "SUCCESS", "ALREADY_RUNNING", "FAILED", "SKIPPED"
+    status: str                                    # IN_PROGRESS, PASSED, FAILED, ABORTED, UNVERIFIED
     message: str = ""
+    model: str = ""
+    progress_percent: Optional[float] = None
+    baseline_signature: str = ""

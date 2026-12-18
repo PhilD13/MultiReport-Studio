@@ -395,6 +395,11 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                 ui.checkbox("Send on Warning Temp").bind_value(notif, "alert_on_warning_temp").props("dense")
                 ui.checkbox("Send on Warning Error").bind_value(notif, "alert_on_warning_error").props("dense")
                 ui.checkbox("Send on Critical Error").bind_value(notif, "alert_on_critical_error").props("dense")
+                ui.checkbox("Email on Long SMART Self-Test Failure").bind_value(
+                    notif, "email_on_long_test_failure"
+                ).props("dense").tooltip(
+                    "Send confirmed long self-test failures independently of scheduled report email."
+                )
                 ui.checkbox("Send on Alarm Only (Suppress Healthy Routine Emails)").bind_value(notif, "email_on_alarm_only").props("dense")
 
         # 5. Subject Lines

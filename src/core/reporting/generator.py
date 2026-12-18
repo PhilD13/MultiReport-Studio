@@ -3,7 +3,7 @@ import sys
 import logging
 from pathlib import Path
 from datetime import datetime
-from typing import Tuple, Optional, Callable
+from typing import Tuple, Optional, Callable, List
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -13,7 +13,7 @@ from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
 from src.core.reporting.collector import ReportDataCollector
 from src.core.reporting.compiler import ReportCompiler
-from src.core.reporting.models import StorageReportSnapshot
+from src.core.reporting.models import AlertLevel, StorageReportSnapshot, ReportTestResult
 from src.utils.notifications import EmailNotifier
 
 logger = logging.getLogger("multireport.reporting.generator")
@@ -47,7 +47,8 @@ class ReportGenerator:
     async def generate_report(
         self,
         send_email: bool = False,
-        log_callback: Optional[Callable[[str], None]] = None
+        log_callback: Optional[Callable[[str], None]] = None,
+        self_test_results: Optional[List[ReportTestResult]] = None,
     ) -> Tuple[Path, StorageReportSnapshot, bool, str]:
         """
         Executes the native reporting pipeline.
@@ -66,6 +67,13 @@ class ReportGenerator:
         # 1. Collect Telemetry Snapshot
         log("[1/4] Collecting ZFS pool states, SMART attributes, SMR status, and thermals...")
         snapshot = await self.collector.collect_snapshot()
+        snapshot.self_test_results = self_test_results or []
+        if any(result.status == "FAILED" for result in snapshot.self_test_results):
+            snapshot.meta.highest_alert = AlertLevel.CRIT
+            snapshot.meta.email_subject = self.collector.evaluator.generate_subject_line(
+                AlertLevel.CRIT,
+                snapshot.meta.hostname,
+            )
         log(f"      Pools: {len(snapshot.pools)} | Disks: {len(snapshot.hdds) + len(snapshot.ssds) + len(snapshot.nvmes)}")
         log(f"      Status: {snapshot.meta.highest_alert.value} | Subject: {snapshot.meta.email_subject}")
 
@@ -122,7 +130,7 @@ if __name__ == "__main__":
         hal = SimulatorBackend()
 
         generator = ReportGenerator(cfg_mgr, hal)
-        report_path, snapshot, sent, status = await generator.generate_report(
+        report_path, snapshot, _, status = await generator.generate_report(
             send_email=False,
             log_callback=lambda m: print(f"  {m}")
         )

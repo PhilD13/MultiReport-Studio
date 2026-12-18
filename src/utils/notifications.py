@@ -13,11 +13,13 @@ import smtplib
 import subprocess
 import shutil
 import logging
+import html
+from datetime import datetime
 from pathlib import Path
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.utils import formataddr
-from typing import Tuple, Dict, Any, Optional
+from typing import Tuple, Dict, Any
 import requests
 
 from src.config.models import NotificationConfig
@@ -358,4 +360,92 @@ class EmailNotifier:
 
         except Exception as e:
             logger.error(f"Failed to send report email: {e}")
+            return False, f"SMTP Error: {e}"
+
+    @classmethod
+    def send_self_test_failure_email(
+        cls,
+        notif_cfg: NotificationConfig,
+        host_name: str,
+        device: str,
+        serial: str,
+        model: str,
+        test_type: str,
+        result: str,
+    ) -> Tuple[bool, str]:
+        """Sends a separate alert for a confirmed SMART self-test failure."""
+        if not notif_cfg.email_enabled:
+            return False, "Email delivery is disabled."
+        if not notif_cfg.email_on_long_test_failure:
+            return False, "Long SMART self-test failure emails are disabled."
+
+        creds = cls.get_smtp_credentials(notif_cfg, host_name=host_name)
+        server_host = creds["server"]
+        port = creds["port"]
+        security = creds["security"]
+        user = creds["user"]
+        from_email = (creds["from_addr"] or user or "").strip()
+        from_name = (creds.get("from_name") or f"MultiReport [{host_name or 'Server'}]").strip()
+        alert_recipient = notif_cfg.alert_email.strip()
+        if alert_recipient and alert_recipient.casefold() != "email@example.com":
+            to_addrs = [alert_recipient]
+        else:
+            to_addrs = [address.strip() for address in notif_cfg.to_addresses if address.strip()]
+
+        if not to_addrs:
+            return False, "No recipient email address configured."
+        if not server_host:
+            return False, "No outgoing SMTP server configured."
+        if not from_email:
+            return False, "No sender From Address configured."
+
+        safe_host = html.escape(host_name or "Server")
+        safe_device = html.escape(device)
+        safe_serial = html.escape(serial or "—")
+        safe_model = html.escape(model or "Unknown model")
+        safe_test_type = html.escape(test_type.upper())
+        safe_result = html.escape(result)
+        subject = f"[SMART {test_type.upper()} TEST FAILED] {host_name or 'Server'}"
+        body = f"""<!DOCTYPE html>
+<html lang="en">
+<body style="font-family: Arial, sans-serif; color: #0f172a;">
+  <h2 style="color: #b91c1c;">SMART {safe_test_type} self-test failed</h2>
+  <p>Host: <strong>{safe_host}</strong></p>
+  <p>Drive: <strong>/dev/{safe_device}</strong> ({safe_model})</p>
+  <p>Serial: <code>{safe_serial}</code></p>
+  <p>Result: {safe_result}</p>
+  <p>Observed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
+</body>
+</html>"""
+
+        try:
+            msg = MIMEMultipart("alternative")
+            msg["Subject"] = subject
+            msg["From"] = formataddr((from_name, from_email))
+            msg["To"] = ", ".join(to_addrs)
+            msg.attach(MIMEText(
+                f"SMART {test_type.upper()} self-test failed on /dev/{device} "
+                f"({model or 'Unknown model'}, serial {serial or '—'}).\n"
+                f"Result: {result}\nHost: {host_name or 'Server'}",
+                "plain",
+            ))
+            msg.attach(MIMEText(body, "html"))
+
+            if security == "SSL" or port == 465:
+                with smtplib.SMTP_SSL(server_host, port, timeout=25) as smtp:
+                    cls._authenticate_smtp(smtp, creds)
+                    smtp.sendmail(from_email, to_addrs, msg.as_string())
+            else:
+                with smtplib.SMTP(server_host, port, timeout=25) as smtp:
+                    if security == "TLS" or port == 587:
+                        smtp.starttls()
+                    cls._authenticate_smtp(smtp, creds)
+                    smtp.sendmail(from_email, to_addrs, msg.as_string())
+
+            logger.info(f"SMART self-test failure alert sent to {to_addrs}")
+            return True, f"SMART self-test failure alert sent to {', '.join(to_addrs)}."
+        except smtplib.SMTPAuthenticationError as auth_err:
+            return False, f"Authentication Error ({auth_err.smtp_code}): {auth_err.smtp_error}"
+        except Exception as e:
+            logger.error(f"Failed to send SMART self-test failure alert: {e}")
             return False, f"SMTP Error: {e}"
