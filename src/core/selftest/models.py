@@ -8,7 +8,7 @@ class SelfTestConfig:
     """Config parameters mapped from MasterConfig / multi_report_config.txt."""
     short_test_mode: int = 2                       # 1=Daily N drives, 2=All drives, 3=Disabled
     short_delay_between_drives: int = 0            # Seconds delay between starting tests
-    short_completion_delay_seconds: int = 133      # Maximum wait for short test completion
+    short_completion_delay_seconds: int = 180      # Default short-test report wait
     short_days_of_week: List[int] = field(default_factory=lambda: [1, 2, 3, 4, 5, 6, 7])
 
     long_test_mode: int = 1                        # 1=Daily N drives, 2=All drives, 3=Disabled
@@ -49,7 +49,13 @@ class DriveTestTarget:
     serial: str
     model: str
     drive_type: str = "HDD"
+    interface_type: str = "SATA"
     assigned_pool: Optional[str] = None
+    capacity_bytes: int = 0
+    smart_short_duration_min: Optional[int] = None
+    smart_long_duration_min: Optional[int] = None
+    scheduled_long_test_day: Optional[str] = None
+    scheduled_long_test_date: Optional[str] = None
 
 
 @dataclass
@@ -73,3 +79,4 @@ class TestResult:
     model: str = ""
     progress_percent: Optional[float] = None
     baseline_signature: str = ""
+    started_at_monotonic: Optional[float] = None

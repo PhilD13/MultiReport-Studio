@@ -76,3 +76,13 @@ Under **Section 5: Dynamic Email Subject Line Templates**, you can customize sub
 * **Normal**: `SMART Testing Results for {hostname} - All is Good`
 
 The placeholder `{hostname}` automatically substitutes your server's configured display name.
+
+---
+
+## 6. Automated SMART Tests and ZFS Scrubs
+
+The scheduler reads SMART test durations when the drive inventory, capacity, or protocol changes and caches the result by serial number. Where smartctl does not publish a SAS/SCSI or NVMe short-test duration, the scheduler uses a two-minute nominal estimate. Confirmed short-test runtimes are also recorded; the **Determine Short-Test Wait** control uses that history with a safety margin and a 2.5-minute minimum for SAS/SCSI.
+
+On TrueNAS, the scheduler reads each pool's scrub schedule through middleware and checks live scrub/resilver state from `zpool status`. Long tests are deferred when a relevant pool is actively scanning, when its scrub schedule cannot be verified, or when the estimated test duration plus its buffer would reach the next due scrub. The buffer is 25% of the estimated long-test duration, with a two-hour minimum and an eight-hour maximum. Drive assignments, duration sources, and scrub schedule inputs are cached for scheduling and diagnostics.
+
+If the TrueNAS scrub schedule query is unavailable, long tests on pooled drives are held rather than assuming no scrub is scheduled. Unpooled drives are not blocked by pool scrub schedules.

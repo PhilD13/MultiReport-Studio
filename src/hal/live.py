@@ -15,6 +15,7 @@ import asyncio
 import shutil
 import os
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 
@@ -22,6 +23,34 @@ from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry, V
 from src.hal.smart_decoder import SmartJsonDecoder, normalize_serial
 
 logger = logging.getLogger("multireport.hal.live")
+
+def _parse_zpool_scan_status(output: str) -> Dict[str, Dict[str, Any]]:
+    states: Dict[str, Dict[str, Any]] = {}
+    current_pool = ""
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("pool:"):
+            current_pool = stripped.split(":", 1)[1].strip()
+            states[current_pool] = {"is_scan_active": False, "scan_type": "NONE"}
+        elif current_pool and stripped.startswith("scan:"):
+            lowered = stripped.lower()
+            if "in progress" in lowered:
+                states[current_pool]["is_scan_active"] = True
+                states[current_pool]["scan_type"] = (
+                    "RESILVER" if "resilver" in lowered else "SCRUB"
+                )
+            elif "scrub repaired" in lowered:
+                date_match = re.search(r"\bon\s+(.+)$", stripped)
+                if date_match:
+                    try:
+                        completed = datetime.strptime(
+                            date_match.group(1).strip(),
+                            "%a %b %d %H:%M:%S %Y",
+                        )
+                        states[current_pool]["last_scrub_timestamp"] = completed.timestamp()
+                    except ValueError:
+                        logger.debug("Could not parse last scrub date for pool %s", current_pool)
+    return states
 
 
 def _read_scsi_vpd_page80(dev_name: str) -> Optional[str]:
@@ -619,10 +648,172 @@ class HostSystemBackend(StorageHardwareBackend):
                             vdevs=[]
                         )
                     )
+
+            status_proc = await asyncio.create_subprocess_exec(
+                zpool_bin,
+                "status",
+                "-p",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            status_stdout, _ = await status_proc.communicate()
+            if status_proc.returncode == 0:
+                scan_states = _parse_zpool_scan_status(
+                    status_stdout.decode("utf-8", errors="replace")
+                )
+                for pool in pools:
+                    state = scan_states.get(pool.name)
+                    if state is None:
+                        continue
+                    pool.is_scan_active = bool(state["is_scan_active"])
+                    pool.scan_type = str(state["scan_type"])
+                    pool.scan_status_known = True
+                    scrub_timestamp = state.get("last_scrub_timestamp")
+                    if scrub_timestamp is not None:
+                        pool.last_scrub_timestamp = float(scrub_timestamp)
+                        pool.last_scrub_age_days = max(
+                            0,
+                            (datetime.now() - datetime.fromtimestamp(scrub_timestamp)).days,
+                        )
+            else:
+                logger.warning(
+                    "Could not read active ZFS scan state (zpool status exit %s).",
+                    status_proc.returncode,
+                )
         except Exception as e:
             logger.error(f"Error scraping zpools: {e}")
 
         return pools
+
+    async def get_scrub_schedules(self) -> Tuple[Dict[str, Dict[str, Any]], str]:
+        if not Path("/etc/version").exists():
+            return {}, "not_applicable"
+
+        nsenter_bin = shutil.which("nsenter")
+        if not nsenter_bin:
+            logger.warning("Cannot query TrueNAS scrub schedules: nsenter is unavailable.")
+            return {}, "unavailable"
+
+        async def host_midclt(method: str) -> Any:
+            proc = await asyncio.create_subprocess_exec(
+                nsenter_bin,
+                "-t",
+                "1",
+                "-m",
+                "/usr/bin/midclt",
+                "call",
+                method,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=8)
+            except asyncio.TimeoutError as exc:
+                proc.kill()
+                await proc.wait()
+                raise RuntimeError(f"midclt {method} timed out") from exc
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    stderr.decode("utf-8", errors="replace").strip()
+                    or f"midclt {method} exited with {proc.returncode}"
+                )
+            try:
+                return json.loads(stdout.decode("utf-8", errors="replace"))
+            except ValueError as exc:
+                raise RuntimeError(f"midclt {method} returned invalid JSON") from exc
+
+        try:
+            raw_schedules = await host_midclt("pool.scrub.query")
+            if not isinstance(raw_schedules, list):
+                raise RuntimeError("pool.scrub.query did not return a list")
+            raw_pools = await host_midclt("pool.query")
+            pool_names = {
+                row.get("id"): row.get("name")
+                for row in raw_pools
+                if isinstance(row, dict) and row.get("id") is not None and row.get("name")
+            } if isinstance(raw_pools, list) else {}
+
+            schedules: Dict[str, Dict[str, Any]] = {}
+            query_complete = True
+            for entry in raw_schedules:
+                if not isinstance(entry, dict):
+                    query_complete = False
+                    continue
+                pool_ref = entry.get("pool_name") or entry.get("name") or entry.get("pool")
+                if isinstance(pool_ref, dict):
+                    pool_name = pool_ref.get("name") or pool_names.get(pool_ref.get("id"))
+                elif isinstance(pool_ref, int) or (
+                    isinstance(pool_ref, str) and pool_ref.isdigit()
+                ):
+                    pool_name = pool_names.get(int(pool_ref))
+                else:
+                    pool_name = str(pool_ref) if pool_ref else None
+                if not pool_name:
+                    logger.warning("Skipping TrueNAS scrub schedule without a resolvable pool name.")
+                    query_complete = False
+                    continue
+
+                raw_schedule = entry.get("schedule", {})
+                if not isinstance(raw_schedule, dict):
+                    raw_schedule = {}
+                day = (
+                    raw_schedule.get("day_of_week")
+                    or raw_schedule.get("dow")
+                    or entry.get("day_of_week")
+                )
+                hour = raw_schedule.get("hour", entry.get("hour"))
+                minute = raw_schedule.get("minute", entry.get("minute"))
+                enabled_value = entry.get("enabled", True)
+                enabled = (
+                    enabled_value.strip().lower() not in ("false", "0", "no", "off")
+                    if isinstance(enabled_value, str)
+                    else bool(enabled_value)
+                )
+                if enabled and (
+                    day is None
+                    or hour is None
+                    or minute is None
+                    or self._parse_scrub_weekday(day) is None
+                ):
+                    logger.warning(
+                        "Could not normalize the schedule window for pool %s.",
+                        pool_name,
+                    )
+                    query_complete = False
+                schedules[str(pool_name)] = {
+                    "enabled": enabled,
+                    "day_of_week": str(day) if day is not None else None,
+                    "hour": hour,
+                    "minute": minute,
+                    "threshold_days": entry.get("threshold_days", entry.get("threshold")),
+                    "source": "midclt",
+                    "raw_schedule": raw_schedule,
+                }
+            return schedules, "available" if query_complete else "unavailable"
+        except Exception as exc:
+            logger.warning("Could not query TrueNAS scrub schedules: %s", exc)
+            return {}, "unavailable"
+
+    @staticmethod
+    def _parse_scrub_weekday(value: Any) -> Optional[int]:
+        if isinstance(value, int):
+            return 7 if value == 0 else value if 1 <= value <= 7 else None
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            names = {
+                "monday": 1, "mon": 1,
+                "tuesday": 2, "tue": 2,
+                "wednesday": 3, "wed": 3,
+                "thursday": 4, "thu": 4,
+                "friday": 5, "fri": 5,
+                "saturday": 6, "sat": 6,
+                "sunday": 7, "sun": 7,
+            }
+            if lowered in names:
+                return names[lowered]
+            if lowered.isdigit():
+                return HostSystemBackend._parse_scrub_weekday(int(lowered))
+        return None
 
     async def get_raw_smart(self, device_path: str) -> Dict[str, Any]:
         """Queries smartctl JSON representation with automatic SAT/SCSI fallback."""

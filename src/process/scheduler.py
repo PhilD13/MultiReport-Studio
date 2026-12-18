@@ -6,14 +6,16 @@ window, and configurable boot catch-up to prevent container restarts from spammi
 """
 
 import asyncio
+import json
 import logging
 import socket
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional, Callable
+from typing import Optional, Callable, Any, Dict, List, Tuple
 
 from src.config.manager import ConfigManager
-from src.hal.base import StorageHardwareBackend
+from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry
 from src.core.cache import StateCacheManager
 from src.core.selftest import SelfTestConfig, SelfTestCoordinator, TestResult
 from src.core.reporting.models import ReportTestResult
@@ -67,6 +69,145 @@ class AutomatedScheduler:
                     )
                     logger.info(f"[Scheduler] Detected existing report for today on disk: {latest.name}")
                 break
+
+    @staticmethod
+    def _duration_input_fingerprint(disks: List[DiskTelemetry]) -> str:
+        payload = {
+            "algorithm_version": 2,
+            "drives": sorted(
+                (
+                    disk.serial,
+                    disk.capacity_bytes,
+                    disk.interface_type,
+                    disk.drive_type,
+                )
+                for disk in disks
+            ),
+        }
+        return json.dumps(payload, sort_keys=True, default=str)
+
+    @staticmethod
+    def _schedule_input_fingerprint(
+        disks: List[DiskTelemetry],
+        smart_selftest_config: Any,
+        scrub_schedules: Dict[str, Dict[str, Any]],
+        scrub_schedule_status: str,
+    ) -> str:
+        payload = {
+            "algorithm_version": 2,
+            "drives": sorted(
+                (
+                    disk.serial,
+                    disk.pool,
+                )
+                for disk in disks
+            ),
+            "schedule_configuration": smart_selftest_config.model_dump(),
+            "scrub_schedules": scrub_schedules,
+            "scrub_schedule_status": scrub_schedule_status,
+        }
+        return json.dumps(payload, sort_keys=True, default=str)
+
+    async def _prepare_test_schedule(
+        self,
+        coordinator: SelfTestCoordinator,
+        disks: List[DiskTelemetry],
+        pools: List[PoolTelemetry],
+        now: datetime,
+    ) -> Tuple[Dict[str, Dict[str, Any]], str, Dict[str, Optional[str]]]:
+        StateCacheManager.apply_drive_schedule_metadata(disks)
+        scrub_schedules, scrub_schedule_status = await self.hal.get_scrub_schedules()
+        StateCacheManager.save_telemetry(
+            disks,
+            pools,
+            scrub_schedules=scrub_schedules,
+            scrub_schedule_status=scrub_schedule_status,
+        )
+
+        schedule_fingerprint = self._schedule_input_fingerprint(
+            disks,
+            self.config_mgr.config.smart_selftest,
+            scrub_schedules,
+            scrub_schedule_status,
+        )
+        duration_fingerprint = self._duration_input_fingerprint(disks)
+        scheduler_state = StateCacheManager.load_scheduler_state()
+        schedule_state = scheduler_state.get("schedule_metadata", {})
+        if not isinstance(schedule_state, dict):
+            schedule_state = {}
+        missing_duration = any(
+            disk.drive_type not in ("RAM", "VIRTUAL")
+            and (
+                disk.smart_long_duration_min is None
+                or disk.smart_duration_source in ("", "unknown")
+                or (
+                    (
+                        disk.drive_type.upper() == "NVME"
+                        or disk.interface_type.upper() in ("SAS", "SCSI", "NVME")
+                    )
+                    and disk.smart_short_duration_min is None
+                )
+            )
+            for disk in disks
+        )
+        duration_recalculated = (
+            duration_fingerprint != schedule_state.get("duration_input_fingerprint")
+            or missing_duration
+        )
+        schedule_recalculated = (
+            schedule_fingerprint != schedule_state.get("schedule_input_fingerprint")
+        )
+        if duration_recalculated:
+            await coordinator.refresh_drive_duration_metadata(disks)
+
+        assignments = coordinator.assign_long_test_days(
+            disks,
+            pools,
+            scrub_schedules=scrub_schedules,
+            scrub_schedule_status=scrub_schedule_status,
+            start_time=now,
+        )
+        StateCacheManager.save_schedule_metadata({
+            "schedule_input_fingerprint": schedule_fingerprint,
+            "duration_input_fingerprint": duration_fingerprint,
+            "schedule_configuration": self.config_mgr.config.smart_selftest.model_dump(),
+            "last_recalculated_at": (
+                time.time()
+                if duration_recalculated
+                else schedule_state.get("last_recalculated_at")
+            ),
+            "last_plan_recalculated_at": (
+                time.time()
+                if schedule_recalculated
+                else schedule_state.get("last_plan_recalculated_at")
+            ),
+            "durations_recalculated": duration_recalculated,
+            "schedule_recalculated": schedule_recalculated,
+            "scrub_schedule_status": scrub_schedule_status,
+            "scrub_schedules": scrub_schedules,
+            "drive_durations": {
+                disk.serial: {
+                    "smart_short_duration_min": disk.smart_short_duration_min,
+                    "smart_short_duration_source": disk.smart_short_duration_source,
+                    "smart_long_duration_min": disk.smart_long_duration_min,
+                    "smart_duration_source": disk.smart_duration_source,
+                }
+                for disk in disks
+            },
+            "long_test_assignments": {
+                serial: {
+                    "date": disk.scheduled_long_test_date,
+                    "day": disk.scheduled_long_test_day,
+                }
+                for serial, disk in ((d.serial, d) for d in disks)
+            },
+            "long_test_scrub_buffer": {
+                "fraction": 0.25,
+                "minimum_seconds": 7200,
+                "maximum_seconds": 28800,
+            },
+        })
+        return scrub_schedules, scrub_schedule_status, assignments
 
     async def notify_long_test_failure(self, result: TestResult) -> None:
         """Sends the independently configured alert for a confirmed long-test failure."""
@@ -192,7 +333,19 @@ class AutomatedScheduler:
             coordinator = SelfTestCoordinator(self.hal, selftest_cfg)
             disks = await self.hal.get_disks()
             pools = await self.hal.get_zpools()
-            plan = coordinator.plan_tests(disks, pools)
+            scrub_schedules, scrub_schedule_status, _ = await self._prepare_test_schedule(
+                coordinator,
+                disks,
+                pools,
+                now,
+            )
+            plan = coordinator.plan_tests(
+                disks,
+                pools,
+                target_date=now,
+                scrub_schedules=scrub_schedules,
+                scrub_schedule_status=scrub_schedule_status,
+            )
             log(
                 f"Today's SMART plan: {len(plan.short_test_drives)} short test(s), "
                 f"{len(plan.long_test_drives)} long test(s)."

@@ -108,6 +108,7 @@ class SimulatorBackend(StorageHardwareBackend):
                 scrub_errors=0,
                 last_scrub_age_days=14,
                 last_scrub_duration="04:12:30",
+                scan_status_known=True,
                 vdevs=[
                     VdevNode(name="raidz2-0", status="ONLINE"),
                     VdevNode(name="sda", status="ONLINE"),
@@ -129,6 +130,7 @@ class SimulatorBackend(StorageHardwareBackend):
                 scrub_errors=4,
                 last_scrub_age_days=45,
                 last_scrub_duration="06:40:12",
+                scan_status_known=True,
                 vdevs=[
                     VdevNode(name="sdb", status="DEGRADED", read_errors=12, checksum_errors=4)
                 ],

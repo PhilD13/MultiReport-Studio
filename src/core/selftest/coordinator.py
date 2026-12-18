@@ -2,6 +2,8 @@ import re
 import asyncio
 import json
 import logging
+import math
+import time
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Callable, Awaitable, Set, Tuple, Any
 
@@ -12,6 +14,7 @@ from src.core.selftest.models import (
     TestResult,
 )
 from src.core.selftest.tracker import TestHistoryTracker
+from src.core.cache import StateCacheManager
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry
 
 logger = logging.getLogger("multireport.selftest.coordinator")
@@ -40,7 +43,13 @@ class SelfTestCoordinator:
                     serial=d.serial,
                     model=d.model,
                     drive_type=d.drive_type,
+                    interface_type=d.interface_type,
                     assigned_pool=d.pool,
+                    capacity_bytes=d.capacity_bytes,
+                    smart_short_duration_min=d.smart_short_duration_min,
+                    smart_long_duration_min=d.smart_long_duration_min,
+                    scheduled_long_test_day=d.scheduled_long_test_day,
+                    scheduled_long_test_date=d.scheduled_long_test_date,
                 )
             )
 
@@ -56,6 +65,8 @@ class SelfTestCoordinator:
         disks: List[DiskTelemetry],
         pools: List[PoolTelemetry],
         target_date: Optional[datetime] = None,
+        scrub_schedules: Optional[Dict[str, Dict[str, Any]]] = None,
+        scrub_schedule_status: str = "not_applicable",
     ) -> DailyTestPlan:
         """Calculates today's test queue, applying ZFS interlocks and rotation logic."""
         now = target_date or datetime.now()
@@ -69,10 +80,7 @@ class SelfTestCoordinator:
         if not eligible_drives:
             return plan
 
-        pool_scrubbing_or_resilvering = set()
-        for p in pools:
-            if "SCRUB" in p.health or "RESILVER" in p.health:
-                pool_scrubbing_or_resilvering.add(p.name)
+        pools_by_name = {pool.name: pool for pool in pools}
 
         # ---------------------------------------------------------
         # 1. PLAN LONG TESTS (Staggered Rotation)
@@ -80,30 +88,81 @@ class SelfTestCoordinator:
         long_candidates: List[DriveTestTarget] = []
         if self.config.long_test_mode == 1:
             if dow in self.config.long_days_of_week:
-                total = len(eligible_drives)
-                idx = self.tracker.get_rotation_index() % total
-                count = self.config.long_drives_per_day
-
-                for i in range(count):
-                    long_candidates.append(eligible_drives[(idx + i) % total])
+                scheduled = [
+                    target for target in eligible_drives
+                    if target.scheduled_long_test_date == date_str
+                ]
+                if any(target.scheduled_long_test_date for target in eligible_drives):
+                    long_candidates = scheduled
+                else:
+                    total = len(eligible_drives)
+                    idx = self.tracker.get_rotation_index() % total
+                    count = self.config.long_drives_per_day
+                    for i in range(count):
+                        long_candidates.append(eligible_drives[(idx + i) % total])
 
         elif self.config.long_test_mode == 2:
             if dow in self.config.long_days_of_week:
                 long_candidates = list(eligible_drives)
 
         long_drives_for_today: List[DriveTestTarget] = []
+        long_serials_selected = {target.serial for target in long_candidates}
         for target in long_candidates:
-            if target.assigned_pool in pool_scrubbing_or_resilvering:
-                plan.skipped_drives[target.serial] = f"Pool '{target.assigned_pool}' is currently scrubbing/resilvering."
-            else:
-                long_drives_for_today.append(target)
+            pool = pools_by_name.get(target.assigned_pool or "")
+            if target.assigned_pool and self.config.scrub_protection:
+                if pool is None or not pool.scan_status_known:
+                    plan.skipped_drives[target.serial] = (
+                        f"Cannot verify active scrub state for pool '{target.assigned_pool}'."
+                    )
+                    continue
+                if pool.is_scan_active and pool.scan_type.upper() == "SCRUB":
+                    plan.skipped_drives[target.serial] = (
+                        f"Pool '{target.assigned_pool}' is currently scrubbing."
+                    )
+                    continue
+            if target.assigned_pool and self.config.resilver_protection:
+                if pool is None or not pool.scan_status_known:
+                    plan.skipped_drives[target.serial] = (
+                        f"Cannot verify active resilver state for pool '{target.assigned_pool}'."
+                    )
+                    continue
+                if pool.is_scan_active and pool.scan_type.upper() == "RESILVER":
+                    plan.skipped_drives[target.serial] = (
+                        f"Pool '{target.assigned_pool}' is currently resilvering."
+                    )
+                    continue
+            if (
+                target.assigned_pool
+                and scrub_schedule_status == "unavailable"
+                and self.config.scrub_protection
+            ):
+                plan.skipped_drives[target.serial] = (
+                    f"Cannot verify the scheduled scrub window for pool '{target.assigned_pool}'."
+                )
+                continue
+            schedule = (scrub_schedules or {}).get(target.assigned_pool or "")
+            scrub_start = self._next_due_scrub_start(now, schedule, pool)
+            if scrub_start is not None and self.config.scrub_protection:
+                duration = self._estimated_long_duration_minutes(target)
+                buffer_seconds = min(
+                    8 * 60 * 60,
+                    max(2 * 60 * 60, int(duration * 60 * 0.25)),
+                )
+                protected_end = now + timedelta(minutes=duration, seconds=buffer_seconds)
+                if now <= scrub_start <= protected_end:
+                    plan.skipped_drives[target.serial] = (
+                        f"Long test would overlap the scheduled scrub for pool "
+                        f"'{target.assigned_pool}' (including a {buffer_seconds // 3600}h safety buffer)."
+                    )
+                    continue
+            long_drives_for_today.append(target)
 
         plan.long_test_drives = long_drives_for_today
 
         # ---------------------------------------------------------
         # 2. PLAN SHORT TESTS (All drives or subset)
         # ---------------------------------------------------------
-        long_serials_today = {d.serial for d in long_drives_for_today}
+        long_serials_today = long_serials_selected
         short_candidates: List[DriveTestTarget] = []
 
         if self.config.short_test_mode == 2:
@@ -122,73 +181,354 @@ class SelfTestCoordinator:
 
         return plan
 
+    def assign_long_test_days(
+        self,
+        disks: List[DiskTelemetry],
+        pools: List[PoolTelemetry],
+        scrub_schedules: Optional[Dict[str, Dict[str, Any]]] = None,
+        scrub_schedule_status: str = "not_applicable",
+        start_time: Optional[datetime] = None,
+    ) -> Dict[str, Optional[str]]:
+        """Assigns each drive its next planned long-test weekday using the rotation queue."""
+        for disk in disks:
+            disk.scheduled_long_test_day = None
+            disk.scheduled_long_test_date = None
+        if self.config.long_test_mode != 1 or not self.config.long_days_of_week:
+            assignments = {disk.serial: None for disk in disks}
+            StateCacheManager.save_drive_schedule_metadata({
+                serial: {
+                    "scheduled_long_test_day": None,
+                    "scheduled_long_test_date": None,
+                }
+                for serial in assignments
+            })
+            return assignments
+
+        eligible = self._get_eligible_drives(disks)
+        assignments: Dict[str, Optional[str]] = {target.serial: None for target in eligible}
+        assignment_days: Dict[str, Optional[str]] = {target.serial: None for target in eligible}
+        if not eligible:
+            StateCacheManager.save_drive_schedule_metadata({
+                disk.serial: {
+                    "scheduled_long_test_day": None,
+                    "scheduled_long_test_date": None,
+                }
+                for disk in disks
+            })
+            return assignments
+
+        beginning = start_time or datetime.now()
+        saved_index = self.tracker.get_rotation_index()
+        simulated_index = saved_index
+        future_pools = [
+            pool.model_copy(update={"is_scan_active": False, "scan_status_known": True})
+            for pool in pools
+        ]
+        horizon_days = max(370, len(eligible) * max(1, len(self.config.long_days_of_week)) * 2)
+
+        try:
+            for day_offset in range(horizon_days):
+                candidate_date = beginning + timedelta(days=day_offset)
+                if candidate_date.isoweekday() not in self.config.long_days_of_week:
+                    continue
+                self.tracker.data["rotation_index"] = simulated_index
+                plan = self.plan_tests(
+                    disks,
+                    pools if day_offset == 0 else future_pools,
+                    target_date=candidate_date,
+                    scrub_schedules=scrub_schedules,
+                    scrub_schedule_status=scrub_schedule_status,
+                )
+                assigned_count = 0
+                for target in plan.long_test_drives:
+                    if assignments.get(target.serial) is None:
+                        assignments[target.serial] = candidate_date.strftime("%Y-%m-%d")
+                        assignment_days[target.serial] = candidate_date.strftime("%A")
+                        assigned_count += 1
+                simulated_index += assigned_count
+                if all(day is not None for day in assignments.values()):
+                    break
+                if not plan.long_test_drives and day_offset == 0:
+                    continue
+        finally:
+            self.tracker.data["rotation_index"] = saved_index
+
+        metadata_by_serial: Dict[str, Dict[str, Any]] = {}
+        for disk in disks:
+            scheduled_date = assignments.get(disk.serial)
+            day = assignment_days.get(disk.serial)
+            disk.scheduled_long_test_day = day
+            disk.scheduled_long_test_date = scheduled_date
+            metadata_by_serial[disk.serial] = {
+                "scheduled_long_test_day": day,
+                "scheduled_long_test_date": scheduled_date,
+            }
+        if metadata_by_serial:
+            StateCacheManager.save_drive_schedule_metadata(metadata_by_serial)
+        return assignments
+
+    @staticmethod
+    def _parse_weekday(value: Any) -> Optional[int]:
+        if isinstance(value, int):
+            return 7 if value == 0 else value if 1 <= value <= 7 else None
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            weekdays = {
+                "monday": 1, "mon": 1,
+                "tuesday": 2, "tue": 2,
+                "wednesday": 3, "wed": 3,
+                "thursday": 4, "thu": 4,
+                "friday": 5, "fri": 5,
+                "saturday": 6, "sat": 6,
+                "sunday": 7, "sun": 7,
+            }
+            if lowered in weekdays:
+                return weekdays[lowered]
+            if lowered.isdigit():
+                return SelfTestCoordinator._parse_weekday(int(lowered))
+        return None
+
+    @classmethod
+    def _next_due_scrub_start(
+        cls,
+        now: datetime,
+        schedule: Optional[Dict[str, Any]],
+        pool: Optional[PoolTelemetry],
+    ) -> Optional[datetime]:
+        if not schedule or not schedule.get("enabled", True):
+            return None
+        day = cls._parse_weekday(schedule.get("day_of_week"))
+        try:
+            hour = int(schedule["hour"])
+            minute = int(schedule["minute"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if day is None or not 0 <= hour <= 23 or not 0 <= minute <= 59:
+            return None
+
+        threshold = schedule.get("threshold_days")
+        try:
+            threshold_days = int(threshold) if threshold is not None else 0
+        except (TypeError, ValueError):
+            threshold_days = 0
+
+        for day_offset in range(0, 370):
+            candidate_date = (now + timedelta(days=day_offset)).date()
+            if candidate_date.isoweekday() != day:
+                continue
+            candidate = datetime(
+                candidate_date.year,
+                candidate_date.month,
+                candidate_date.day,
+                hour,
+                minute,
+            )
+            if candidate <= now:
+                continue
+            if (
+                threshold_days > 0
+                and pool is not None
+                and pool.last_scrub_timestamp is not None
+                and (candidate.timestamp() - pool.last_scrub_timestamp) < threshold_days * 86400
+            ):
+                continue
+            return candidate
+        return None
+
+    @staticmethod
+    def _estimated_long_duration_minutes(target: DriveTestTarget) -> int:
+        if target.smart_long_duration_min and target.smart_long_duration_min > 0:
+            return int(target.smart_long_duration_min)
+        if target.drive_type.upper() in ("SSD", "NVME"):
+            return 15
+        if target.capacity_bytes > 0:
+            return max(1, int((target.capacity_bytes / 1_000_000_000_000) * 115))
+        return 115
+
+    @staticmethod
+    def _as_positive_minutes(value: Any) -> Optional[float]:
+        if isinstance(value, str):
+            try:
+                value = float(value.strip())
+            except ValueError:
+                return None
+        if isinstance(value, (int, float)) and value > 0:
+            return float(value)
+        return None
+
+    @classmethod
+    def _parse_reported_duration(
+        cls,
+        data: Dict[str, Any],
+        output: str,
+        test_type: str,
+    ) -> Optional[float]:
+        self_test = data.get("ata_smart_data", {}).get("self_test", {})
+        polling = self_test.get("polling_minutes", {}) if isinstance(self_test, dict) else {}
+        keys = ("short",) if test_type == "short" else ("extended", "long")
+        for key in keys:
+            minutes = cls._as_positive_minutes(polling.get(key)) if isinstance(polling, dict) else None
+            if minutes is not None:
+                return minutes
+
+        if test_type == "short":
+            match = re.search(
+                r"short.*?(?:\(\s*(\d+)\s*\)|(\d+))\s*minutes",
+                output,
+                re.IGNORECASE | re.DOTALL,
+            )
+            return float(match.group(1) or match.group(2)) if match else None
+
+        match = re.search(
+            r"(?:long|extended).*?duration\s*:\s*(\d+(?:\.\d+)?)\s*(seconds|minutes)",
+            output,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if match:
+            duration = float(match.group(1))
+            return duration / 60 if match.group(2).lower().startswith("second") else duration
+        match = re.search(
+            r"(?:long|extended).*?(?:\(\s*(\d+)\s*\)|(\d+))\s*minutes",
+            output,
+            re.IGNORECASE | re.DOTALL,
+        )
+        return float(match.group(1) or match.group(2)) if match else None
+
+    async def query_test_duration_metadata(self, target: DriveTestTarget) -> Dict[str, Any]:
+        """Queries advertised SMART durations and supplies protocol-appropriate estimates."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "smartctl",
+                "-j",
+                "-c",
+                target.device_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            stdout, _ = await proc.communicate()
+            output = stdout.decode("utf-8", errors="replace")
+            try:
+                data = json.loads(output)
+            except ValueError:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+        except Exception as exc:
+            logger.warning("Could not query SMART test durations for /dev/%s: %s", target.name, exc)
+            data = {}
+            output = ""
+
+        is_nvme = target.drive_type.upper() == "NVME"
+        short_minutes = (
+            None
+            if is_nvme
+            else self._parse_reported_duration(data, output, "short")
+        )
+        short_source = "smartctl" if short_minutes is not None else "unreported"
+        if short_minutes is None and (
+            target.drive_type.upper() == "NVME"
+            or target.interface_type.upper() in ("SAS", "SCSI", "NVME")
+        ):
+            short_minutes = 2.0
+            short_source = "protocol_default"
+
+        long_minutes = (
+            None
+            if is_nvme
+            else self._parse_reported_duration(data, output, "long")
+        )
+        if long_minutes is not None:
+            long_source = "smartctl"
+        else:
+            long_minutes = float(self._estimated_long_duration_minutes(target))
+            long_source = (
+                "estimated_tb"
+                if target.drive_type.upper() == "HDD"
+                else "estimated_protocol"
+            )
+
+        short_estimate = math.ceil(short_minutes) if short_minutes is not None else None
+        long_estimate = math.ceil(long_minutes)
+        metadata: Dict[str, Any] = {
+            "smart_short_duration_min": short_estimate,
+            "smart_short_duration_source": short_source,
+            "smart_long_duration_min": long_estimate,
+            "smart_duration_source": long_source,
+        }
+        target.smart_short_duration_min = short_estimate
+        target.smart_long_duration_min = long_estimate
+        return metadata
+
+    async def refresh_drive_duration_metadata(
+        self,
+        disks: List[DiskTelemetry],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Refreshes duration metadata by serial and persists it in the telemetry cache."""
+        targets = self._get_eligible_drives(disks)
+        metadata_by_serial: Dict[str, Dict[str, Any]] = {}
+        disks_by_serial = {disk.serial: disk for disk in disks}
+        for target in targets:
+            metadata = await self.query_test_duration_metadata(target)
+            metadata_by_serial[target.serial] = metadata
+            disk = disks_by_serial.get(target.serial)
+            if disk is not None:
+                for key, value in metadata.items():
+                    setattr(disk, key, value)
+        if metadata_by_serial:
+            StateCacheManager.save_drive_schedule_metadata(metadata_by_serial)
+        return metadata_by_serial
+
     async def get_short_test_time_estimates(
         self,
         disks: List[DiskTelemetry],
+        persist: bool = False,
     ) -> Dict[str, int]:
-        """Queries each eligible drive for its advertised short-test duration in seconds."""
+        """Queries each eligible drive for its short-test duration in seconds."""
         estimates: Dict[str, int] = {}
-        targets_by_name = {target.name: target for target in self._get_eligible_drives(disks)}
+        disks_by_serial = {disk.serial: disk for disk in disks}
+        metadata_by_serial: Dict[str, Dict[str, Any]] = {}
+        for target in self._get_eligible_drives(disks):
+            metadata = await self.query_test_duration_metadata(target)
+            metadata_by_serial[target.serial] = metadata
+            disk = disks_by_serial.get(target.serial)
+            if disk is not None:
+                for key, value in metadata.items():
+                    setattr(disk, key, value)
+            minutes = metadata.get("smart_short_duration_min")
+            if minutes is not None:
+                estimates[target.name] = max(1, int(float(minutes) * 60))
 
-        for name, target in targets_by_name.items():
-            if target.drive_type == "NVME":
-                logger.info(
-                    "No standard NVMe short-test duration is available for /dev/%s; "
-                    "the controller reports extended-test time only.",
-                    name,
-                )
-                continue
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    "smartctl", "-j", "-c", target.device_path,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-                stdout, _ = await proc.communicate()
-                output = stdout.decode("utf-8", errors="replace")
-                try:
-                    data = json.loads(output)
-                except ValueError:
-                    data = {}
-
-                minutes = (
-                    data.get("ata_smart_data", {})
-                    .get("capabilities", {})
-                    .get("short_test_polling_minutes")
-                ) if isinstance(data, dict) else None
-                if isinstance(minutes, str):
-                    try:
-                        minutes = float(minutes)
-                    except ValueError:
-                        minutes = None
-                if isinstance(minutes, (int, float)) and minutes > 0:
-                    estimates[name] = int(minutes * 60)
-                    continue
-
-                match = re.search(
-                    r"short.*?(?:\(\s*(\d+)\s*\)|(\d+))\s*minutes",
-                    output,
-                    re.IGNORECASE,
-                )
-                if match:
-                    estimates[name] = int(match.group(1) or match.group(2)) * 60
-                else:
-                    logger.info("Drive /dev/%s did not advertise a short-test duration.", name)
-            except Exception as e:
-                logger.warning("Could not estimate short-test time for /dev/%s: %s", name, e)
-
+        if persist and metadata_by_serial:
+            StateCacheManager.save_drive_schedule_metadata(metadata_by_serial)
         return estimates
 
     async def get_suggested_short_test_wait(
         self,
         disks: List[DiskTelemetry],
-        margin_seconds: int = 133,
+        margin_seconds: int = 60,
+        persist: bool = False,
     ) -> Optional[int]:
-        """Returns the longest reported short-test duration plus a safety margin."""
-        estimates = await self.get_short_test_time_estimates(disks)
+        """Returns a conservative fleet wait using measured runtimes when available."""
+        estimates = await self.get_short_test_time_estimates(disks, persist=persist)
         if not estimates:
             return None
-        return max(estimates.values()) + max(0, margin_seconds)
+        estimates_by_name = {disk.name: disk for disk in disks}
+        recommended = []
+        for name, nominal_seconds in estimates.items():
+            disk = estimates_by_name[name]
+            history = StateCacheManager.get_short_test_duration_history(disk.serial)
+            if len(history) >= 5:
+                average = sum(history[-10:]) / len(history[-10:])
+                expected = max(float(nominal_seconds), average)
+                margin = max(5, int(expected * 0.2))
+            else:
+                expected = float(nominal_seconds)
+                margin = max(0, margin_seconds)
+            wait = int(expected + margin)
+            if disk.interface_type.upper() in ("SAS", "SCSI"):
+                wait = max(150, wait)
+            recommended.append(wait)
+        return max(recommended)
 
     async def execute_plan(
         self,
@@ -209,6 +549,8 @@ class SelfTestCoordinator:
         log(f"[*] Native S.M.A.R.T. Test Coordinator - {plan.date_str} ({plan.day_name})")
         log(f"[*] Total Drives: {len(plan.short_test_drives) + len(plan.long_test_drives)}")
         log("============================================================")
+        for serial, reason in plan.skipped_drives.items():
+            log(f"[!] Skipped {serial}: {reason}")
 
         scheduled = [
             (target, "short") for target in plan.short_test_drives
@@ -237,7 +579,7 @@ class SelfTestCoordinator:
 
         short_monitors: List[asyncio.Task[None]] = []
         started_long_count = 0
-        for (target, _), result in zip(scheduled, start_results):
+        for (target, scheduled_type), result in zip(scheduled, start_results):
             if result.status not in ("IN_PROGRESS", "ALREADY_RUNNING"):
                 log(f"  /dev/{result.device}: {result.message}")
                 continue
@@ -249,7 +591,7 @@ class SelfTestCoordinator:
             monitor.add_done_callback(self._monitor_tasks.discard)
             if result.test_type == "short":
                 short_monitors.append(monitor)
-            elif result.status == "IN_PROGRESS":
+            elif scheduled_type == "long" and result.status == "IN_PROGRESS":
                 started_long_count += 1
 
         if self.config.long_test_mode == 1 and started_long_count:
@@ -279,13 +621,34 @@ class SelfTestCoordinator:
             logger.warning("Could not read the previous self-test log for /dev/%s: %s", target.name, e)
             baseline = ("UNVERIFIED", str(e), None, "")
         if baseline[0] == "IN_PROGRESS" and not baseline[1].startswith("Waiting for a new"):
+            active_test_type = self._infer_test_type(baseline[1])
+            if active_test_type is None:
+                return TestResult(
+                    device=target.name,
+                    serial=target.serial,
+                    model=target.model,
+                    test_type=test_type,
+                    status="UNVERIFIED",
+                    message=(
+                        "A self-test is already in progress, but its type could not be determined. "
+                        f"The requested {test_type} test was not started."
+                    ),
+                    progress_percent=baseline[2],
+                    baseline_signature=baseline[3],
+                )
+            message = baseline[1]
+            if active_test_type != test_type:
+                message = (
+                    f"Existing {active_test_type} self-test is in progress; requested {test_type} "
+                    f"test was not started. {baseline[1]}"
+                )
             return TestResult(
                 device=target.name,
                 serial=target.serial,
                 model=target.model,
-                test_type=test_type,
+                test_type=active_test_type,
                 status="ALREADY_RUNNING",
-                message=baseline[1],
+                message=message,
                 progress_percent=baseline[2],
                 baseline_signature=baseline[3],
             )
@@ -296,6 +659,7 @@ class SelfTestCoordinator:
             else ["smartctl", "-t", test_type, target.device_path]
         )
         try:
+            started_at = time.monotonic()
             proc = await asyncio.create_subprocess_exec(
                 *command,
                 stdout=asyncio.subprocess.PIPE,
@@ -323,7 +687,12 @@ class SelfTestCoordinator:
                     message="Drive already has a self-test in progress; this plan did not start another.",
                 )
 
-            if proc.returncode == 0 or "testing has begun" in out_lower or "started" in out_lower:
+            accepted_start = proc.returncode == 0 or any(
+                phrase in out_lower
+                for phrase in ("testing has begun", "test has begun", "started")
+            )
+
+            if accepted_start:
                 return TestResult(
                     device=target.name,
                     serial=target.serial,
@@ -332,6 +701,7 @@ class SelfTestCoordinator:
                     status="IN_PROGRESS",
                     message=f"Started {test_type} test; awaiting the drive's result.",
                     baseline_signature=baseline[3],
+                    started_at_monotonic=started_at,
                 )
 
             meaningful_lines = [
@@ -357,6 +727,93 @@ class SelfTestCoordinator:
                 status="FAILED_TO_START",
                 message=str(e),
             )
+
+    @staticmethod
+    def _infer_test_type(message: str) -> Optional[str]:
+        lowered = message.lower()
+        if re.search(r"\bshort\b", lowered):
+            return "short"
+        if re.search(r"\b(?:extended|long)\b", lowered):
+            return "long"
+        return None
+
+    @staticmethod
+    def _strings_in_json(value: Any) -> List[str]:
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, dict):
+            return [
+                text
+                for child in value.values()
+                for text in SelfTestCoordinator._strings_in_json(child)
+            ]
+        if isinstance(value, list):
+            return [
+                text
+                for child in value
+                for text in SelfTestCoordinator._strings_in_json(child)
+            ]
+        return []
+
+    def _parse_scsi_self_test_json(
+        self,
+        data: Dict[str, Any],
+        test_type: str,
+    ) -> Optional[Tuple[str, str, Optional[float], str]]:
+        entries = {
+            key: value
+            for key, value in data.items()
+            if re.fullmatch(r"scsi_self_test_\d+", key) and isinstance(value, dict)
+        }
+        if not entries:
+            return None
+        latest_key = min(entries, key=lambda key: int(key.rsplit("_", 1)[1]))
+        latest = entries[latest_key]
+        signature = json.dumps(entries, sort_keys=True)
+        result = latest.get("result")
+        if not isinstance(result, dict):
+            return "UNVERIFIED", "SCSI self-test log entry has no result object.", None, signature
+        raw_result_code = result.get("value")
+        if raw_result_code is None:
+            return "UNVERIFIED", "SCSI self-test result code is missing.", None, signature
+        try:
+            result_code = int(raw_result_code)
+        except (TypeError, ValueError):
+            result_code = -1
+
+        description = " ".join(self._strings_in_json(latest))
+        active_type = self._infer_test_type(description)
+        status_message = str(result.get("string") or description or f"SCSI result code {result_code}")
+        if active_type:
+            status_message = f"{active_type.title()} SCSI self-test: {status_message}"
+
+        progress: Optional[float] = None
+        for key in ("remaining_percent", "percent_remaining", "progress_percent"):
+            raw_progress = latest.get(key, result.get(key))
+            if isinstance(raw_progress, (int, float)):
+                progress = max(0.0, min(100.0, 100.0 - float(raw_progress)))
+                break
+
+        if result_code == 15:
+            if active_type is None:
+                status_message = f"SCSI self-test in progress; type not identified. {status_message}"
+            return "IN_PROGRESS", status_message, progress, signature
+
+        if active_type is None or active_type != test_type:
+            reported = active_type or "unidentified"
+            return (
+                "IN_PROGRESS",
+                f"Waiting for a new {test_type} SCSI self-test result; latest logged test was {reported}.",
+                None,
+                signature,
+            )
+        if result_code == 0:
+            return "PASSED", status_message, 100.0, signature
+        if result_code in (1, 2):
+            return "ABORTED", status_message, 100.0, signature
+        if result_code > 0:
+            return "FAILED", status_message, 100.0, signature
+        return "UNVERIFIED", status_message, None, signature
 
     async def _monitor_test(
         self,
@@ -413,6 +870,18 @@ class SelfTestCoordinator:
                 result.progress_percent = progress
                 self.tracker.record_test(target.serial, result.test_type, state)
                 log(f"  /dev/{target.name}: {result.test_type} self-test {state.lower()} — {message}")
+
+                if (
+                    result.test_type == "short"
+                    and state == "PASSED"
+                    and result.started_at_monotonic is not None
+                ):
+                    elapsed = time.monotonic() - result.started_at_monotonic
+                    if not StateCacheManager.record_short_test_duration(target.serial, elapsed):
+                        logger.warning(
+                            "Could not persist the verified short-test runtime for /dev/%s.",
+                            target.name,
+                        )
 
                 if result.test_type == "long" and state == "FAILED" and on_failure:
                     try:
@@ -473,13 +942,25 @@ class SelfTestCoordinator:
             if operation:
                 progress = float(completion) if isinstance(completion, (int, float)) else None
                 progress_text = f"{progress:.0f}% complete" if progress is not None else "progress unavailable"
-                return "IN_PROGRESS", f"NVMe self-test in progress ({progress_text}).", progress, signature
+                active_test_type = {1: "short", 2: "long"}.get(operation)
+                type_text = f"{active_test_type} " if active_test_type else ""
+                return (
+                    "IN_PROGRESS",
+                    f"NVMe {type_text}self-test in progress ({progress_text}).",
+                    progress,
+                    signature,
+                )
             if not latest:
                 return "IN_PROGRESS", f"Waiting for a new NVMe {test_type} self-test result.", None, signature
             recorded_test_code = latest.get("Self test code", latest.get("self_test_code"))
             expected_test_code = 1 if test_type == "short" else 2
             if recorded_test_code is not None and int(recorded_test_code) != expected_test_code:
-                return "IN_PROGRESS", f"Waiting for the NVMe {test_type} self-test result.", None, signature
+                return (
+                    "IN_PROGRESS",
+                    f"Waiting for a new NVMe {test_type} self-test result.",
+                    None,
+                    signature,
+                )
             raw_result = latest.get(
                 "Self test result",
                 latest.get("self_test_result", latest.get("result", -1)),
@@ -506,40 +987,65 @@ class SelfTestCoordinator:
                 return "FAILED", message, 100.0, signature
             return "UNVERIFIED", message, 100.0, signature
 
-        proc = await asyncio.create_subprocess_exec(
-            "smartctl", "-j", "-c", target.device_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await proc.communicate()
         data: Dict[str, Any] = {}
-        try:
-            data = json.loads(stdout.decode("utf-8", errors="replace"))
-        except ValueError:
-            pass
-
-        self_test = data.get("ata_smart_data", {}).get("self_test", {}) if isinstance(data, dict) else {}
-        status_data = self_test.get("status", {}) if isinstance(self_test, dict) else {}
-        status_text = str(status_data.get("string", "")) if isinstance(status_data, dict) else ""
-        remaining = status_data.get("remaining_percent") if isinstance(status_data, dict) else None
-        progress_match = re.search(r"(\d+)%\s*(?:of test )?remaining", status_text, re.IGNORECASE)
-        if "in progress" in status_text.lower() or "remaining" in status_text.lower():
-            remaining_percent = (
-                float(remaining)
-                if isinstance(remaining, (int, float))
-                else float(progress_match.group(1)) if progress_match else 0.0
+        status_text = ""
+        status_progress: Optional[float] = None
+        if target.interface_type.upper() not in ("SAS", "SCSI"):
+            proc = await asyncio.create_subprocess_exec(
+                "smartctl", "-j", "-c", target.device_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
-            progress = max(0.0, 100.0 - remaining_percent)
-            return "IN_PROGRESS", status_text or "Self-test is in progress.", progress, ""
+            stdout, _ = await proc.communicate()
+            try:
+                data = json.loads(stdout.decode("utf-8", errors="replace"))
+            except ValueError:
+                data = {}
 
+            self_test = data.get("ata_smart_data", {}).get("self_test", {}) if isinstance(data, dict) else {}
+            status_data = self_test.get("status", {}) if isinstance(self_test, dict) else {}
+            status_text = str(status_data.get("string", "")) if isinstance(status_data, dict) else ""
+            remaining = status_data.get("remaining_percent") if isinstance(status_data, dict) else None
+            progress_match = re.search(r"(\d+)%\s*(?:of test )?remaining", status_text, re.IGNORECASE)
+            if "in progress" in status_text.lower() or "remaining" in status_text.lower():
+                remaining_percent = (
+                    float(remaining)
+                    if isinstance(remaining, (int, float))
+                    else float(progress_match.group(1)) if progress_match else 0.0
+                )
+                status_progress = max(0.0, 100.0 - remaining_percent)
+
+        is_scsi = target.interface_type.upper() in ("SAS", "SCSI")
+        log_command = ["smartctl", "-l", "selftest"]
+        if is_scsi:
+            log_command.append("-j")
+        log_command.append(target.device_path)
         log_proc = await asyncio.create_subprocess_exec(
-            "smartctl", "-l", "selftest", target.device_path,
+            *log_command,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         log_stdout, _ = await log_proc.communicate()
+        log_output = log_stdout.decode("utf-8", errors="replace")
+        if is_scsi:
+            try:
+                scsi_data = json.loads(log_output)
+            except ValueError:
+                scsi_data = {}
+            if isinstance(scsi_data, dict):
+                scsi_result = self._parse_scsi_self_test_json(scsi_data, test_type)
+                if scsi_result is not None:
+                    return scsi_result
+        if status_progress is None:
+            scsi_progress = re.search(
+                r"(\d+)%\s+of test remaining",
+                log_output,
+                re.IGNORECASE,
+            )
+            if scsi_progress:
+                status_progress = max(0.0, 100.0 - float(scsi_progress.group(1)))
         entries = [
-            line.strip() for line in log_stdout.decode("utf-8", errors="replace").splitlines()
+            line.strip() for line in log_output.splitlines()
             if re.search(r"^\s*#\s*\d+\b", line)
         ]
         latest_entry = entries[0] if entries else ""
@@ -548,8 +1054,24 @@ class SelfTestCoordinator:
             lowered = latest_entry.lower()
             if "remaining" in lowered or "in progress" in lowered:
                 match = re.search(r"(\d+)%\s*(?:of test )?remaining", latest_entry, re.IGNORECASE)
-                progress = max(0.0, 100.0 - float(match.group(1))) if match else None
+                if not match:
+                    match = re.search(r"in progress\s+(\d+)%", latest_entry, re.IGNORECASE)
+                progress = max(0.0, 100.0 - float(match.group(1))) if match else status_progress
                 return "IN_PROGRESS", latest_entry, progress, signature
+
+            if status_text and (
+                "in progress" in status_text.lower() or "remaining" in status_text.lower()
+            ):
+                return "IN_PROGRESS", status_text, status_progress, signature
+
+            latest_type = self._infer_test_type(latest_entry)
+            if latest_type and latest_type != test_type:
+                return (
+                    "IN_PROGRESS",
+                    f"Waiting for a new {test_type} self-test result; latest logged test was {latest_type}.",
+                    None,
+                    signature,
+                )
             if "without error" in lowered or "no error" in lowered:
                 return "PASSED", latest_entry, 100.0, signature
             if any(word in lowered for word in ("failure", "failed", "error", "fatal")):
@@ -558,26 +1080,52 @@ class SelfTestCoordinator:
                 return "ABORTED", latest_entry, 100.0, signature
 
         lowered_status = status_text.lower()
+        if "in progress" in lowered_status or "remaining" in lowered_status:
+            return "IN_PROGRESS", status_text, status_progress, signature
         if "completed without error" in lowered_status:
-            return "PASSED", status_text, 100.0, latest_entry
+            return "PASSED", status_text, 100.0, signature
         if any(word in lowered_status for word in ("read failure", "electrical failure", "failed", "fatal error")):
-            return "FAILED", status_text, 100.0, latest_entry
+            return "FAILED", status_text, 100.0, signature
         if "aborted" in lowered_status or "interrupted" in lowered_status:
             return "ABORTED", status_text, 100.0, signature
         return "IN_PROGRESS", status_text or "Waiting for a new self-test result.", None, signature
 
-    def get_forecast(self, disks: List[DiskTelemetry], days: int = 14) -> List[DailyTestPlan]:
+    def get_forecast(
+        self,
+        disks: List[DiskTelemetry],
+        days: int = 14,
+        pools: Optional[List[PoolTelemetry]] = None,
+        scrub_schedules: Optional[Dict[str, Dict[str, Any]]] = None,
+        scrub_schedule_status: str = "not_applicable",
+    ) -> List[DailyTestPlan]:
         """Simulates and forecasts test schedules for the next N days."""
         forecast: List[DailyTestPlan] = []
         start_date = datetime.now()
         saved_index = self.tracker.get_rotation_index()
-
         simulated_index = saved_index
+        forecast_disks = [
+            disk.model_copy(update={
+                "scheduled_long_test_day": None,
+                "scheduled_long_test_date": None,
+            })
+            for disk in disks
+        ]
+        current_pools = pools or []
+        future_pools = [
+            pool.model_copy(update={"is_scan_active": False, "scan_status_known": True})
+            for pool in current_pools
+        ]
 
         for i in range(days):
             sim_date = start_date + timedelta(days=i)
             self.tracker.data["rotation_index"] = simulated_index
-            plan = self.plan_tests(disks, pools=[], target_date=sim_date)
+            plan = self.plan_tests(
+                forecast_disks,
+                current_pools if i == 0 else future_pools,
+                target_date=sim_date,
+                scrub_schedules=scrub_schedules,
+                scrub_schedule_status=scrub_schedule_status,
+            )
             forecast.append(plan)
 
             if plan.long_test_drives and self.config.long_test_mode == 1:

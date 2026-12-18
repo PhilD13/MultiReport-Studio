@@ -37,15 +37,18 @@ class TestStateCacheManager(unittest.TestCase):
         self.test_dir = Path(tempfile.mkdtemp(prefix="multireport_cache_test_"))
         self.orig_topology_file = cache_module.TOPOLOGY_CACHE_FILE
         self.orig_telemetry_file = cache_module.TELEMETRY_CACHE_FILE
+        self.orig_scheduler_state_file = cache_module.SCHEDULER_STATE_FILE
 
         # Point cache targets to temporary directory
         cache_module.TOPOLOGY_CACHE_FILE = self.test_dir / "hardware_topology_snapshot.json"
         cache_module.TELEMETRY_CACHE_FILE = self.test_dir / "telemetry_snapshot.json"
+        cache_module.SCHEDULER_STATE_FILE = self.test_dir / "scheduler_state.json"
 
     def tearDown(self):
         # Restore original module paths and cleanup temp directory
         cache_module.TOPOLOGY_CACHE_FILE = self.orig_topology_file
         cache_module.TELEMETRY_CACHE_FILE = self.orig_telemetry_file
+        cache_module.SCHEDULER_STATE_FILE = self.orig_scheduler_state_file
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
     def test_01_cold_boot_missing_cache_returns_clean_fallbacks(self):
@@ -198,6 +201,73 @@ class TestStateCacheManager(unittest.TestCase):
         tmp_file = cache_module.TOPOLOGY_CACHE_FILE.with_suffix(".tmp")
         self.assertFalse(tmp_file.exists())
         self.assertTrue(cache_module.TOPOLOGY_CACHE_FILE.exists())
+
+    def test_schedule_metadata_survives_regular_telemetry_refresh(self):
+        disk = DiskTelemetry(
+            name="sds",
+            device_path="/dev/sds",
+            serial="SAS123",
+            model="Example SAS",
+            drive_type="HDD",
+            interface_type="SAS",
+            capacity_bytes=6_000_000_000_000,
+            capacity_human="6 TB",
+            temperature_c=30,
+            smart_status="PASSED",
+            smart_short_duration_min=2,
+            smart_short_duration_source="protocol_default",
+            smart_long_duration_min=549,
+            smart_duration_source="smartctl",
+            scheduled_long_test_day="Monday",
+            scheduled_long_test_date="2026-12-21",
+        )
+        schedules = {
+            "tank": {
+                "enabled": True,
+                "day_of_week": "Sunday",
+                "hour": 1,
+                "minute": 0,
+                "threshold_days": 35,
+                "source": "midclt",
+            },
+        }
+        StateCacheManager.save_telemetry(
+            [disk],
+            [],
+            scrub_schedules=schedules,
+            scrub_schedule_status="available",
+        )
+
+        fresh_disk = disk.model_copy(update={
+            "temperature_c": 32,
+            "smart_short_duration_min": None,
+            "smart_long_duration_min": None,
+            "smart_duration_source": "unknown",
+            "smart_short_duration_source": "unknown",
+            "scheduled_long_test_day": None,
+            "scheduled_long_test_date": None,
+        })
+        StateCacheManager.save_telemetry([fresh_disk], [])
+        cached_disks, _, _ = StateCacheManager.load_telemetry()
+        cached_schedules, status, _ = StateCacheManager.load_scrub_schedule_state()
+
+        self.assertEqual(cached_disks[0].temperature_c, 32)
+        self.assertEqual(cached_disks[0].smart_short_duration_min, 2)
+        self.assertEqual(cached_disks[0].smart_duration_source, "smartctl")
+        self.assertEqual(cached_disks[0].scheduled_long_test_date, "2026-12-21")
+        self.assertEqual(cached_schedules, schedules)
+        self.assertEqual(status, "available")
+
+    def test_scheduler_run_updates_preserve_schedule_metadata(self):
+        StateCacheManager.save_schedule_metadata({
+            "input_fingerprint": "fingerprint",
+            "scrub_schedule_status": "available",
+        })
+        StateCacheManager.save_scheduler_state("2026-12-18", status="Completed")
+        state = StateCacheManager.load_scheduler_state()
+
+        self.assertEqual(state["last_run_date"], "2026-12-18")
+        self.assertEqual(state["schedule_metadata"]["input_fingerprint"], "fingerprint")
 
 
 if __name__ == "__main__":

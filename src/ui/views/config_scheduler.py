@@ -9,6 +9,7 @@ from typing import Optional
 from nicegui import ui
 
 from src.config.manager import ConfigManager
+from src.core.cache import StateCacheManager
 from src.process.scheduler import AutomatedScheduler
 from src.utils.notifications import EmailNotifier
 from src.hal.base import StorageHardwareBackend
@@ -79,7 +80,36 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                 plan_container.clear()
                 disks = await hal.get_disks()
                 pools = await hal.get_zpools()
-                plan = coordinator.plan_tests(disks, pools)
+                StateCacheManager.apply_drive_schedule_metadata(disks)
+                if any(
+                    disk.drive_type not in ("RAM", "VIRTUAL")
+                    and (
+                        disk.smart_long_duration_min is None
+                        or disk.smart_duration_source in ("", "unknown")
+                        or (
+                            (
+                                disk.drive_type.upper() == "NVME"
+                                or disk.interface_type.upper() in ("SAS", "SCSI", "NVME")
+                            )
+                            and disk.smart_short_duration_min is None
+                        )
+                    )
+                    for disk in disks
+                ):
+                    await coordinator.refresh_drive_duration_metadata(disks)
+                scrub_schedules, scrub_schedule_status = await hal.get_scrub_schedules()
+                coordinator.assign_long_test_days(
+                    disks,
+                    pools,
+                    scrub_schedules=scrub_schedules,
+                    scrub_schedule_status=scrub_schedule_status,
+                )
+                plan = coordinator.plan_tests(
+                    disks,
+                    pools,
+                    scrub_schedules=scrub_schedules,
+                    scrub_schedule_status=scrub_schedule_status,
+                )
                 current_plan["data"] = plan
 
                 with plan_container:
@@ -101,7 +131,7 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
 
                         if plan.skipped_drives:
                             with ui.column().classes("flex-1 text-slate-500"):
-                                ui.label("De-duplication:").classes("font-bold")
+                                ui.label("Skipped / De-duplication:").classes("font-bold")
                                 for s, reason in plan.skipped_drives.items():
                                     ui.label(f"{s}: {reason}").classes("italic")
 
@@ -157,7 +187,16 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
             async def render_timeline():
                 timeline_container.clear()
                 disks = await hal.get_disks()
-                forecast = coordinator.get_forecast(disks, days=14)
+                StateCacheManager.apply_drive_schedule_metadata(disks)
+                pools = await hal.get_zpools()
+                scrub_schedules, scrub_schedule_status = await hal.get_scrub_schedules()
+                forecast = coordinator.get_forecast(
+                    disks,
+                    days=14,
+                    pools=pools,
+                    scrub_schedules=scrub_schedules,
+                    scrub_schedule_status=scrub_schedule_status,
+                )
 
                 with timeline_container:
                     with ui.grid().classes("w-full grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2"):
@@ -238,10 +277,18 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
 
                 async def determine_short_test_wait():
                     disks = await hal.get_disks()
-                    estimates = await coordinator.get_short_test_time_estimates(disks)
-                    if not estimates:
+                    recommended_wait = await coordinator.get_suggested_short_test_wait(
+                        disks,
+                        persist=True,
+                    )
+                    estimates = {
+                        disk.name: int(disk.smart_short_duration_min * 60)
+                        for disk in disks
+                        if disk.smart_short_duration_min is not None
+                    }
+                    if recommended_wait is None:
                         configured_wait = st_cfg.short_test_delay_seconds
-                        fallback_wait = max(configured_wait, 133)
+                        fallback_wait = max(configured_wait, 180)
                         st_cfg.short_test_delay_seconds = fallback_wait
                         fallback_action = "raised to" if fallback_wait > configured_wait else "left at"
                         unreported_devices = ", ".join(
@@ -254,19 +301,21 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                             if unreported_devices else ""
                         )
                         ui.notify(
-                            "No drive advertised a short-test duration through smartctl. "
+                            "No drive reported or had a protocol-default short-test duration. "
                             f"The configured wait was {fallback_action} {fallback_wait}s as a fallback, "
-                            "not a drive-derived estimate. "
-                            "NVMe has a standard extended-test time field but no standard short-test duration; "
-                            "see the app log for query errors."
+                            "not a drive-derived estimate. See the app log for query errors."
                             f"{unreported_text}",
                             type="warning",
                         )
                         return
 
-                    recommended_wait = max(estimates.values()) + 133
                     st_cfg.short_test_delay_seconds = recommended_wait
-                    known = ", ".join(f"/dev/{name}: {seconds // 60}m" for name, seconds in sorted(estimates.items()))
+                    known = ", ".join(
+                        f"/dev/{disk.name}: {disk.smart_short_duration_min:g}m "
+                        f"({disk.smart_short_duration_source})"
+                        for disk in sorted(disks, key=lambda item: item.name)
+                        if disk.smart_short_duration_min is not None
+                    )
                     unreported = sorted(
                         disk.name for disk in disks
                         if disk.drive_type not in ("RAM", "VIRTUAL")
@@ -277,7 +326,8 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                         if unreported else ""
                     )
                     ui.notify(
-                        f"Suggested maximum wait set to {recommended_wait}s (longest reported estimate + 133s). "
+                        f"Suggested maximum wait set to {recommended_wait}s using drive estimates, "
+                        "a safety margin, and confirmed runtime history where available. "
                         f"Reported: {known}.{unreported_text}",
                         type="positive",
                     )

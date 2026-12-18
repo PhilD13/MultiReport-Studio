@@ -31,6 +31,12 @@ class DiskTelemetry(BaseModel):
     media_errors: Optional[int] = None
     last_test_age_days: int = 0
     critical_warning: bool = False
+    smart_short_duration_min: Optional[int] = None
+    smart_long_duration_min: Optional[int] = None
+    smart_duration_source: str = "unknown"
+    smart_short_duration_source: str = "unknown"
+    scheduled_long_test_day: Optional[str] = None
+    scheduled_long_test_date: Optional[str] = None
 
     # Mount State & Filesystem Telemetry
     is_mounted: bool = True
@@ -77,6 +83,10 @@ class PoolTelemetry(BaseModel):
     scrub_errors: int = 0
     last_scrub_age_days: int = 0
     last_scrub_duration: str = "00:00:00"
+    last_scrub_timestamp: Optional[float] = None
+    is_scan_active: bool = False
+    scan_type: str = "NONE"
+    scan_status_known: bool = False
     vdevs: List[VdevNode] = []
 
 
@@ -90,6 +100,10 @@ class StorageHardwareBackend(ABC):
     async def get_zpools(self) -> List[PoolTelemetry]:
         """Scrapes pool status, health, IO errors, and scrub telemetry."""
         pass
+
+    async def get_scrub_schedules(self) -> Tuple[Dict[str, Dict[str, Any]], str]:
+        """Returns normalized schedules and a status: available, unavailable, or not_applicable."""
+        return {}, "not_applicable"
 
     @abstractmethod
     async def get_raw_smart(self, device_path: str) -> Dict[str, Any]:

@@ -128,7 +128,7 @@
   "smart_selftest": {
     "short_test_mode": 2,
     "short_delay_between_drives": 0,
-    "short_test_delay_seconds": 133,
+    "short_test_delay_seconds": 180,
     "long_test_mode": 1,
     "long_delay_between_drives": 1,
     "long_testing_order": "Serial",

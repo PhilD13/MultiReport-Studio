@@ -1,11 +1,12 @@
 import asyncio
 import json
 import unittest
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from src.config.models import MasterConfig, NotificationConfig
 from src.core.selftest import DailyTestPlan, DriveTestTarget, SelfTestConfig, SelfTestCoordinator, TestResult
-from src.hal.base import DiskTelemetry
+from src.hal.base import DiskTelemetry, PoolTelemetry
 from src.hal.simulator import SimulatorBackend
 from src.utils.notifications import EmailNotifier
 
@@ -110,7 +111,7 @@ class TestScheduledSelfTestAlerts(unittest.IsolatedAsyncioTestCase):
         self.coordinator._read_test_state = AsyncMock(
             return_value=(
                 "IN_PROGRESS",
-                "Self-test routine in progress, 90% remaining",
+                "Short offline self-test routine in progress, 90% remaining",
                 10.0,
                 "previous-result",
             )
@@ -122,7 +123,7 @@ class TestScheduledSelfTestAlerts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.progress_percent, 10.0)
         self.assertEqual(result.baseline_signature, "previous-result")
 
-    async def test_short_duration_query_uses_ata_estimate_and_skips_nvme(self):
+    async def test_short_duration_query_uses_ata_estimate_and_nvme_default(self):
         disks = [
             DiskTelemetry(
                 name="sda",
@@ -151,7 +152,7 @@ class TestScheduledSelfTestAlerts(unittest.IsolatedAsyncioTestCase):
         process = _CompletedProcess(
             json.dumps({
                 "ata_smart_data": {
-                    "capabilities": {"short_test_polling_minutes": 5},
+                    "self_test": {"polling_minutes": {"short": 5}},
                 },
             }).encode()
         )
@@ -162,8 +163,8 @@ class TestScheduledSelfTestAlerts(unittest.IsolatedAsyncioTestCase):
         ) as create_process:
             estimates = await self.coordinator.get_short_test_time_estimates(disks)
 
-        self.assertEqual(estimates, {"sda": 300})
-        create_process.assert_awaited_once()
+        self.assertEqual(estimates, {"sda": 300, "nvme0n1": 120})
+        self.assertEqual(create_process.await_count, 2)
 
     async def test_short_duration_query_parses_smartctl_text_estimate(self):
         disks = [
@@ -180,7 +181,7 @@ class TestScheduledSelfTestAlerts(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         process = _CompletedProcess(
-            b"Short self-test routine recommended polling time: (  2) minutes."
+            b"Short self-test routine\nrecommended polling time: (  2) minutes."
         )
 
         with patch(
@@ -190,6 +191,441 @@ class TestScheduledSelfTestAlerts(unittest.IsolatedAsyncioTestCase):
             estimates = await self.coordinator.get_short_test_time_estimates(disks)
 
         self.assertEqual(estimates, {"sda": 120})
+
+    async def test_sas_short_duration_uses_two_minute_protocol_default(self):
+        disks = [
+            DiskTelemetry(
+                name="sda",
+                device_path="/dev/sda",
+                serial="SAS123",
+                model="Example SAS",
+                drive_type="HDD",
+                interface_type="SAS",
+                capacity_bytes=1,
+                capacity_human="1 B",
+                temperature_c=20,
+                smart_status="PASSED",
+            ),
+        ]
+        with patch(
+            "src.core.selftest.coordinator.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=_CompletedProcess(b"{}")),
+        ) as create_process:
+            estimates = await self.coordinator.get_short_test_time_estimates(disks)
+
+        self.assertEqual(estimates, {"sda": 120})
+        create_process.assert_awaited_once()
+        self.assertEqual(disks[0].smart_short_duration_min, 2.0)
+        self.assertEqual(disks[0].smart_short_duration_source, "protocol_default")
+
+    async def test_sas_drives_are_planned_for_short_tests(self):
+        sas_disk = DiskTelemetry(
+            name="sds",
+            device_path="/dev/sds",
+            serial="SAS123",
+            model="Example SAS",
+            drive_type="HDD",
+            interface_type="SAS",
+            capacity_bytes=1,
+            capacity_human="1 B",
+            temperature_c=20,
+            smart_status="PASSED",
+        )
+        coordinator = SelfTestCoordinator(
+            SimulatorBackend(),
+            SelfTestConfig(short_test_mode=2, long_test_mode=3),
+        )
+        coordinator.tracker = Mock()
+
+        plan = coordinator.plan_tests([sas_disk], [])
+
+        self.assertEqual([drive.serial for drive in plan.short_test_drives], ["SAS123"])
+        self.assertNotIn("SAS123", plan.skipped_drives)
+
+    def test_long_test_is_deferred_for_active_pool_scrub(self):
+        disk = DiskTelemetry(
+            name="sda",
+            device_path="/dev/sda",
+            serial="POOLDRIVE",
+            model="Example SATA",
+            drive_type="HDD",
+            pool="tank",
+            capacity_bytes=6_000_000_000_000,
+            capacity_human="6 TB",
+            temperature_c=30,
+            smart_status="PASSED",
+        )
+        pool = PoolTelemetry(
+            name="tank",
+            health="ONLINE",
+            size_human="6 TB",
+            free_human="1 TB",
+            used_human="5 TB",
+            used_percent=80,
+            frag_percent=0,
+            is_scan_active=True,
+            scan_type="SCRUB",
+            scan_status_known=True,
+        )
+        coordinator = SelfTestCoordinator(
+            SimulatorBackend(),
+            SelfTestConfig(
+                short_test_mode=3,
+                long_test_mode=1,
+                long_days_of_week=[7],
+            ),
+        )
+        coordinator.tracker = Mock()
+        coordinator.tracker.get_rotation_index.return_value = 0
+
+        plan = coordinator.plan_tests(
+            [disk],
+            [pool],
+            target_date=datetime(2026, 12, 20, 0, 0),
+        )
+
+        self.assertEqual(plan.long_test_drives, [])
+        self.assertIn("currently scrubbing", plan.skipped_drives["POOLDRIVE"])
+
+    def test_long_test_is_deferred_when_duration_and_buffer_reach_scrub(self):
+        disk = DiskTelemetry(
+            name="sda",
+            device_path="/dev/sda",
+            serial="POOLDRIVE",
+            model="Example SATA",
+            drive_type="HDD",
+            pool="tank",
+            capacity_bytes=6_000_000_000_000,
+            capacity_human="6 TB",
+            temperature_c=30,
+            smart_status="PASSED",
+            smart_long_duration_min=120,
+            smart_duration_source="smartctl",
+        )
+        pool = PoolTelemetry(
+            name="tank",
+            health="ONLINE",
+            size_human="6 TB",
+            free_human="1 TB",
+            used_human="5 TB",
+            used_percent=80,
+            frag_percent=0,
+            scan_status_known=True,
+        )
+        coordinator = SelfTestCoordinator(
+            SimulatorBackend(),
+            SelfTestConfig(
+                short_test_mode=3,
+                long_test_mode=1,
+                long_days_of_week=[7],
+            ),
+        )
+        coordinator.tracker = Mock()
+        coordinator.tracker.get_rotation_index.return_value = 0
+
+        plan = coordinator.plan_tests(
+            [disk],
+            [pool],
+            target_date=datetime(2026, 12, 20, 0, 0),
+            scrub_schedules={
+                "tank": {
+                    "enabled": True,
+                    "day_of_week": "Sunday",
+                    "hour": 1,
+                    "minute": 0,
+                    "threshold_days": 35,
+                },
+            },
+            scrub_schedule_status="available",
+        )
+
+        self.assertEqual(plan.long_test_drives, [])
+        self.assertIn("safety buffer", plan.skipped_drives["POOLDRIVE"])
+
+    def test_long_day_assignments_preserve_weekly_rotation_dates(self):
+        disks = [
+            DiskTelemetry(
+                name=name,
+                device_path=f"/dev/{name}",
+                serial=serial,
+                model="Example SATA",
+                drive_type="HDD",
+                capacity_bytes=1_000_000_000_000,
+                capacity_human="1 TB",
+                temperature_c=30,
+                smart_status="PASSED",
+            )
+            for name, serial in (("sda", "SERIAL_A"), ("sdb", "SERIAL_B"))
+        ]
+        coordinator = SelfTestCoordinator(
+            SimulatorBackend(),
+            SelfTestConfig(
+                short_test_mode=3,
+                long_test_mode=1,
+                long_drives_per_day=1,
+                long_days_of_week=[1],
+            ),
+        )
+        coordinator.tracker.data = {"rotation_index": 0, "drives": {}}
+        start = datetime(2026, 12, 21, 8, 0)
+
+        with patch(
+            "src.core.selftest.coordinator.StateCacheManager.save_drive_schedule_metadata",
+            return_value=True,
+        ):
+            assignments = coordinator.assign_long_test_days(
+                disks,
+                [],
+                start_time=start,
+            )
+
+        self.assertEqual(assignments["SERIAL_A"], "2026-12-21")
+        self.assertEqual(assignments["SERIAL_B"], "2026-12-28")
+        today = coordinator.plan_tests(disks, [], target_date=start)
+        next_week = coordinator.plan_tests(
+            disks,
+            [],
+            target_date=datetime(2026, 12, 28, 8, 0),
+        )
+        self.assertEqual([drive.serial for drive in today.long_test_drives], ["SERIAL_A"])
+        self.assertEqual([drive.serial for drive in next_week.long_test_drives], ["SERIAL_B"])
+
+    async def test_sas_duration_metadata_parses_smartctl_extended_seconds(self):
+        target = DriveTestTarget(
+            name="sds",
+            device_path="/dev/sds",
+            serial="SAS123",
+            model="Example SAS",
+            drive_type="HDD",
+            interface_type="SAS",
+            capacity_bytes=6_000_000_000_000,
+        )
+        process = _CompletedProcess(
+            b"Long (extended) Self-test duration: 32928 seconds\n"
+        )
+
+        with patch(
+            "src.core.selftest.coordinator.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=process),
+        ):
+            metadata = await self.coordinator.query_test_duration_metadata(target)
+
+        self.assertEqual(metadata["smart_short_duration_min"], 2.0)
+        self.assertEqual(metadata["smart_short_duration_source"], "protocol_default")
+        self.assertEqual(metadata["smart_long_duration_min"], 549)
+        self.assertEqual(metadata["smart_duration_source"], "smartctl")
+
+    async def test_sas_short_start_accepts_smartctl_bitmask_with_begin_message(self):
+        target = DriveTestTarget(
+            name="sds",
+            device_path="/dev/sds",
+            serial="SAS123",
+            model="Example SAS",
+            interface_type="SAS",
+        )
+        self.coordinator._read_test_state = AsyncMock(
+            return_value=("PASSED", "Background short Completed", 100.0, "old-result")
+        )
+        process = _CompletedProcess(b"Short Background Self Test has begun")
+        process.returncode = 4
+
+        with patch(
+            "src.core.selftest.coordinator.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=process),
+        ):
+            result = await self.coordinator._start_test(target, "short")
+
+        self.assertEqual(result.status, "IN_PROGRESS")
+        self.assertEqual(result.test_type, "short")
+        self.assertIsNotNone(result.started_at_monotonic)
+
+    async def test_sas_wait_uses_three_minute_default_and_learned_floor(self):
+        disk = DiskTelemetry(
+            name="sds",
+            device_path="/dev/sds",
+            serial="SAS123",
+            model="Example SAS",
+            drive_type="HDD",
+            interface_type="SAS",
+            capacity_bytes=6_000_000_000_000,
+            capacity_human="6 TB",
+            temperature_c=30,
+            smart_status="PASSED",
+        )
+        metadata = {
+            "smart_short_duration_min": 2.0,
+            "smart_short_duration_source": "protocol_default",
+            "smart_long_duration_min": 548.8,
+            "smart_duration_source": "smartctl",
+        }
+        with (
+            patch.object(
+                self.coordinator,
+                "query_test_duration_metadata",
+                new=AsyncMock(return_value=metadata),
+            ),
+            patch(
+                "src.core.selftest.coordinator.StateCacheManager.get_short_test_duration_history",
+                return_value=[],
+            ),
+        ):
+            default_wait = await self.coordinator.get_suggested_short_test_wait([disk])
+
+        self.assertEqual(default_wait, 180)
+
+        with (
+            patch.object(
+                self.coordinator,
+                "query_test_duration_metadata",
+                new=AsyncMock(return_value=metadata),
+            ),
+            patch(
+                "src.core.selftest.coordinator.StateCacheManager.get_short_test_duration_history",
+                return_value=[90, 95, 100, 105, 110],
+            ),
+        ):
+            faster_wait = await self.coordinator.get_suggested_short_test_wait([disk])
+
+        self.assertEqual(faster_wait, 150)
+
+        with (
+            patch.object(
+                self.coordinator,
+                "query_test_duration_metadata",
+                new=AsyncMock(return_value=metadata),
+            ),
+            patch(
+                "src.core.selftest.coordinator.StateCacheManager.get_short_test_duration_history",
+                return_value=[190, 195, 200, 205, 210],
+            ),
+        ):
+            slower_wait = await self.coordinator.get_suggested_short_test_wait([disk])
+
+        self.assertIsNotNone(slower_wait)
+        assert slower_wait is not None
+        self.assertGreater(slower_wait, 180)
+
+    async def test_scsi_json_status_uses_result_codes_and_logged_test_type(self):
+        active = {
+            "scsi_self_test_0": {
+                "test": {"string": "Background short"},
+                "result": {"value": 15, "string": "Self test in progress..."},
+            },
+        }
+        with patch(
+            "src.core.selftest.coordinator.asyncio.create_subprocess_exec",
+            new=AsyncMock(
+                return_value=_CompletedProcess(json.dumps(active).encode())
+            ),
+        ):
+            state, message, _, active_signature = await self.coordinator._read_test_state(
+                DriveTestTarget(
+                    name="sds",
+                    device_path="/dev/sds",
+                    serial="SAS123",
+                    model="Example SAS",
+                    interface_type="SAS",
+                ),
+                "short",
+            )
+
+        self.assertEqual(state, "IN_PROGRESS")
+        self.assertIn("short", message.lower())
+
+        completed = {
+            "scsi_self_test_0": {
+                "test": {"string": "Background short"},
+                "result": {"value": 0, "string": "Completed"},
+            },
+        }
+        with patch(
+            "src.core.selftest.coordinator.asyncio.create_subprocess_exec",
+            new=AsyncMock(
+                return_value=_CompletedProcess(json.dumps(completed).encode())
+            ),
+        ):
+            state, message, _, completed_signature = await self.coordinator._read_test_state(
+                DriveTestTarget(
+                    name="sds",
+                    device_path="/dev/sds",
+                    serial="SAS123",
+                    model="Example SAS",
+                    interface_type="SAS",
+                ),
+                "short",
+            )
+
+        self.assertEqual(state, "PASSED")
+        self.assertIn("Completed", message)
+        self.assertNotEqual(active_signature, completed_signature)
+
+    async def test_smartctl_log_type_prevents_extended_test_being_called_short(self):
+        target = DriveTestTarget(
+            name="sdc",
+            device_path="/dev/sdc",
+            serial="SATA123",
+            model="Example SATA",
+            drive_type="HDD",
+            interface_type="SATA",
+        )
+        capabilities = _CompletedProcess(json.dumps({
+            "ata_smart_data": {
+                "self_test": {
+                    "status": {
+                        "string": "Self-test routine in progress",
+                        "remaining_percent": 10,
+                    },
+                },
+            },
+        }).encode())
+        selftest_log = _CompletedProcess(
+            b"# 1  Extended offline    Self-test routine in progress 10%  55741  -\n"
+            b"# 2  Short offline       Completed without error       00%  55720  -\n"
+        )
+
+        with patch(
+            "src.core.selftest.coordinator.asyncio.create_subprocess_exec",
+            new=AsyncMock(side_effect=[capabilities, selftest_log]),
+        ):
+            state, message, progress, _ = await self.coordinator._read_test_state(target, "short")
+
+        self.assertEqual(state, "IN_PROGRESS")
+        self.assertIn("Extended offline", message)
+        self.assertEqual(progress, 90.0)
+
+        self.coordinator._read_test_state = AsyncMock(
+            return_value=(state, message, progress, "existing-extended-test")
+        )
+        result = await self.coordinator._start_test(target, "short")
+
+        self.assertEqual(result.status, "ALREADY_RUNNING")
+        self.assertEqual(result.test_type, "long")
+        self.assertIn("requested short test was not started", result.message.lower())
+
+    async def test_sas_selftest_log_reports_actual_active_test_type(self):
+        target = DriveTestTarget(
+            name="sds",
+            device_path="/dev/sds",
+            serial="SAS123",
+            model="Example SAS",
+            drive_type="HDD",
+            interface_type="SAS",
+        )
+        selftest_log = _CompletedProcess(
+            b"Self-test execution status: 90% of test remaining\n"
+            b"# 1  Background long  Self test in progress ... NOW\n"
+        )
+
+        with patch(
+            "src.core.selftest.coordinator.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=selftest_log),
+        ) as create_process:
+            state, message, progress, _ = await self.coordinator._read_test_state(target, "short")
+
+        self.assertEqual(state, "IN_PROGRESS")
+        self.assertIn("Background long", message)
+        self.assertEqual(progress, 10.0)
+        create_process.assert_awaited_once()
 
     async def test_nvme_self_test_log_fields_report_progress_and_failure(self):
         in_progress = {
@@ -262,6 +698,34 @@ class TestScheduledSelfTestAlerts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "FAILED")
         notify.assert_awaited_once_with(result)
 
+    async def test_confirmed_short_success_records_elapsed_runtime(self):
+        result = TestResult(
+            device=self.target.name,
+            serial=self.target.serial,
+            model=self.target.model,
+            test_type="short",
+            status="IN_PROGRESS",
+            baseline_signature="previous-result",
+            started_at_monotonic=asyncio.get_running_loop().time() - 90,
+        )
+        self.coordinator._read_test_state = AsyncMock(
+            return_value=("PASSED", "Completed without error", 100.0, "new-result")
+        )
+
+        with (
+            patch("src.core.selftest.coordinator.asyncio.sleep", new=AsyncMock()),
+            patch(
+                "src.core.selftest.coordinator.StateCacheManager.record_short_test_duration",
+                return_value=True,
+            ) as record_duration,
+        ):
+            await self.coordinator._monitor_test(self.target, result, None, lambda _: None)
+
+        self.assertEqual(result.status, "PASSED")
+        record_duration.assert_called_once()
+        self.assertEqual(record_duration.call_args.args[0], self.target.serial)
+        self.assertGreaterEqual(record_duration.call_args.args[1], 90)
+
     async def test_old_failure_result_remains_in_progress_without_stale_progress(self):
         result = TestResult(
             device=self.target.name,
@@ -314,9 +778,9 @@ class TestScheduledSelfTestAlerts(unittest.IsolatedAsyncioTestCase):
     def test_long_test_failure_alerts_are_enabled_by_default(self):
         self.assertTrue(NotificationConfig().email_on_long_test_failure)
 
-    def test_short_test_wait_default_is_133_seconds(self):
-        self.assertEqual(SelfTestConfig().short_completion_delay_seconds, 133)
-        self.assertEqual(MasterConfig().smart_selftest.short_test_delay_seconds, 133)
+    def test_short_test_wait_default_is_three_minutes(self):
+        self.assertEqual(SelfTestConfig().short_completion_delay_seconds, 180)
+        self.assertEqual(MasterConfig().smart_selftest.short_test_delay_seconds, 180)
 
     def test_long_test_failure_email_setting_disables_sending(self):
         config = NotificationConfig(email_enabled=True, email_on_long_test_failure=False)

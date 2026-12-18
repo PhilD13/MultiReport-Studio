@@ -145,7 +145,7 @@ class CustomDriveOverride(BaseModel):
 class SmartSelftestConfig(BaseModel):
     short_test_mode: int = 2
     short_delay_between_drives: int = 0
-    short_test_delay_seconds: int = 133
+    short_test_delay_seconds: int = 180
     long_test_mode: int = 1
     long_delay_between_drives: int = 1
     long_testing_order: str = "Serial"
