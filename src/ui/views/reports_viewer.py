@@ -138,7 +138,7 @@ def render_reports_view(config_mgr: ConfigManager):
                 d_part, t_part = parts[0], parts[1]
                 t_fmt = f"{t_part[:2]}:{t_part[2:4]}:{t_part[4:6]}" if len(t_part) >= 6 else t_part
                 return f"{d_part} {t_fmt}"
-        return Path(p).stat().st_mtime_ns and Path(p).stat().st_mtime and str(Path(p).name)
+        return str(p.name)
 
     def get_filtered_items() -> List[Dict[str, Any]]:
         all_i = scan_all_reports()

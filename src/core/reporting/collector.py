@@ -35,6 +35,7 @@ from src.core.reporting.models import (
     DiagnosticAppendix,
     AlertLevel,
     MetricValue,
+    MicroBadge,
 )
 from src.core.reporting.evaluator import ThresholdEvaluator
 

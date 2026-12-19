@@ -471,7 +471,8 @@ class HostSystemBackend(StorageHardwareBackend):
                         stderr=asyncio.subprocess.PIPE
                     )
                     await chk_proc.wait()
-                    is_standby = bool(chk_proc.returncode & 2)
+                    returncode = chk_proc.returncode
+                    is_standby = returncode is not None and bool(returncode & 2)
                 except Exception:
                     pass
 

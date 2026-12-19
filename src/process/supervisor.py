@@ -357,6 +357,7 @@ class TaskSupervisor:
     ) -> bool:
         """Executes a diagnostic task asynchronously with persistent file logging."""
         routine = self._determine_routine_type(task_name, cmd)
+        start_time = datetime.now()
 
         task = DiagnosticDriveTask(
             device=device,
@@ -368,8 +369,8 @@ class TaskSupervisor:
             capacity_human=capacity,
             cmd=cmd,
             state=TaskState.RUNNING,
-            start_time=datetime.now(),
-            log_file_path=Path(f"/tmp/diag_{device}_{datetime.now().strftime('%H%M%S')}.log"),
+            start_time=start_time,
+            log_file_path=Path(f"/tmp/diag_{device}_{start_time.strftime('%H%M%S')}.log"),
             log_buffer=deque(maxlen=self.max_buffer_lines),
         )
 
@@ -382,13 +383,13 @@ class TaskSupervisor:
                 f.write(f"=== MultiReport Diagnostic Log: {task_name} ===\n")
                 f.write(f"Device: {device} | Serial: {serial} | Model: {model}\n")
                 f.write(f"Routine: {routine}\n")
-                f.write(f"Started: {task.start_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"Started: {start_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
                 f.write(f"Command: {' '.join(cmd)}\n")
                 f.write("=" * 60 + "\n\n")
         except Exception as e:
             logger.warning(f"Could not initialize {task.log_file_path}: {e}")
 
-        timestamp = task.start_time.strftime("%Y-%m-%d %H:%M:%S")
+        timestamp = start_time.strftime("%Y-%m-%d %H:%M:%S")
         self._emit_line("============================================================", task=task)
         self._emit_line(f"[*] Task Initiated: {task_name} at {timestamp}", task=task)
         self._emit_line(f"[*] Command: {' '.join(cmd)}", task=task)
@@ -552,11 +553,15 @@ class TaskSupervisor:
             task.pid = task.process.pid
             logger.info(f"Started worker '{task.task_name}' on /dev/{task.device} (PID: {task.pid})")
 
+            stdout = task.process.stdout
+            if stdout is None:
+                raise RuntimeError("Diagnostic worker stdout pipe was not created.")
+
             char_buffer: List[str] = []
             with open(task.log_file_path, "a", encoding="utf-8", errors="replace") as disk_log:
                 while True:
                     try:
-                        chunk = await asyncio.wait_for(task.process.stdout.read(64), timeout=3.0)
+                        chunk = await asyncio.wait_for(stdout.read(64), timeout=3.0)
                     except asyncio.TimeoutError:
                         if task.process.returncode is not None:
                             break

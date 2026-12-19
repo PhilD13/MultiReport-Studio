@@ -71,7 +71,7 @@ def render_system_settings_view(config_mgr: ConfigManager):
                 debug_switch = ui.switch(
                     "Enable Verbose Debug Logging",
                     value=is_debug_active,
-                    on_change=lambda e: on_debug_toggle(e.value)
+                    on_change=lambda e: on_debug_toggle(e.value is True)
                 ).props("dense color=amber-9 text-xs")
 
                 def on_level_select(new_val: str):

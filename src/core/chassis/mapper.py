@@ -562,6 +562,9 @@ class TopologyMapper:
         if not cfg:
             cfg = ChassisCatalog.get_preset_by_id("generic_8bay_2u")
 
+        if cfg is None:
+            return None, "No chassis preset is available for the detected hardware."
+
         # Populate Head Unit with Pre-stamped Addresses
         cls.populate_chassis_from_snapshot(cfg, snapshot, disks)
         cfg.compartments = [c for c in cfg.compartments if not (c.is_internal and c.occupied_count == 0)]

@@ -15,6 +15,7 @@ import re
 import shutil
 import asyncio
 import logging
+from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple, Set
 from nicegui import ui
 
@@ -26,6 +27,7 @@ from src.utils.system_dump import SystemDumpGenerator
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry
 from src.core.chassis.locator import ChassisLocator, normalize_serial, serials_match
 from src.core.chassis.actuator import HardwareActuator
+from src.ui.refresh import refresh_view
 
 logger = logging.getLogger("multireport.ui.diagnostics")
 
@@ -95,7 +97,12 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     ui.button(
                         "Refresh Metrics",
                         icon="refresh",
-                        on_click=lambda: (render_matrix.refresh(), update_chart(), render_zfs_wizard.refresh(), render_batch_matrix.refresh())
+                        on_click=lambda: (
+                            refresh_view(render_matrix),
+                            update_chart(),
+                            refresh_view(render_zfs_wizard),
+                            refresh_view(render_batch_matrix),
+                        )
                     ).props("dense flat")
 
         # =========================================================
@@ -133,7 +140,10 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     ui.checkbox(
                         "Show Density Heatmap",
                         value=thermal_view_state["show_heatmap"],
-                        on_change=lambda e: (thermal_view_state.update(show_heatmap=e.value), heatmap_container.set_visibility(e.value))
+                        on_change=lambda e: (
+                            thermal_view_state.update(show_heatmap=e.value is True),
+                            heatmap_container.set_visibility(e.value is True),
+                        )
                     ).props("dense text-xs")
 
                 with ui.row().classes("items-center gap-1.5"):
@@ -314,7 +324,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                 update_modal_chart()
 
                 if thermal_view_state["show_heatmap"]:
-                    render_heatmap_grid.refresh()
+                    refresh_view(render_heatmap_grid)
 
             ui.timer(3.0, update_chart)
 
@@ -330,7 +340,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                 with ui.row().classes("items-center gap-4"):
                     def on_toggle_filter(val):
                         matrix_filter["show_all"] = val
-                        render_matrix.refresh()
+                        refresh_view(render_matrix)
 
                     ui.checkbox(
                         "Show all drives",
@@ -467,17 +477,25 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                     realloc_str, realloc_style = "0", "text-slate-500"
                                 ui.label(realloc_str).classes(f"w-24 text-center {realloc_style}")
 
-                                if is_sas:
-                                    ui.label("—").classes("w-20 text-center text-slate-400 italic")
-                                else:
-                                    pending_color = "text-red-600 font-bold" if d.current_pending_sectors > 0 else "text-slate-500"
-                                ui.label(str(d.current_pending_sectors)).classes(f"w-20 text-center {pending_color}")
+                                pending_color = (
+                                    "text-slate-400 italic"
+                                    if is_sas
+                                    else "text-red-600 font-bold"
+                                    if d.current_pending_sectors > 0
+                                    else "text-slate-500"
+                                )
+                                pending_display = "—" if is_sas else str(d.current_pending_sectors)
+                                ui.label(pending_display).classes(f"w-20 text-center {pending_color}")
 
-                                if is_sas:
-                                    ui.label("—").classes("w-20 text-center text-slate-400 italic")
-                                else:
-                                    udma_color = "text-amber-600 font-semibold" if d.udma_crc_errors > 0 else "text-slate-500"
-                                ui.label(str(d.udma_crc_errors)).classes(f"w-20 text-center {udma_color}")
+                                udma_color = (
+                                    "text-slate-400 italic"
+                                    if is_sas
+                                    else "text-amber-600 font-semibold"
+                                    if d.udma_crc_errors > 0
+                                    else "text-slate-500"
+                                )
+                                udma_display = "—" if is_sas else str(d.udma_crc_errors)
+                                ui.label(udma_display).classes(f"w-20 text-center {udma_color}")
 
                                 tler_disp = getattr(d, "tler_status", "N/A")
                                 tler_col = "text-green-700 font-semibold" if "ACTIVE" in tler_disp or "SAS" in tler_disp else ("text-amber-600 font-bold" if "DISABLED" in tler_disp else "text-slate-400")
@@ -551,7 +569,11 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     batch_mode_switch = ui.switch(
                         "Batch Mode (up to 8 drives)",
                         value=test_state["is_batch_mode"],
-                        on_change=lambda e: (test_state.update(is_batch_mode=e.value), render_selector_mode.refresh(), render_methodology_selector.refresh())
+                        on_change=lambda e: (
+                            test_state.update(is_batch_mode=e.value),
+                            refresh_view(render_selector_mode),
+                            refresh_view(render_methodology_selector),
+                        )
                     ).props("dense text-xs color=indigo")
 
             selector_container = ui.column().classes("w-full")
@@ -582,7 +604,15 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                         render_methodology_selector.refresh()
 
                                     ui.button("Select Unassigned Drives", icon="done_all", on_click=select_all_unassigned).props("dense flat text-xs color=indigo")
-                                    ui.button("Clear Selection", icon="clear", on_click=lambda: (test_state["batch_selected_devs"].clear(), render_selector_mode.refresh(), render_methodology_selector.refresh())).props("dense flat text-xs color=slate")
+                                    ui.button(
+                                        "Clear Selection",
+                                        icon="clear",
+                                        on_click=lambda: (
+                                            test_state["batch_selected_devs"].clear(),
+                                            refresh_view(render_selector_mode),
+                                            refresh_view(render_methodology_selector),
+                                        ),
+                                    ).props("dense flat text-xs color=slate")
 
                             with ui.grid().classes("w-full grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2 mt-1"):
                                 for d in disks:

@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import logging
 from pathlib import Path
-from typing import List, Dict, Tuple, Optional, Set
+from typing import List, Dict, Tuple, Optional, Set, Any
 from dataclasses import dataclass, field
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -1421,6 +1421,9 @@ class ChassisLocator:
 
         if not cfg:
             cfg = ChassisCatalog.get_preset_by_id("supermicro_cse829_12_4_2")
+
+        if cfg is None:
+            return None, "No chassis preset is available for the detected hardware."
 
         cls.populate_chassis_with_hardware(cfg, active_slots, onboard_slots, disks)
         cfg.compartments = [c for c in cfg.compartments if not (c.is_internal and c.occupied_count == 0)]

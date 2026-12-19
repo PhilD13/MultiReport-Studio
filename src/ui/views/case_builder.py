@@ -19,6 +19,8 @@ from nicegui import ui
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry
 from src.core.cache import StateCacheManager
+from src.core.chassis.engine import ChassisEngine
+from src.core.chassis.locator import serials_match
 from src.core.chassis.models_hardware import (
     HardwareTopologySnapshot,
     ControllerDevice,
@@ -40,6 +42,7 @@ from src.core.chassis.models import (
 from src.core.chassis.catalog import ChassisCatalog
 from src.core.chassis.drift import ChassisDriftSummary, SlotDriftReport, DriftType
 from src.core.chassis.renderer import ChassisRenderer
+from src.ui.refresh import refresh_view
 
 logger = logging.getLogger("multireport.ui.case_builder")
 
@@ -76,22 +79,23 @@ def get_slot_grid_position(comp: Compartment, slot: BaySlot) -> str:
 def render_case_builder_view(
     config_mgr: Optional[ConfigManager] = None,
     hal: Optional[StorageHardwareBackend] = None,
-    chassis_engine: Optional[Any] = None,
+    chassis_engine: Optional[ChassisEngine] = None,
     *args,
     **kwargs,
 ):
-    if not config_mgr or not hal or not chassis_engine:
-        from src.config.manager import ConfigManager
+    if config_mgr is None:
+        config_mgr = ConfigManager()
+    if hal is None:
         from src.hal.live import HostSystemBackend
         from src.hal.simulator import SimulatorBackend
-        from src.core.chassis import ChassisEngine
 
-        cfg_m = ConfigManager()
-        h = SimulatorBackend() if cfg_m.config.system.simulator_mode else HostSystemBackend()
-        ce = ChassisEngine()
-        config_mgr = config_mgr or cfg_m
-        hal = hal or h
-        chassis_engine = chassis_engine or ce
+        hal = (
+            SimulatorBackend()
+            if config_mgr.config.system.simulator_mode
+            else HostSystemBackend()
+        )
+    if chassis_engine is None:
+        chassis_engine = ChassisEngine()
 
     config = config_mgr.config
 
@@ -140,7 +144,7 @@ def render_case_builder_view(
                     async def run_auto_detect():
                         auto_btn.props("loading")
                         is_scanning["active"] = True
-                        render_controllers_strip.refresh()
+                        refresh_view(render_controllers_strip)
 
                         rec_cfg = None
                         rec_msg = ""
@@ -163,7 +167,7 @@ def render_case_builder_view(
                         finally:
                             auto_btn.props(remove="loading")
                             is_scanning["active"] = False
-                            render_controllers_strip.refresh()
+                            refresh_view(render_controllers_strip)
 
                         if not rec_cfg:
                             ui.notify("No storage hardware detected.", type="warning")
@@ -184,7 +188,7 @@ def render_case_builder_view(
                     async def run_drift_check():
                         drift_btn.props("loading")
                         is_scanning["active"] = True
-                        render_controllers_strip.refresh()
+                        refresh_view(render_controllers_strip)
 
                         try:
                             snapshot = await HardwareScanner.scan()
@@ -209,10 +213,10 @@ def render_case_builder_view(
                         unmapped_shelves_state.clear()
                         unmapped_shelves_state.extend(TopologyMapper.detect_unmapped_shelves(chassis_engine.config, snapshot_state["snapshot"]))
 
-                        render_drift_banner.refresh()
-                        render_controllers_strip.refresh()
-                        render_calibration_cluster.refresh()
-                        render_editor.refresh()
+                        refresh_view(render_drift_banner)
+                        refresh_view(render_controllers_strip)
+                        refresh_view(render_calibration_cluster)
+                        refresh_view(render_editor)
 
                         if drift_state["summary"]:
                             s = drift_state["summary"]
@@ -383,8 +387,8 @@ def render_case_builder_view(
                         unmapped_shelves_state.remove(s_info)
 
                     ui.notify(f"Added {new_comp.name} ({r}x{c}) with {s_info['drive_count']} active drives!", type="positive")
-                    render_controllers_strip.refresh()
-                    render_calibration_cluster.refresh()
+                    refresh_view(render_controllers_strip)
+                    refresh_view(render_calibration_cluster)
                     render_editor.refresh()
 
                 ui.button("Confirm & Append to Chassis", icon="check", on_click=confirm_add_shelf).props("dense color=purple-8")
@@ -542,7 +546,7 @@ def render_case_builder_view(
                             else:
                                 ui.notify(f"Blink: {msg}", type="warning")
 
-                            render_calibration_cluster.refresh()
+                            refresh_view(render_calibration_cluster)
 
                         def stop_all_blinking_sync():
                             if blink_state["active_slot"]:
@@ -555,7 +559,7 @@ def render_case_builder_view(
 
                         async def stop_all_blinking():
                             stop_all_blinking_sync()
-                            render_calibration_cluster.refresh()
+                            refresh_view(render_calibration_cluster)
                             ui.notify("Cleared all locate LEDs.", type="positive")
 
                         # Active Lightbulb Coloring
@@ -623,7 +627,7 @@ def render_case_builder_view(
                                 blink_state["active_slot"] = None
                                 blink_state["calib_mode"] = None
                                 status_label.set_text("All LEDs Idle (Auto-Off Expired)")
-                                render_calibration_cluster.refresh()
+                                refresh_view(render_calibration_cluster)
 
                     ui.timer(1.0, tick_blink_timer)
 
@@ -731,12 +735,11 @@ def render_case_builder_view(
                         preset_actions_container.clear()
                         current_id = model_select.value
                         target_preset = ChassisCatalog.get_preset_by_id(current_id) if current_id else None
-                        is_custom = target_preset and getattr(target_preset, "is_custom", False)
 
                         with preset_actions_container:
                             ui.button("Apply Preset", icon="view_quilt", on_click=apply_catalog_preset).props("dense flat color=secondary text-xs")
 
-                            if is_custom:
+                            if target_preset is not None and target_preset.is_custom:
                                 def confirm_delete_preset(pid=current_id, pname=target_preset.model_name):
                                     delete_preset_dialog_title.set_text(f"Delete Custom Preset: '{pname}'?")
                                     delete_target_id["id"] = pid
@@ -1323,8 +1326,8 @@ def render_case_builder_view(
                         name=c_name_inp.value.strip() or "Compartment",
                         rows=r,
                         cols=c,
-                        is_external=c_external_cb.value,
-                        is_internal=c_internal_cb.value,
+                        is_external=c_external_cb.value is True,
+                        is_internal=c_internal_cb.value is True,
                         slots=slots,
                         illumination_mode=il_enum,
                     )

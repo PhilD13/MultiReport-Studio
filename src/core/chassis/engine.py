@@ -227,7 +227,7 @@ class ChassisEngine:
         if r * c != len(comp.slots):
             return False
 
-        matrix = [[None for _ in range(c)] for _ in range(r)]
+        matrix: list[list[BaySlot | None]] = [[None for _ in range(c)] for _ in range(r)]
         idx = 0
         for row in range(r):
             for col in range(c):
@@ -252,7 +252,7 @@ class ChassisEngine:
             return False
 
         r, c = comp.rows, comp.cols
-        matrix = [[None for _ in range(c)] for _ in range(r)]
+        matrix: list[list[BaySlot | None]] = [[None for _ in range(c)] for _ in range(r)]
         idx = 0
         for row in range(r):
             for col in range(c):
@@ -277,7 +277,7 @@ class ChassisEngine:
             return False
 
         r, c = comp.rows, comp.cols
-        matrix = [[None for _ in range(c)] for _ in range(r)]
+        matrix: list[list[BaySlot | None]] = [[None for _ in range(c)] for _ in range(r)]
         idx = 0
         for row in range(r):
             for col in range(c):

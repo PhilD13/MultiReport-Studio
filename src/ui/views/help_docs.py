@@ -6,6 +6,7 @@ Features instantaneous full-text keyword search across chapter titles and docume
 
 from typing import Dict, Any, List
 from nicegui import ui
+from src.ui.refresh import refresh_view
 
 from src.utils.docs_manager import DocsManager
 
@@ -57,7 +58,7 @@ def render_help_view():
                         if docs_list and not active_doc["filename"]:
                             active_doc["filename"] = docs_list[0]["filename"]
                         render_toc.refresh()
-                        render_article.refresh()
+                        refresh_view(render_article)
                         ui.notify("Documentation reloaded from disk.", type="info")
 
                     ui.button(
@@ -115,7 +116,7 @@ def render_help_view():
                         filtered_filenames = [item[0]["filename"] for item in filtered]
                         if active_doc["filename"] not in filtered_filenames and filtered:
                             active_doc["filename"] = filtered[0][0]["filename"]
-                            render_article.refresh()
+                            refresh_view(render_article)
 
                         for doc, match_type in filtered:
                             is_active = active_doc["filename"] == doc["filename"]

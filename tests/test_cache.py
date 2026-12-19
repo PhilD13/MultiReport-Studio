@@ -102,6 +102,7 @@ class TestStateCacheManager(unittest.TestCase):
         # Load from cache
         loaded = StateCacheManager.load_topology()
         self.assertIsNotNone(loaded)
+        assert loaded is not None
         self.assertEqual(loaded.hostname, "owen")
         self.assertEqual(len(loaded.controllers), 1)
         self.assertEqual(loaded.controllers[0].name, "Controller 2 (SAS2IRCU)")

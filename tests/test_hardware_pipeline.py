@@ -296,6 +296,7 @@ class TestTopologyAndChassisReconciliation(unittest.TestCase):
 
         cfg, msg = TopologyMapper.auto_detect_layout(snapshot, disks=[], pools=[])
         self.assertIsNotNone(cfg)
+        assert cfg is not None
         self.assertIn("SC847", msg)
 
         # Verify compartments exist
