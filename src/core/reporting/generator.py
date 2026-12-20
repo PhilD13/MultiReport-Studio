@@ -1,6 +1,7 @@
 import os
 import sys
 import logging
+import time
 from pathlib import Path
 from datetime import datetime
 from typing import Tuple, Optional, Callable, List
@@ -49,6 +50,7 @@ class ReportGenerator:
         send_email: bool = False,
         log_callback: Optional[Callable[[str], None]] = None,
         self_test_results: Optional[List[ReportTestResult]] = None,
+        test_execution_time: str = "—",
     ) -> Tuple[Path, StorageReportSnapshot, bool, str]:
         """
         Executes the native reporting pipeline.
@@ -59,6 +61,7 @@ class ReportGenerator:
             if log_callback:
                 log_callback(msg)
 
+        generation_started_at = time.monotonic()
         timestamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
         log("============================================================")
         log(f"[*] Native Multi-Report Engine - Initiated at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -68,6 +71,8 @@ class ReportGenerator:
         log("[1/4] Collecting ZFS pool states, SMART attributes, SMR status, and thermals...")
         snapshot = await self.collector.collect_snapshot()
         snapshot.self_test_results = self_test_results or []
+        snapshot.meta.test_execution_time = test_execution_time
+        self._attach_self_test_results(snapshot, snapshot.self_test_results)
         if any(result.status == "FAILED" for result in snapshot.self_test_results):
             snapshot.meta.highest_alert = AlertLevel.CRIT
             snapshot.meta.email_subject = self.collector.evaluator.generate_subject_line(
@@ -79,6 +84,11 @@ class ReportGenerator:
 
         # 2. Compile HTML via Jinja2
         log("[2/4] Compiling responsive HTML report with embedded chassis visualization...")
+        html_content = self.compiler.compile_html(snapshot)
+        elapsed = time.monotonic() - generation_started_at
+        mins, secs = divmod(int(elapsed), 60)
+        snapshot.meta.report_generation_time = f"{mins} Minutes : {secs} Seconds"
+        # Include the initial render in the duration shown in the final HTML.
         html_content = self.compiler.compile_html(snapshot)
         log(f"      Compiled report size: {len(html_content):,} bytes")
 
@@ -113,10 +123,45 @@ class ReportGenerator:
             log(f"[4/4] {email_status}")
 
         log("============================================================")
-        log(f"[✓] Native Multi-Report completed in {snapshot.meta.execution_time}")
+        log(f"[✓] Native Multi-Report completed in {snapshot.meta.report_generation_time}")
         log("============================================================")
 
         return report_file, snapshot, email_sent, email_status
+
+    @staticmethod
+    def _attach_self_test_results(
+        snapshot: StorageReportSnapshot,
+        results: List[ReportTestResult],
+    ) -> None:
+        drives_by_serial = {
+            drive.serial: drive
+            for drive in snapshot.hdds + snapshot.ssds + snapshot.nvmes
+            if drive.serial
+        }
+        drives_by_device = {
+            drive.device: drive
+            for drive in snapshot.hdds + snapshot.ssds + snapshot.nvmes
+        }
+
+        for result in results:
+            drive = drives_by_serial.get(result.serial) or drives_by_device.get(result.device)
+            if drive is None:
+                continue
+            drive.test_type = result.test_type.upper()
+            drive.test_status = ""
+            drive.test_progress_percent = None
+            if result.status not in {
+                "PASSED",
+                "FAILED",
+                "ABORTED",
+                "IN_PROGRESS",
+                "ALREADY_RUNNING",
+            }:
+                continue
+            drive.test_status = result.status
+            drive.test_progress_percent = (
+                100.0 if result.status == "PASSED" else result.progress_percent
+            )
 
 
 # Standalone verification runner

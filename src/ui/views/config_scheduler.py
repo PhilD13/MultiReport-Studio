@@ -97,7 +97,7 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                     for disk in disks
                 ):
                     await coordinator.refresh_drive_duration_metadata(disks)
-                scrub_schedules, scrub_schedule_status = await hal.get_scrub_schedules()
+                scrub_schedules, scrub_schedule_status = await hal.get_scrub_schedules(pools=pools)
                 coordinator.assign_long_test_days(
                     disks,
                     pools,
@@ -189,7 +189,7 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                 disks = await hal.get_disks()
                 StateCacheManager.apply_drive_schedule_metadata(disks)
                 pools = await hal.get_zpools()
-                scrub_schedules, scrub_schedule_status = await hal.get_scrub_schedules()
+                scrub_schedules, scrub_schedule_status = await hal.get_scrub_schedules(pools=pools)
                 forecast = coordinator.get_forecast(
                     disks,
                     days=14,

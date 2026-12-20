@@ -40,6 +40,13 @@ def _parse_zpool_scan_status(output: str) -> Dict[str, Dict[str, Any]]:
                     "RESILVER" if "resilver" in lowered else "SCRUB"
                 )
             elif "scrub repaired" in lowered:
+                duration_match = re.search(
+                    r"\bin\s+(.+?)\s+with\s+\d+\s+errors?\b",
+                    stripped,
+                    re.IGNORECASE,
+                )
+                if duration_match:
+                    states[current_pool]["last_scrub_duration"] = duration_match.group(1).strip()
                 date_match = re.search(r"\bon\s+(.+)$", stripped)
                 if date_match:
                     try:
@@ -151,6 +158,29 @@ class HostSystemBackend(StorageHardwareBackend):
             if os.path.exists(candidate) and os.access(candidate, os.X_OK):
                 return candidate
         return None
+
+    @staticmethod
+    def _is_truenas_host() -> bool:
+        version_file = Path("/etc/version")
+        if version_file.is_file():
+            try:
+                if version_file.read_text(encoding="utf-8", errors="replace").strip().lower().startswith("truenas"):
+                    return True
+            except OSError:
+                pass
+
+        for release_file in (Path("/etc/host-os-release"), Path("/etc/os-release")):
+            if not release_file.is_file():
+                continue
+            try:
+                if "truenas" in release_file.read_text(
+                    encoding="utf-8",
+                    errors="replace",
+                ).lower():
+                    return True
+            except OSError:
+                continue
+        return False
 
     async def _get_disk_pool_map(self) -> Dict[str, str]:
         """Maps physical disk names to ZFS pool names via lsblk and zpool status."""
@@ -676,6 +706,9 @@ class HostSystemBackend(StorageHardwareBackend):
                             0,
                             (datetime.now() - datetime.fromtimestamp(scrub_timestamp)).days,
                         )
+                    scrub_duration = state.get("last_scrub_duration")
+                    if scrub_duration:
+                        pool.last_scrub_duration = str(scrub_duration)
             else:
                 logger.warning(
                     "Could not read active ZFS scan state (zpool status exit %s).",
@@ -686,8 +719,15 @@ class HostSystemBackend(StorageHardwareBackend):
 
         return pools
 
-    async def get_scrub_schedules(self) -> Tuple[Dict[str, Dict[str, Any]], str]:
-        if not Path("/etc/version").exists():
+    async def get_scrub_schedules(
+        self,
+        pools: Optional[List[PoolTelemetry]] = None,
+    ) -> Tuple[Dict[str, Dict[str, Any]], str]:
+        if not self._is_truenas_host():
+            return {}, "not_applicable"
+        if pools is None:
+            pools = await self.get_zpools()
+        if not pools:
             return {}, "not_applicable"
 
         nsenter_bin = shutil.which("nsenter")

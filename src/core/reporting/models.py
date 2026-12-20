@@ -50,11 +50,13 @@ class PoolReportItem(BaseModel):
     scrub_errors: MetricValue
 
     # Live Scrub / Resilver Telemetry
+    scan_status_known: bool = False
     is_scan_active: bool = False
     scan_type: str = "NONE"                      # "SCRUB", "RESILVER", or "NONE"
     scan_progress_percent: float = 0.0
     scan_rate_human: str = "—"
     scan_eta_human: str = "—"
+    last_scrub_duration: str = "—"
 
     # Sector Alignment & Parity
     ashift: Optional[int] = None
@@ -94,6 +96,9 @@ class DriveReportItem(BaseModel):
 
     # Extended Diagnostics
     power_on_hours: str = "—"
+    test_type: str = "—"
+    test_status: str = ""
+    test_progress_percent: Optional[float] = None
     helium_level: Optional[MetricValue] = None
     wear_level: Optional[MetricValue] = None
     media_errors: Optional[MetricValue] = None
@@ -145,7 +150,8 @@ class SystemReportMeta(BaseModel):
     total_memory: str = ""
     used_memory: str = ""
     free_memory: str = ""
-    execution_time: str = ""
+    test_execution_time: str = "—"
+    report_generation_time: str = "—"
     highest_alert: AlertLevel = AlertLevel.OK
     email_subject: str = ""
 

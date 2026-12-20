@@ -10,7 +10,6 @@ Exempts kernel RAM disks (zram) and hypervisor virtual disks from false S.M.A.R.
 import os
 import re
 import sys
-import time
 import socket
 import psutil
 import asyncio
@@ -221,6 +220,7 @@ class ReportDataCollector:
                     current_pool = line.split(":", 1)[1].strip()
                     current_lines = [line]
                     details[current_pool] = {
+                        "scan_status_known": False,
                         "is_scan_active": False,
                         "scan_type": "NONE",
                         "scan_pct": 0.0,
@@ -230,6 +230,7 @@ class ReportDataCollector:
                 else:
                     current_lines.append(line)
                     if current_pool and "scan:" in line:
+                        details[current_pool]["scan_status_known"] = True
                         if "in progress" in line:
                             s_type = "RESILVER" if "resilver" in line.lower() else "SCRUB"
                             pct_m = re.search(r'([0-9\.]+)%\s*done', line)
@@ -266,7 +267,6 @@ class ReportDataCollector:
         return details, raw_trees
 
     async def collect_snapshot(self) -> StorageReportSnapshot:
-        t_start = time.time()
         config = self.config_mgr.config
 
         disks: List[DiskTelemetry] = await self.hal.get_disks()
@@ -312,14 +312,28 @@ class ReportDataCollector:
                 write_errors=self.evaluator.evaluate_pool_errors(p.write_errors),
                 cksum_errors=self.evaluator.evaluate_pool_errors(p.checksum_errors),
                 last_scrub_age_days=self.evaluator.evaluate_scrub_age(p.last_scrub_age_days),
-                last_scrub_date=f"{p.last_scrub_age_days}d ago",
+                last_scrub_date=(
+                    f"{p.last_scrub_age_days}d ago"
+                    if p.last_scrub_timestamp is not None or p.last_scrub_age_days > 0
+                    else "No completed scrub recorded"
+                ),
                 scrub_repaired_bytes=MetricValue.create(p.scrub_repaired_bytes, f"{round(p.scrub_repaired_bytes/(1024**2), 1)} MB"),
                 scrub_errors=self.evaluator.evaluate_pool_errors(p.scrub_errors),
-                is_scan_active=det.get("is_scan_active", False),
-                scan_type=det.get("scan_type", "NONE"),
+                scan_status_known=bool(det.get("scan_status_known", False) or p.scan_status_known),
+                is_scan_active=(
+                    det.get("is_scan_active", False)
+                    if det.get("scan_status_known", False)
+                    else p.is_scan_active
+                ),
+                scan_type=(
+                    det.get("scan_type", "NONE")
+                    if det.get("scan_status_known", False)
+                    else p.scan_type
+                ),
                 scan_progress_percent=det.get("scan_pct", 0.0),
                 scan_rate_human=det.get("scan_rate", "—"),
                 scan_eta_human=det.get("scan_eta", "—"),
+                last_scrub_duration=p.last_scrub_duration,
                 ashift=p_ashift,
                 ashift_mismatch=ashift_mismatch,
             )
@@ -568,10 +582,6 @@ class ReportDataCollector:
         os_name, os_rel = self._get_os_info()
         tot_mem, used_mem, free_mem = self._get_memory_stats()
 
-        elapsed = time.time() - t_start
-        mins, secs = divmod(int(elapsed), 60)
-        exec_str = f"{mins} Minutes : {secs} Seconds"
-
         meta = SystemReportMeta(
             hostname=hostname,
             app_name="MultiReport Studio",
@@ -584,7 +594,6 @@ class ReportDataCollector:
             total_memory=tot_mem,
             used_memory=used_mem,
             free_memory=free_mem,
-            execution_time=exec_str,
             highest_alert=highest_alert,
             email_subject=subject
         )

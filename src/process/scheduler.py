@@ -116,7 +116,7 @@ class AutomatedScheduler:
         now: datetime,
     ) -> Tuple[Dict[str, Dict[str, Any]], str, Dict[str, Optional[str]]]:
         StateCacheManager.apply_drive_schedule_metadata(disks)
-        scrub_schedules, scrub_schedule_status = await self.hal.get_scrub_schedules()
+        scrub_schedules, scrub_schedule_status = await self.hal.get_scrub_schedules(pools=pools)
         StateCacheManager.save_telemetry(
             disks,
             pools,
@@ -351,12 +351,16 @@ class AutomatedScheduler:
                 f"{len(plan.long_test_drives)} long test(s)."
             )
 
+            test_started_at = time.monotonic()
             test_results = await coordinator.execute_plan(
                 plan,
                 dry_run=sys_cfg.simulator_mode,
                 log_callback=log,
                 on_long_failure=self.notify_long_test_failure,
             )
+            test_elapsed = int(time.monotonic() - test_started_at)
+            test_minutes, test_seconds = divmod(test_elapsed, 60)
+            test_execution_time = f"{test_minutes} Minutes : {test_seconds} Seconds"
             report_test_results = [
                 ReportTestResult(
                     device=result.device,
@@ -374,6 +378,7 @@ class AutomatedScheduler:
                 send_email=send_email,
                 log_callback=log,
                 self_test_results=report_test_results,
+                test_execution_time=test_execution_time,
             )
             self.last_run_date = today_str
             self.last_run_status = status_msg

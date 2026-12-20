@@ -82,7 +82,7 @@ class PoolTelemetry(BaseModel):
     scrub_repaired_bytes: int = 0
     scrub_errors: int = 0
     last_scrub_age_days: int = 0
-    last_scrub_duration: str = "00:00:00"
+    last_scrub_duration: str = "—"
     last_scrub_timestamp: Optional[float] = None
     is_scan_active: bool = False
     scan_type: str = "NONE"
@@ -101,7 +101,10 @@ class StorageHardwareBackend(ABC):
         """Scrapes pool status, health, IO errors, and scrub telemetry."""
         pass
 
-    async def get_scrub_schedules(self) -> Tuple[Dict[str, Dict[str, Any]], str]:
+    async def get_scrub_schedules(
+        self,
+        pools: Optional[List[PoolTelemetry]] = None,
+    ) -> Tuple[Dict[str, Dict[str, Any]], str]:
         """Returns normalized schedules and a status: available, unavailable, or not_applicable."""
         return {}, "not_applicable"
 
