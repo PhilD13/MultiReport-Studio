@@ -38,7 +38,7 @@ Built with **Python 3.12**, **NiceGUI** (FastAPI + Starlette + Quasar + Vue 3), 
 multireport-studio/
 ├── Dockerfile              # Python 3.12-slim-trixie + smartmontools 7.5 + OpenZFS 2.3.x
 ├── docker-compose.yaml     # Privileged bridge container with host socket mounts & tmpfs scratch
-├── deploy.sh               # Auto-escalating shell entrypoint wrapper
+├── deploy.sh               # Shell entrypoint wrapper
 ├── deploy.py               # Pre-flight port conflict scanner, launcher & test runner
 ├── LICENSE                 # GNU General Public License v3 (GPLv3)
 ├── requirements.txt        # NiceGUI, Pydantic v2, Requests, Google APIs, Jinja2, psutil
@@ -95,7 +95,15 @@ Launch the stack using the smart deployment manager:
 ```bash
 ./deploy.sh
 ```
-*`deploy.sh` automatically ensures root privileges, audits your host network, avoids port collisions, writes `.env`, generates `OPEN_WEB_UI.html` (clickable over SMB/NFS shares), and brings up the container via Docker Compose.*
+*`deploy.sh` runs as the invoking user, audits your host network, avoids port collisions, writes `.env`, generates `OPEN_WEB_UI.html` (clickable over SMB/NFS shares), and brings up the container via Docker Compose.*
+
+When access to the default local Docker daemon is denied, the launcher asks before
+using `sudo` for Docker commands. It also asks before installing host packages or
+starting a stopped Docker service. In non-interactive sessions, it reports when
+elevation is needed instead of prompting. Custom Docker contexts and endpoints are
+never silently switched to a different daemon. On TrueNAS, use its supported Docker
+installation rather than installing host packages through the launcher. Docker group
+membership is not required if sudo is available.
 
 Alternatively, use standard Docker Compose:
 ```bash

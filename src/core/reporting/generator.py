@@ -16,6 +16,7 @@ from src.core.reporting.collector import ReportDataCollector
 from src.core.reporting.compiler import ReportCompiler
 from src.core.reporting.models import AlertLevel, StorageReportSnapshot, ReportTestResult
 from src.utils.notifications import EmailNotifier
+from src.utils.report_files import open_report_text
 
 logger = logging.getLogger("multireport.reporting.generator")
 
@@ -95,7 +96,8 @@ class ReportGenerator:
         # 3. Archive Report to reports directory
         reports_dir = _resolve_reports_dir(self.config_mgr.config.system.report_output_directory)
         report_file = reports_dir / f"multi_report_{timestamp}.html"
-        report_file.write_text(html_content, encoding="utf-8")
+        with open_report_text(report_file, reports_dir) as output:
+            output.write(html_content)
         log(f"[3/4] Archived report to {report_file}")
 
         # 4. Dispatch Email (if enabled)

@@ -2,7 +2,7 @@
 """
 deploy.py
 Pre-flight launcher, service orchestrator, distro-aware installer, and test runner for MultiReport Studio.
-Supports smart build detection (SHA-256 dependency hashing), automated root escalation,
+Supports smart build detection (SHA-256 dependency hashing), on-demand privilege escalation,
 native distro-specific Docker installation (preventing get.docker.com repository corruption),
 permission self-healing, hands-off launch by default, dedicated management menu ('./deploy.sh menu'),
 and direct CLI subcommands ('test', 'restart', 'build', 'logs', 'down', 'status', 'open').
@@ -38,6 +38,7 @@ HTML_INFO_FILE = BASE_DIR / "OPEN_WEB_UI.html"
 
 DEFAULT_PORT = 8085
 STANDARD_SERVICE_NAME = "multireport-studio"
+DOCKER_COMMAND = ["docker"]
 
 
 def ensure_executable_bits() -> None:
@@ -52,16 +53,47 @@ def ensure_executable_bits() -> None:
                 pass
 
 
-def ensure_root_privileges() -> None:
-    """Verifies elevated privileges. Auto-escalates via sudo if available."""
-    if os.geteuid() != 0:
-        if shutil.which("sudo"):
-            print("\033[1;33m[!] Elevated privileges (sudo) required for storage container operations.\033[0m")
-            print("\033[1;36m[*] Escalating with sudo...\033[0m")
-            sys.exit(subprocess.call(["sudo", sys.executable] + sys.argv))
-        else:
-            print("\033[1;31m[ERROR] This deployment script requires root or sudo privileges.\033[0m")
-            sys.exit(1)
+def request_elevation(reason: str) -> bool:
+    """Ask before authenticating for a specific privileged operation."""
+    if os.geteuid() == 0:
+        return True
+    if not sys.stdin.isatty():
+        print(f"[ERROR] {reason} requires elevation; cannot prompt in a non-interactive session.")
+        return False
+    if not shutil.which("sudo"):
+        print(f"[ERROR] {reason} requires sudo, but sudo is not installed.")
+        return False
+    try:
+        answer = input(f"{reason} requires sudo. Continue? [y/N]: ").strip().lower()
+    except EOFError:
+        answer = ""
+    if answer not in ("y", "yes"):
+        print("[ERROR] Elevation declined.")
+        return False
+    if subprocess.call(["sudo", "-v"]) != 0:
+        print("[ERROR] Sudo authentication failed.")
+        return False
+    return True
+
+
+def privileged_command(command: list[str]) -> list[str]:
+    return command if os.geteuid() == 0 else ["sudo"] + command
+
+
+def docker_command(*args: str) -> list[str]:
+    return DOCKER_COMMAND + list(args)
+
+
+def using_default_local_docker() -> bool:
+    """Only fall back to sudo when it can be pinned to the same local daemon."""
+    if os.environ.get("DOCKER_HOST"):
+        return False
+    if os.environ.get("DOCKER_CONTEXT"):
+        return False
+    result = subprocess.run(
+        ["docker", "context", "show"], capture_output=True, text=True, check=False
+    )
+    return result.returncode == 0 and result.stdout.strip() == "default"
 
 
 def find_compose_file() -> Path:
@@ -235,10 +267,13 @@ def prompt_install_docker(distro: dict) -> None:
         print("\nPlease run the recommended command above, then re-run ./deploy.sh\n")
         sys.exit(1)
 
+    if not request_elevation("Installing Docker host packages"):
+        sys.exit(1)
+
     print(f"\n[*] Executing native installation for {target_recipe['label']}...")
     for cmd in target_recipe["commands"]:
         print(f"  -> Running: {' '.join(cmd)}")
-        ret = subprocess.call(cmd)
+        ret = subprocess.call(privileged_command(cmd))
         if ret != 0:
             print(f"\n[ERROR] Command failed with code {ret}. Please complete installation manually.")
             sys.exit(ret)
@@ -247,14 +282,17 @@ def prompt_install_docker(distro: dict) -> None:
 
 
 def check_docker() -> None:
-    """Verifies Docker CLI, Compose plugin, and active Docker daemon."""
+    """Verify Docker access, requesting elevation only when necessary."""
+    DOCKER_COMMAND[:] = ["docker"]
     docker_bin = shutil.which("docker")
     distro = detect_os_distribution()
 
     if not docker_bin:
         prompt_install_docker(distro)
+        if not shutil.which("docker"):
+            print("[ERROR] Docker was not found after installation.")
+            sys.exit(1)
 
-    # Check for docker compose plugin
     try:
         subprocess.run(
             ["docker", "compose", "version"],
@@ -265,30 +303,69 @@ def check_docker() -> None:
     except (subprocess.CalledProcessError, FileNotFoundError):
         print("\n[ERROR] 'docker compose' (v2 plugin) was not found.")
         prompt_install_docker(distro)
-
-    # Verify Docker daemon is running; attempt start if stopped
-    try:
-        subprocess.run(
-            ["docker", "info"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
-    except subprocess.CalledProcessError:
-        if shutil.which("systemctl"):
-            print("[*] Docker daemon is stopped. Attempting 'systemctl start docker'...")
-            subprocess.run(["systemctl", "start", "docker"], check=False)
-
         try:
             subprocess.run(
-                ["docker", "info"],
+                ["docker", "compose", "version"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=True,
             )
-        except subprocess.CalledProcessError:
-            print("\n[ERROR] Docker daemon is not active. Please start it via: sudo systemctl start docker\n")
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            print("[ERROR] Docker Compose was not found after installation.")
             sys.exit(1)
+
+    attempted_start = False
+    while True:
+        result = subprocess.run(
+            docker_command("info"), stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, text=True, check=False,
+        )
+        if result.returncode == 0:
+            return
+        error = result.stderr.strip()
+        lowered = error.lower()
+
+        if ("permission denied" in lowered or "access denied" in lowered) and DOCKER_COMMAND == ["docker"] and os.geteuid() != 0:
+            if not using_default_local_docker():
+                print("[ERROR] Docker access was denied. Refusing to switch Docker contexts with sudo.")
+                print(error)
+                sys.exit(1)
+            if not request_elevation("Accessing the local Docker daemon"):
+                sys.exit(1)
+            DOCKER_COMMAND[:] = ["sudo", "docker", "--host", "unix:///var/run/docker.sock"]
+            compose = subprocess.run(
+                docker_command("compose", "version"),
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            if compose.returncode != 0:
+                print("[ERROR] Docker Compose is unavailable through sudo.")
+                print(compose.stderr.strip())
+                sys.exit(1)
+            continue
+
+        if (
+            not attempted_start
+            and "cannot connect to the docker daemon" in lowered
+            and shutil.which("systemctl")
+            and using_default_local_docker()
+        ):
+            status = subprocess.run(
+                ["systemctl", "is-active", "docker"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            if status.stdout.strip() in ("inactive", "failed"):
+                if not request_elevation("Starting the stopped Docker service"):
+                    sys.exit(1)
+                if subprocess.call(privileged_command(["systemctl", "start", "docker"])) != 0:
+                    print("[ERROR] Failed to start the Docker service.")
+                    sys.exit(1)
+                attempted_start = True
+                continue
+
+        print("[ERROR] Docker daemon access failed.")
+        if error:
+            print(error)
+        sys.exit(1)
 
 
 def calculate_dependency_hash() -> str:
@@ -324,16 +401,12 @@ def save_build_hash(current_hash: str) -> None:
 
 def check_image_exists() -> bool:
     """Checks whether the Docker image for our service has already been built."""
-    try:
-        out = subprocess.check_output(
-            ["docker", "compose", "images", "-q", SERVICE_NAME],
-            cwd=BASE_DIR,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-        return bool(out)
-    except Exception:
-        return False
+    out = subprocess.check_output(
+        docker_command("compose", "images", "-q", SERVICE_NAME),
+        cwd=BASE_DIR,
+        text=True,
+    ).strip()
+    return bool(out)
 
 
 def detect_network_mode() -> str:
@@ -381,16 +454,12 @@ def is_port_in_use(port: int) -> bool:
 
 def get_own_container_id() -> str | None:
     """Returns container ID if this service is currently running."""
-    try:
-        out = subprocess.check_output(
-            ["docker", "compose", "ps", "-q", SERVICE_NAME],
-            cwd=BASE_DIR,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-        return out if out else None
-    except Exception:
-        return None
+    out = subprocess.check_output(
+        docker_command("compose", "ps", "-q", SERVICE_NAME),
+        cwd=BASE_DIR,
+        text=True,
+    ).strip()
+    return out if out else None
 
 
 def get_container_status_string() -> str:
@@ -398,38 +467,25 @@ def get_container_status_string() -> str:
     container_id = get_own_container_id()
     if not container_id:
         return "\033[91m○ STOPPED\033[0m"
-    try:
-        state = subprocess.check_output(
-            ["docker", "inspect", "--format", "{{.State.Status}} (Up since {{.State.StartedAt}})", container_id],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-        return f"\033[92m● RUNNING\033[0m ({state[:35]}...)"
-    except Exception:
-        return "\033[92m● RUNNING\033[0m"
+    state = subprocess.check_output(
+        docker_command("inspect", "--format", "{{.State.Status}} (Up since {{.State.StartedAt}})", container_id),
+        text=True,
+    ).strip()
+    return f"\033[92m● RUNNING\033[0m ({state[:35]}...)"
 
 
 def get_own_bound_port(container_id: str, network_mode: str) -> int | None:
     """Determines which port our existing container is already using."""
-    try:
-        if network_mode == "bridge":
-            out = subprocess.check_output(
-                ["docker", "port", container_id],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            m = re.search(r":(\d+)", out)
-            return int(m.group(1)) if m else None
-        else:
-            out = subprocess.check_output(
-                ["docker", "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", container_id],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            m = re.search(r"^PORT=(\d+)", out, re.MULTILINE)
-            return int(m.group(1)) if m else None
-    except Exception:
-        return None
+    if network_mode == "bridge":
+        out = subprocess.check_output(docker_command("port", container_id), text=True)
+        m = re.search(r":(\d+)", out)
+        return int(m.group(1)) if m else None
+    out = subprocess.check_output(
+        docker_command("inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", container_id),
+        text=True,
+    )
+    m = re.search(r"^PORT=(\d+)", out, re.MULTILINE)
+    return int(m.group(1)) if m else None
 
 
 def read_env_port() -> int:
@@ -519,12 +575,12 @@ def run_container_tests(test_args: list[str]) -> int:
     """Executes the unit test suite inside the container environment."""
     container_id = get_own_container_id()
     if container_id:
-        cmd = ["docker", "compose", "exec", SERVICE_NAME, "python3", "-m", "unittest", "discover", "tests"]
+        cmd = docker_command("compose", "exec", SERVICE_NAME, "python3", "-m", "unittest", "discover", "tests")
         if test_args:
             cmd.extend(test_args)
         print(f"[*] Executing unit tests in running container ({SERVICE_NAME})...\n")
     else:
-        cmd = ["docker", "compose", "run", "--rm", SERVICE_NAME, "python3", "-m", "unittest", "discover", "tests"]
+        cmd = docker_command("compose", "run", "--rm", SERVICE_NAME, "python3", "-m", "unittest", "discover", "tests")
         if test_args:
             cmd.extend(test_args)
         print(f"[*] Executing unit tests in one-shot container ({SERVICE_NAME})...\n")
@@ -559,10 +615,10 @@ def execute_smart_launch(force_build: bool = False, force_recreate: bool = False
 
     needs_build = force_build or not image_exists or (current_hash != stored_hash)
 
-    compose_cmd = ["docker", "compose", "up", "-d"]
+    compose_cmd = docker_command("compose", "up", "-d")
     if needs_build:
         print(f"[*] Dependencies modified or image missing (SHA: {current_hash}) -> Building container...")
-        compose_cmd.insert(3, "--build")
+        compose_cmd.insert(len(DOCKER_COMMAND) + 2, "--build")
     elif force_recreate or container_id:
         compose_cmd.append("--force-recreate")
 
@@ -639,13 +695,13 @@ def run_interactive_menu() -> None:
         elif choice == "2":
             execute_smart_launch(force_recreate=True)
         elif choice == "3":
-            subprocess.call(["docker", "compose", "down"], cwd=BASE_DIR)
+            subprocess.call(docker_command("compose", "down"), cwd=BASE_DIR)
         elif choice == "4":
             execute_smart_launch(force_build=True)
         elif choice == "5":
             run_container_tests([])
         elif choice == "6":
-            subprocess.call(["docker", "compose", "logs", "-f", "--tail", "100"], cwd=BASE_DIR)
+            subprocess.call(docker_command("compose", "logs", "-f", "--tail", "100"), cwd=BASE_DIR)
         elif choice == "7":
             open_web_gui()
         elif choice == "8":
@@ -659,10 +715,13 @@ def run_interactive_menu() -> None:
 
 def main() -> None:
     ensure_executable_bits()
-    ensure_root_privileges()
-    check_docker()
-
     raw_args = sys.argv[1:]
+
+    if raw_args and raw_args[0] == "open":
+        open_web_gui()
+        sys.exit(0)
+
+    check_docker()
 
     # 1. Interactive Menu Subcommand: './deploy.sh menu'
     if raw_args and raw_args[0] == "menu":
@@ -673,11 +732,6 @@ def main() -> None:
     if raw_args and raw_args[0] == "test":
         ret = run_container_tests(raw_args[1:])
         sys.exit(ret)
-
-    # 3. Open Browser Subcommand: './deploy.sh open'
-    if raw_args and raw_args[0] == "open":
-        open_web_gui()
-        sys.exit(0)
 
     # 4. Status Subcommand: './deploy.sh status'
     if raw_args and raw_args[0] == "status":
@@ -704,7 +758,7 @@ def main() -> None:
         sys.exit(ret)
 
     # 8. Standard Passthrough for Docker Compose commands (logs, down, ps, etc.)
-    cmd = ["docker", "compose"] + raw_args
+    cmd = docker_command("compose", *raw_args)
     ret = subprocess.call(cmd, cwd=BASE_DIR)
     sys.exit(ret)
 

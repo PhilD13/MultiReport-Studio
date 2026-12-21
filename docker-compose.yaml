@@ -42,3 +42,4 @@ services:
       - ./reports:/reports
       - ./docs:/app/docs:ro
       - ./tests:/app/tests:ro
+      - ./deploy.py:/app/deploy.py:ro

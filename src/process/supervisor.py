@@ -21,6 +21,8 @@ from typing import Optional, Callable, Dict, Any, List
 from collections import deque
 from dataclasses import dataclass, field
 
+from src.utils.report_files import ensure_report_subdirectory, open_report_text
+
 logger = logging.getLogger("multireport.process.supervisor")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -38,11 +40,11 @@ class TaskState:
 def _resolve_diag_reports_dir() -> Path:
     """Resolves persistent diagnostics reports directory under /reports/diagnostics."""
     if Path("/reports").exists() and os.access("/reports", os.W_OK):
-        target = Path("/reports/diagnostics")
+        reports_dir = Path("/reports")
     else:
-        target = PROJECT_ROOT / "reports" / "diagnostics"
-    target.mkdir(parents=True, exist_ok=True)
-    return target
+        reports_dir = PROJECT_ROOT / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+    return ensure_report_subdirectory(reports_dir, "diagnostics")
 
 
 @dataclass
@@ -756,7 +758,8 @@ class TaskSupervisor:
   </div>
 </body>
 </html>"""
-            report_path.write_text(html_content, encoding="utf-8")
+            with open_report_text(report_path, reports_dir.parent) as output:
+                output.write(html_content)
             logger.info(f"Archived diagnostic report to {report_path}")
             return report_path
         except Exception as e:

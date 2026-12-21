@@ -66,6 +66,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ /app/src/
 COPY tests/ /app/tests/
+COPY deploy.py /app/deploy.py
 
 EXPOSE 8080
 

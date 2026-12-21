@@ -9,6 +9,7 @@ from typing import Dict, Any
 
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
+from src.utils.report_files import open_report_binary
 
 logger = logging.getLogger("multireport.system_dump")
 
@@ -90,8 +91,9 @@ class SystemDumpGenerator:
         reports_dir.mkdir(parents=True, exist_ok=True)
         archive_path = reports_dir / f"diagnostic_support_dump_{timestamp}.tar.gz"
 
-        with tarfile.open(archive_path, "w:gz") as tar:
-            tar.add(staging_dir, arcname=f"storage_dump_{timestamp}")
+        with open_report_binary(archive_path, reports_dir) as output:
+            with tarfile.open(fileobj=output, mode="w:gz") as tar:
+                tar.add(staging_dir, arcname=f"storage_dump_{timestamp}")
 
         # Cleanup staging directory
         for p in staging_dir.glob("*"):

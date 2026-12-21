@@ -14,6 +14,7 @@ from typing import List, Dict, Any, Optional, Callable
 from nicegui import ui, app
 
 from src.config.manager import ConfigManager
+from src.utils.report_files import ensure_report_subdirectory
 
 logger = logging.getLogger("multireport.ui.reports")
 
@@ -44,8 +45,8 @@ def render_reports_view(config_mgr: ConfigManager) -> Callable[[], None]:
     base_report_dir = _resolve_reports_dir(config.system.report_output_directory)
 
     # Ensure semantic subdirectories exist
-    (base_report_dir / "diagnostics").mkdir(parents=True, exist_ok=True)
-    (base_report_dir / "backups").mkdir(parents=True, exist_ok=True)
+    ensure_report_subdirectory(base_report_dir, "diagnostics")
+    ensure_report_subdirectory(base_report_dir, "backups")
 
     # User preferences stored in session
     auto_load_pref = app.storage.user.get("reports_auto_load_latest", True)

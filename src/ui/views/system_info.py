@@ -15,6 +15,7 @@ from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend
 from src.core.chassis import ChassisEngine
 from src.utils.system_info import SystemInfoCollector, StorageControllerInfo
+from src.utils.report_files import open_report_text
 
 
 def render_system_info_view(
@@ -73,7 +74,8 @@ def render_system_info_view(
                         )
                         reports_dir.mkdir(parents=True, exist_ok=True)
                         specs_file = reports_dir / f"system_specs_{hostname}.md"
-                        specs_file.write_text(forum_textarea.value, encoding="utf-8")
+                        with open_report_text(specs_file, reports_dir) as output:
+                            output.write(forum_textarea.value)
                         ui.download(specs_file, filename=specs_file.name)
                         ui.notify(
                             f"Downloaded {specs_file.name} to your computer!",

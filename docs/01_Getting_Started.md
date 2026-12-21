@@ -42,6 +42,11 @@ The application is organized into six primary navigation tabs across the top hea
    - Standalone archive browser for all historical HTML storage reports.
    - In-place reactive refresh button that loads newly compiled reports without full browser reloads.
    - Print to PDF and HTML download buttons.
+   - New reports, diagnostic bundles, and report subdirectories use the owner and group of
+     their parent reports directory. Set that directory's host UID and GID before generating
+     reports; existing files and directories are not automatically repaired, although a
+     file overwritten by a new report will use that ownership. The container must be
+     permitted to set that ownership, or report creation will fail.
 
 4. **Console & Tasks**:
    - Live streaming execution log console supporting both newline and carriage-return (`\r`) progress updates (e.g. `badblocks` percentage and `dd` passes).
