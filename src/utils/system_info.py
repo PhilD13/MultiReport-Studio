@@ -43,19 +43,6 @@ TRUENAS_CODENAME_MAP = {
 }
 
 
-def _resolve_reports_dir() -> Path:
-    target = Path("/reports")
-    if target.exists() and os.access(target, os.W_OK):
-        return target
-    try:
-        target.mkdir(parents=True, exist_ok=True)
-        return target
-    except Exception:
-        fallback = PROJECT_ROOT / "reports"
-        fallback.mkdir(parents=True, exist_ok=True)
-        return fallback
-
-
 @dataclass
 class StorageControllerInfo:
     name: str
@@ -604,38 +591,48 @@ class SystemInfoCollector:
     async def generate_truenas_backup(
         cls,
         include_secret: bool = True,
-    ) -> Tuple[bool, str, Optional[Path]]:
+    ) -> Tuple[bool, str, Optional[str], Optional[bytes]]:
         nsenter_bin = shutil.which("nsenter")
         if not nsenter_bin:
-            return False, "nsenter utility not found in container.", None
-
-        hostname = socket.gethostname() or "truenas"
-        ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        reports_dir = _resolve_reports_dir()
-        target_filename = f"truenas_config_{hostname}_{ts}.tar.gz"
-        target_path = reports_dir / target_filename
-
-        check_proc = await asyncio.create_subprocess_exec(
-            nsenter_bin, "-t", "1", "-m", "test", "-f", "/data/freenas-v1.db"
-        )
-        await check_proc.wait()
-        if check_proc.returncode != 0:
-            return False, "TrueNAS database (/data/freenas-v1.db) was not found on host.", None
-
-        files_to_pack = ["freenas-v1.db"]
-        if include_secret:
-            s_check = await asyncio.create_subprocess_exec(
-                nsenter_bin, "-t", "1", "-m", "test", "-f", "/data/pwenc_secret"
-            )
-            await s_check.wait()
-            if s_check.returncode == 0:
-                files_to_pack.append("pwenc_secret")
-            else:
-                logger.warning("pwenc_secret was not found on host /data/.")
-
-        cmd = [nsenter_bin, "-t", "1", "-m", "tar", "-czf", "-", "-C", "/data"] + files_to_pack
+            return False, "nsenter utility not found in container.", None, None
 
         try:
+            hostname_proc = await asyncio.create_subprocess_exec(
+                nsenter_bin, "-t", "1", "-u", "hostname",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            host_stdout, host_stderr = await hostname_proc.communicate()
+            if hostname_proc.returncode != 0:
+                error = host_stderr.decode("utf-8", errors="replace").strip()
+                return False, f"Could not determine TrueNAS host hostname: {error}", None, None
+
+            hostname = re.sub(
+                r"[^A-Za-z0-9._-]+", "-", host_stdout.decode("utf-8", errors="replace").strip()
+            ).strip("-._")
+            if not hostname:
+                return False, "Could not determine a usable TrueNAS host hostname.", None, None
+            ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+            target_filename = f"truenas_config_{hostname}_{ts}.tar.gz"
+
+            check_proc = await asyncio.create_subprocess_exec(
+                nsenter_bin, "-t", "1", "-m", "test", "-f", "/data/freenas-v1.db"
+            )
+            await check_proc.wait()
+            if check_proc.returncode != 0:
+                return False, "TrueNAS database (/data/freenas-v1.db) was not found on host.", None, None
+
+            files_to_pack = ["freenas-v1.db"]
+            if include_secret:
+                s_check = await asyncio.create_subprocess_exec(
+                    nsenter_bin, "-t", "1", "-m", "test", "-f", "/data/pwenc_secret"
+                )
+                await s_check.wait()
+                if s_check.returncode != 0:
+                    return False, "Requested encryption seed (/data/pwenc_secret) was not found on host.", None, None
+                files_to_pack.append("pwenc_secret")
+
+            cmd = [nsenter_bin, "-t", "1", "-m", "tar", "-czf", "-", "-C", "/data"] + files_to_pack
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -644,19 +641,16 @@ class SystemInfoCollector:
             stdout, stderr = await proc.communicate()
 
             if proc.returncode != 0 or not stdout:
-                return False, f"Archive creation failed: {stderr.decode('utf-8', errors='replace')}", None
-
-            with open(target_path, "wb") as f:
-                f.write(stdout)
+                return False, f"Archive creation failed: {stderr.decode('utf-8', errors='replace')}", None, None
 
             size_mb = round(len(stdout) / (1024 * 1024), 2)
-            msg = f"Archive created: {target_filename} ({size_mb} MB, {len(files_to_pack)} files)"
+            msg = f"Archive prepared: {target_filename} ({size_mb} MB, {len(files_to_pack)} files)"
             logger.info(msg)
-            return True, msg, target_path
+            return True, msg, target_filename, stdout
 
-        except Exception as e:
+        except OSError as e:
             logger.error(f"Error generating TrueNAS backup: {e}")
-            return False, f"Exception during backup creation: {e}", None
+            return False, f"Error during backup creation: {e}", None, None
 
     @classmethod
     async def build_forum_markdown_summary(cls, config_mgr, hal, chassis_engine) -> str:

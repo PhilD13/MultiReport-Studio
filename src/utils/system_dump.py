@@ -88,7 +88,7 @@ class SystemDumpGenerator:
         # 6. Package into tar.gz
         reports_dir = Path(config_mgr.config.system.report_output_directory)
         reports_dir.mkdir(parents=True, exist_ok=True)
-        archive_path = reports_dir / f"truenas_storage_dump_{timestamp}.tar.gz"
+        archive_path = reports_dir / f"diagnostic_support_dump_{timestamp}.tar.gz"
 
         with tarfile.open(archive_path, "w:gz") as tar:
             tar.add(staging_dir, arcname=f"storage_dump_{timestamp}")

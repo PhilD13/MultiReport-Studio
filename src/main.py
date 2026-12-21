@@ -13,6 +13,7 @@ import socket
 import asyncio
 import logging
 from pathlib import Path
+from typing import Callable, Optional
 
 from fastapi.responses import FileResponse, PlainTextResponse
 from nicegui import ui, app
@@ -177,6 +178,7 @@ def main_page():
         tab_config = ui.tab("config", label="Configuration", icon="settings")
         tab_help = ui.tab("help", label="Help & Docs", icon="menu_book")
 
+    refresh_reports_view: Optional[Callable[[], None]] = None
     with ui.tab_panels(tabs, value=initial_tab).classes(
         "w-full p-4 md:p-6 bg-slate-100 min-h-[calc(100vh-120px)]"
     ) as panels:
@@ -187,7 +189,7 @@ def main_page():
             render_diagnostics_view(config_mgr, hal, telemetry)
 
         with ui.tab_panel(tab_reports):
-            render_reports_view(config_mgr)
+            refresh_reports_view = render_reports_view(config_mgr)
 
         with ui.tab_panel(tab_terminal):
             render_terminal_view(scheduler)
@@ -205,6 +207,8 @@ def main_page():
         if selected_name in VALID_TABS:
             app.storage.user["active_tab"] = selected_name
             ui.run_javascript(f"history.replaceState(null, '', '#{selected_name}');")
+            if selected_name == "reports" and refresh_reports_view:
+                refresh_reports_view()
 
     tabs.on_value_change(on_tab_value_changed)
 
@@ -216,6 +220,8 @@ def main_page():
                 tabs.value = hash_str
                 panels.value = hash_str
                 app.storage.user["active_tab"] = hash_str
+                if hash_str == "reports" and initial_tab != "reports" and refresh_reports_view:
+                    refresh_reports_view()
             elif initial_tab:
                 tabs.value = initial_tab
                 panels.value = initial_tab

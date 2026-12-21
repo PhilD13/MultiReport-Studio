@@ -503,10 +503,10 @@ def render_system_info_view(
                             )
 
                         ui.label(
-                            "This tool packages your TrueNAS configuration database (/data/freenas-v1.db) and "
+                            "This tool packages your TrueNAS configuration database (/data/freenas-v1.db) and optionally "
                             "the master encryption seed (/data/pwenc_secret) into a compressed .tar.gz bundle. "
-                            "If your boot pool or motherboard ever fails, restoring this file returns your system "
-                            "to full operation with all pool encryption keys and credentials intact."
+                            "The archive is prepared in memory for download and is not saved to the reports directory. "
+                            "Verify the download and store it securely; the archive is not encrypted."
                         ).classes("text-xs text-slate-600 leading-relaxed")
 
                         with ui.row().classes(
@@ -526,20 +526,20 @@ def render_system_info_view(
 
                             async def trigger_backup_download():
                                 btn_backup.props("loading")
-                                success, msg, backup_path = (
+                                success, msg, filename, backup_data = (
                                     await SystemInfoCollector.generate_truenas_backup(
                                         include_secret=state["include_secret"]
                                     )
                                 )
                                 btn_backup.props(remove="loading")
 
-                                if success and backup_path:
-                                    state["last_backup_status"] = msg
-                                    status_label.set_text(msg)
-                                    ui.notify(msg, type="positive")
+                                if success and filename and backup_data:
                                     ui.download(
-                                        backup_path, filename=backup_path.name
+                                        backup_data, filename=filename, media_type="application/gzip"
                                     )
+                                    state["last_backup_status"] = "Download requested. Verify it was saved securely."
+                                    status_label.set_text(state["last_backup_status"])
+                                    ui.notify(state["last_backup_status"], type="info")
                                 else:
                                     state["last_backup_status"] = f"Failed: {msg}"
                                     status_label.set_text(f"Failed: {msg}")

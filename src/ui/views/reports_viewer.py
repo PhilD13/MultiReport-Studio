@@ -1,7 +1,7 @@
 """
 src/ui/views/reports_viewer.py
 Standalone viewer for compiled historical HTML storage reports, drive diagnostic sweeps,
-and disaster recovery backup bundles.
+and archived backups and support bundles.
 Features top-anchored controls, multi-category report filtering, descriptive titles,
 and a persistent toggle between auto-loading the latest report vs. manual refreshing.
 """
@@ -10,12 +10,20 @@ import os
 import re
 import logging
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Callable
 from nicegui import ui, app
 
 from src.config.manager import ConfigManager
 
 logger = logging.getLogger("multireport.ui.reports")
+
+
+def _classify_archive(filename: str) -> tuple[str, str]:
+    if "truenas_config" in filename:
+        return "backups", "TrueNAS Configuration Backup"
+    if filename.startswith(("truenas_storage_dump_", "diagnostic_support_dump_")):
+        return "support", "Diagnostic Support Bundle"
+    return "other_archives", "Other Archive"
 
 
 def _resolve_reports_dir(configured_dir: str) -> Path:
@@ -31,7 +39,7 @@ def _resolve_reports_dir(configured_dir: str) -> Path:
         return fallback
 
 
-def render_reports_view(config_mgr: ConfigManager):
+def render_reports_view(config_mgr: ConfigManager) -> Callable[[], None]:
     config = config_mgr.config
     base_report_dir = _resolve_reports_dir(config.system.report_output_directory)
 
@@ -41,10 +49,11 @@ def render_reports_view(config_mgr: ConfigManager):
 
     # User preferences stored in session
     auto_load_pref = app.storage.user.get("reports_auto_load_latest", True)
+    selected_report = app.storage.user.get("reports_selected_report")
 
     view_state: Dict[str, Any] = {
-        "category": "all",              # "all", "storage", "diagnostics", "backups"
-        "active_relative_path": None,   # Relative path e.g. "diagnostics/diag_..." or "multi_report_..."
+        "category": "all",
+        "active_relative_path": selected_report if isinstance(selected_report, str) else None,
         "auto_load_latest": auto_load_pref,
         "available_items": [],
     }
@@ -113,13 +122,13 @@ def render_reports_view(config_mgr: ConfigManager):
             for p in sorted(search_dir.glob("*.tar.gz"), key=lambda x: x.stat().st_mtime, reverse=True):
                 m_time = datetime_from_path(p)
                 rel = str(p.relative_to(base_report_dir))
-                type_tag = "TrueNAS Config Backup" if "truenas_config" in p.name else "Sanitized Storage Dump"
+                category, type_tag = _classify_archive(p.name)
                 size_mb = round(p.stat().st_size / (1024 * 1024), 2)
                 items.append({
                     "rel_path": rel,
                     "full_path": p,
-                    "category": "backups",
-                    "label": f"📦 [{type_tag}] {m_time} ({size_mb} MB)",
+                    "category": category,
+                    "label": f"📦 [{type_tag}] {m_time} ({p.name}, {size_mb} MB)",
                     "mtime": p.stat().st_mtime,
                     "is_archive": True,
                 })
@@ -144,6 +153,10 @@ def render_reports_view(config_mgr: ConfigManager):
         all_i = scan_all_reports()
         view_state["available_items"] = all_i
         cat = view_state["category"]
+        if cat in ("backups", "support", "other_archives") and not any(
+            item["category"] == cat for item in all_i
+        ):
+            cat = view_state["category"] = "all"
         if cat == "all":
             return all_i
         return [item for item in all_i if item["category"] == cat]
@@ -160,7 +173,7 @@ def render_reports_view(config_mgr: ConfigManager):
                     ui.icon("article", size="1.8rem").classes("text-slate-800")
                     with ui.column().classes("gap-0"):
                         ui.label("Generated Reports & Diagnostics Archive").classes("text-lg font-bold text-slate-800")
-                        ui.label("Review automated MultiReport snapshots, surface sweeps, and disaster backups.").classes("text-xs text-slate-500")
+                        ui.label("Review MultiReport snapshots, diagnostics, and archived files.").classes("text-xs text-slate-500")
 
                 with ui.row().classes("items-center gap-2 flex-wrap"):
                     def trigger_print():
@@ -179,14 +192,10 @@ def render_reports_view(config_mgr: ConfigManager):
                     ui.button("Download File", icon="download", on_click=trigger_download).props("flat dense color=secondary text-xs")
 
                     def refresh_reports_in_place():
-                        items = get_filtered_items()
-                        render_dropdown_card.refresh()
+                        items = refresh_report_list()
                         if items:
-                            if view_state["auto_load_latest"] or not view_state["active_relative_path"]:
-                                select_report(items[0]["rel_path"])
                             ui.notify(f"Updated: {len(items)} report(s) available in this category.", type="info")
                         else:
-                            display_container.clear()
                             ui.notify("No reports found in this category.", type="warning")
 
                     ui.button("Refresh List", icon="refresh", on_click=refresh_reports_in_place).props(
@@ -211,22 +220,21 @@ def render_reports_view(config_mgr: ConfigManager):
                             ("all", "All Reports", "archive"),
                             ("storage", "Storage Summaries (MultiReport)", "article"),
                             ("diagnostics", "Drive Diagnostics (badblocks / triage)", "troubleshoot"),
-                            ("backups", "Disaster Backups (.tar.gz)", "backup"),
                         ]
+                        archive_categories = (
+                            ("backups", "TrueNAS Configuration Backups", "backup"),
+                            ("support", "Diagnostic Support Bundles", "inventory_2"),
+                            ("other_archives", "Other Archives", "archive"),
+                        )
+                        present_categories = {item["category"] for item in view_state["available_items"]}
+                        categories.extend(category for category in archive_categories if category[0] in present_categories)
                         for c_key, c_label, c_icon in categories:
                             is_sel = view_state["category"] == c_key
                             btn_col = "bg-blue-600 text-white font-bold" if is_sel else "bg-slate-100 text-slate-700 hover:bg-slate-200"
 
                             def switch_cat(k=c_key):
                                 view_state["category"] = k
-                                cat_items = get_filtered_items()
-                                render_dropdown_card.refresh()
-                                if cat_items:
-                                    select_report(cat_items[0]["rel_path"])
-                                else:
-                                    display_container.clear()
-                                    with display_container:
-                                        ui.label("No reports found in this category.").classes("text-slate-400 italic p-4 text-center")
+                                refresh_report_list()
 
                             ui.button(
                                 c_label,
@@ -240,9 +248,7 @@ def render_reports_view(config_mgr: ConfigManager):
                         view_state["auto_load_latest"] = val
                         app.storage.user["reports_auto_load_latest"] = val
                         if val:
-                            cat_items = get_filtered_items()
-                            if cat_items:
-                                select_report(cat_items[0]["rel_path"])
+                            refresh_report_list()
                         ui.notify(f"Auto-load latest report {'enabled' if val else 'disabled'}.", type="info")
 
                     ui.checkbox(
@@ -250,16 +256,24 @@ def render_reports_view(config_mgr: ConfigManager):
                         value=view_state["auto_load_latest"],
                         on_change=on_auto_load_toggled
                     ).props("dense text-xs").tooltip(
-                        "When enabled, opening this view or compiling a new report automatically switches to the newest document"
+                        "When enabled, opening or returning to this view automatically loads the newest document"
                     )
+
+                if "backups" in {item["category"] for item in view_state["available_items"]}:
+                    ui.label(
+                        f"Warning: Existing TrueNAS configuration backups remain in {base_report_dir.resolve()} "
+                        "or its backups subdirectory. They may contain credentials and encryption keys and may "
+                        "be accessible through the reports service. Move them to secure storage and remove "
+                        "unprotected server copies."
+                    ).classes("text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded p-2 w-full")
 
                 # Report Dropdown Row
                 with ui.row().classes("w-full items-center justify-between gap-4 flex-wrap pt-1"):
                     if items:
                         dropdown_options = {it["rel_path"]: it["label"] for it in items}
 
-                        if not view_state["active_relative_path"] or view_state["active_relative_path"] not in dropdown_options:
-                            view_state["active_relative_path"] = items[0]["rel_path"]
+                        if view_state["active_relative_path"] not in dropdown_options:
+                            view_state["active_relative_path"] = None
 
                         report_select = ui.select(
                             options=dropdown_options,
@@ -282,6 +296,7 @@ def render_reports_view(config_mgr: ConfigManager):
         def select_report(rel_path: str):
             display_container.clear()
             view_state["active_relative_path"] = rel_path
+            app.storage.user["reports_selected_report"] = rel_path
 
             if not rel_path:
                 with display_container:
@@ -297,16 +312,23 @@ def render_reports_view(config_mgr: ConfigManager):
             # Check if this is a .tar.gz archive (TrueNAS config or system dump)
             if full_path.name.endswith(".tar.gz") or full_path.name.endswith(".tgz"):
                 size_mb = round(full_path.stat().st_size / (1024 * 1024), 2)
+                category, type_tag = _classify_archive(full_path.name)
                 with display_container:
                     with ui.card().classes("w-full p-8 bg-white border border-slate-300 rounded text-center gap-3 my-2 shadow-sm"):
                         ui.icon("archive", size="3rem").classes("text-purple-700")
-                        ui.label(f"Disaster Recovery Archive: {full_path.name}").classes("font-bold text-base text-slate-800")
+                        ui.label(f"{type_tag}: {full_path.name}").classes("font-bold text-base text-slate-800")
                         ui.label(f"Compressed Archive Size: {size_mb} MB").classes("text-xs text-slate-500 font-mono")
-                        ui.label("This file is a compressed .tar.gz bundle containing database keys or diagnostic system logs.").classes("text-xs text-slate-600 max-w-lg mx-auto")
+                        if category == "backups":
+                            description = "This existing archive may contain sensitive TrueNAS configuration and encryption keys."
+                        elif category == "support":
+                            description = "This archive contains diagnostic information. Review it before sharing."
+                        else:
+                            description = "This archive has an unrecognized type. Review its contents before sharing."
+                        ui.label(description).classes("text-xs text-slate-600 max-w-lg mx-auto")
 
                         with ui.row().classes("justify-center w-full mt-2"):
                             ui.button(
-                                "Download Backup Archive (.tar.gz)",
+                                "Download Archive (.tar.gz)",
                                 icon="download",
                                 on_click=lambda: ui.download(full_path, filename=full_path.name)
                             ).props("color=primary dense text-xs")
@@ -319,7 +341,31 @@ def render_reports_view(config_mgr: ConfigManager):
                     'style="width: 100%; height: 82vh; min-height: 820px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; box-shadow: 0 4px 12px rgba(0,0,0,0.04);"'
                 )
 
-        # Initial selection on mount
-        initial_items = get_filtered_items()
-        if initial_items:
-            select_report(initial_items[0]["rel_path"])
+        def refresh_report_list() -> List[Dict[str, Any]]:
+            items = get_filtered_items()
+            item_paths = {item["rel_path"] for item in items}
+
+            if view_state["auto_load_latest"] and items:
+                select_report(items[0]["rel_path"])
+            elif view_state["active_relative_path"] in item_paths:
+                select_report(view_state["active_relative_path"])
+            else:
+                view_state["active_relative_path"] = None
+                app.storage.user["reports_selected_report"] = None
+                display_container.clear()
+                with display_container:
+                    message = (
+                        "No reports found in this category."
+                        if not items
+                        else "Select a report to view."
+                    )
+                    ui.label(message).classes("text-slate-400 italic p-4 text-center")
+
+            render_dropdown_card.refresh()
+            return items
+
+        def refresh_reports_on_page_entry() -> None:
+            refresh_report_list()
+
+        refresh_report_list()
+        return refresh_reports_on_page_entry
