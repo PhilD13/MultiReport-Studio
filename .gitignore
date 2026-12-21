@@ -33,6 +33,7 @@ reports/*
 
 # Environment & Editors
 .env
+/.build_hash
 .venv/
 env/
 venv/
