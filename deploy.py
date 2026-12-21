@@ -401,12 +401,25 @@ def save_build_hash(current_hash: str) -> None:
 
 def check_image_exists() -> bool:
     """Checks whether the Docker image for our service has already been built."""
-    out = subprocess.check_output(
-        docker_command("compose", "images", "-q", SERVICE_NAME),
+    image = subprocess.check_output(
+        docker_command("compose", "config", "--images", SERVICE_NAME),
         cwd=BASE_DIR,
         text=True,
     ).strip()
-    return bool(out)
+    if not image or "\n" in image:
+        raise RuntimeError(f"Could not determine the Docker image for {SERVICE_NAME}.")
+    result = subprocess.run(
+        docker_command("image", "inspect", image),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if result.returncode == 0:
+        return True
+    if "no such image" in result.stderr.lower():
+        return False
+    raise RuntimeError(f"Could not inspect Docker image {image}: {result.stderr.strip()}")
 
 
 def detect_network_mode() -> str:
@@ -663,6 +676,8 @@ def run_interactive_menu() -> None:
 
         if not image_exists:
             img_status = "\033[93m⚠️  Image Missing (Build Required)\033[0m"
+        elif not stored_hash:
+            img_status = "\033[93m⚠️  Build hash unavailable (Rebuild required)\033[0m"
         elif current_hash != stored_hash:
             img_status = f"\033[93m⚠️  Dockerfile / requirements.txt Modified (Rebuild recommended)\033[0m"
         else:

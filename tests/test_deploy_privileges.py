@@ -197,3 +197,90 @@ class TestDeploymentPrivileges(unittest.TestCase):
         self.assertEqual(exit_status.exception.code, 0)
         check.assert_not_called()
         open_gui.assert_called_once()
+
+
+class TestDeploymentBuildStatus(unittest.TestCase):
+    def setUp(self):
+        deploy.DOCKER_COMMAND[:] = ["docker"]
+
+    def test_menu_displays_dependency_states(self):
+        cases = [
+            (True, "abcdef", "\033[92m✓ Up-to-date\033[0m (SHA: abcdef)"),
+            (True, "old", "\033[93m⚠️  Dockerfile / requirements.txt Modified (Rebuild recommended)"),
+            (False, "abcdef", "\033[93m⚠️  Image Missing (Build Required)"),
+            (True, "", "\033[93m⚠️  Build hash unavailable (Rebuild required)"),
+        ]
+        for image_exists, stored_hash, expected in cases:
+            with (
+                self.subTest(image_exists=image_exists, stored_hash=stored_hash),
+                patch("deploy.detect_network_mode", return_value="bridge"),
+                patch("deploy.get_host_ip", return_value="localhost"),
+                patch("deploy.read_env_port", return_value=8085),
+                patch("deploy.get_container_status_string", return_value="running"),
+                patch("deploy.calculate_dependency_hash", return_value="abcdef"),
+                patch("deploy.get_stored_build_hash", return_value=stored_hash),
+                patch("deploy.check_image_exists", return_value=image_exists),
+                patch("builtins.input", return_value="q"),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                deploy.run_interactive_menu()
+                self.assertIn(expected, output.getvalue())
+
+    def test_image_detection_checks_image_not_container(self):
+        cases = [
+            (result(), True),
+            (result(1, stderr="Error: No such image: image:latest"), False),
+        ]
+        for inspection, expected in cases:
+            with (
+                self.subTest(expected=expected),
+                patch("deploy.subprocess.check_output", return_value="image:latest\n") as config,
+                patch("deploy.subprocess.run", return_value=inspection) as inspect,
+            ):
+                self.assertEqual(deploy.check_image_exists(), expected)
+            self.assertEqual(config.call_args.args[0], [
+                "docker", "compose", "config", "--images", deploy.SERVICE_NAME,
+            ])
+            self.assertEqual(inspect.call_args.args[0], ["docker", "image", "inspect", "image:latest"])
+
+    def test_image_inspection_error_is_not_treated_as_missing(self):
+        with (
+            patch("deploy.subprocess.check_output", return_value="image:latest\n"),
+            patch("deploy.subprocess.run", return_value=result(1, stderr="permission denied")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "permission denied"):
+                deploy.check_image_exists()
+
+    def test_smart_launch_rebuilds_when_needed_and_saves_only_on_success(self):
+        cases = [
+            (True, "abcdef", False, 0, False),
+            (True, "old", False, 0, True),
+            (False, "abcdef", False, 0, True),
+            (True, "", False, 0, True),
+            (True, "abcdef", True, 0, True),
+            (True, "old", False, 1, True),
+        ]
+        for image_exists, stored_hash, force_build, exit_code, builds in cases:
+            with (
+                self.subTest(image_exists=image_exists, stored_hash=stored_hash,
+                             force_build=force_build, exit_code=exit_code),
+                patch("deploy.detect_network_mode", return_value="bridge"),
+                patch("deploy.get_host_ip", return_value="localhost"),
+                patch("deploy.read_env_port", return_value=8085),
+                patch("deploy.get_own_container_id", return_value=None),
+                patch("deploy.is_port_in_use", return_value=False),
+                patch("deploy.update_env_file"),
+                patch("deploy.write_access_files"),
+                patch("deploy.calculate_dependency_hash", return_value="abcdef"),
+                patch("deploy.get_stored_build_hash", return_value=stored_hash),
+                patch("deploy.check_image_exists", return_value=image_exists),
+                patch("deploy.subprocess.call", return_value=exit_code) as command,
+                patch("deploy.save_build_hash") as save,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(deploy.execute_smart_launch(force_build=force_build), exit_code)
+                self.assertEqual("--build" in command.call_args.args[0], builds)
+                if exit_code == 0:
+                    save.assert_called_once_with("abcdef")
+                else:
+                    save.assert_not_called()

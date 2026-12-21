@@ -175,6 +175,9 @@ To open the interactive terminal management dashboard:
 ```bash
 ./deploy.sh menu
 ```
+The **Dependencies** status reports whether the image is up to date, the Dockerfile
+or requirements changed, the image is missing, or the local build hash is unavailable.
+Choose **Start / Update Application** to rebuild automatically when needed.
 
 ### Pulling Updates
 ```bash
