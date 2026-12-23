@@ -35,6 +35,24 @@ from src.hal.base import DiskTelemetry, PoolTelemetry
 class TestSmartJsonDecoder(unittest.TestCase):
     """Verifies pure-Python S.M.A.R.T. decoding across all drive manufacturer formats."""
 
+    def test_available_metrics_distinguish_zero_from_missing(self):
+        decoded = SmartJsonDecoder.decode({
+            "smart_status": {"passed": True},
+            "ata_smart_attributes": {"table": [
+                {"id": 5, "raw": {"value": 0}},
+                {"id": 197, "raw": {}},
+            ]},
+        })
+        self.assertIn("reallocated_sectors", decoded.available_smart_metrics)
+        self.assertIn("smart_status", decoded.available_smart_metrics)
+        self.assertNotIn("current_pending_sectors", decoded.available_smart_metrics)
+        self.assertNotIn("offline_uncorrectable", decoded.available_smart_metrics)
+
+        nvme = SmartJsonDecoder.decode({"nvme_smart_health_information_log": {"media_errors": 0}}, "nvme0")
+        self.assertIn("media_errors", nvme.available_smart_metrics)
+        self.assertNotIn("wear_level_remaining", nvme.available_smart_metrics)
+        self.assertNotIn("smart_status", nvme.available_smart_metrics)
+
     def test_01_seagate_attribute_188_timeout_packing(self):
         """Seagate Attribute 188 packs 3 16-bit words into a 48-bit integer. Must extract lower 16 bits."""
         raw_smart = {

@@ -10,7 +10,7 @@ Zero dependencies on Linux sysfs or block device nodes.
 import re
 import logging
 from typing import Dict, Any, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 logger = logging.getLogger("multireport.hal.decoder")
 
@@ -50,6 +50,7 @@ class DecodedSmartTelemetry:
     scsi_grown_defects: int = 0
     scsi_phy_errors: int = 0
     raw_json: Optional[Dict[str, Any]] = None
+    available_smart_metrics: set[str] = field(default_factory=set)
 
 
 class SmartJsonDecoder:
@@ -184,5 +185,46 @@ class SmartJsonDecoder:
                 res.wear_level_remaining = max(0, 100 - used_pct)
                 if res.temperature_c == 0:
                     res.temperature_c = int(nvme_log.get("temperature", 0))
+
+        def valid_counter(value: Any) -> bool:
+            return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+        if isinstance(smart_status_obj.get("passed"), bool):
+            res.available_smart_metrics.add("smart_status")
+        if valid_counter(poh_hours) and not (
+            res.protocol == "NVME" and smart_data.get("nvme_smart_health_information_log")
+        ):
+            res.available_smart_metrics.add("power_on_hours")
+
+        if res.protocol == "SATA":
+            metrics = {
+                5: "reallocated_sectors",
+                9: "power_on_hours",
+                197: "current_pending_sectors",
+                198: "offline_uncorrectable",
+                199: "udma_crc_errors",
+            }
+            for attr in smart_data.get("ata_smart_attributes", {}).get("table", []):
+                attr_id = attr.get("id")
+                if attr_id in metrics and valid_counter(attr.get("raw", {}).get("value")):
+                    res.available_smart_metrics.add(metrics[attr_id])
+                if attr_id in (177, 231, 233) and valid_counter(attr.get("value")):
+                    res.available_smart_metrics.add("wear_level_remaining")
+        elif res.protocol == "SAS":
+            if valid_counter(smart_data.get("scsi_grown_defect_list")):
+                res.available_smart_metrics.add("reallocated_sectors")
+            counters = smart_data.get("scsi_error_counter_log", {})
+            if all(valid_counter(counters.get(kind, {}).get("total_uncorrected_errors"))
+                   for kind in ("read", "write", "verify")):
+                res.available_smart_metrics.add("offline_uncorrectable")
+        elif res.protocol == "NVME":
+            nvme_log = smart_data.get("nvme_smart_health_information_log", {})
+            for key, metric in (
+                ("power_on_hours", "power_on_hours"),
+                ("percentage_used", "wear_level_remaining"),
+                ("media_errors", "media_errors"),
+            ):
+                if valid_counter(nvme_log.get(key)):
+                    res.available_smart_metrics.add(metric)
 
         return res

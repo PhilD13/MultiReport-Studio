@@ -23,6 +23,7 @@ Built with **Python 3.12**, **NiceGUI** (FastAPI + Starlette + Quasar + Vue 3), 
 - **Cold-Boot Snapshot Caching (`/config/user/cache/`)**: Automatically caches hardware topology and telemetry snapshots to persistent storage, mounting the web GUI in **< 30 milliseconds** on boot.
 - **Hardware Drift Auditor**: Continuously audits physical controller slots to detect moved, replaced, missing, or unassigned drives using physical serial numbers and canonical hardware addresses.
 - **Real-Time Thermal Monitoring**: 3-second background polling ring buffers rendering multi-series curves via Apache ECharts with warning (45°C) and critical (50°C) threshold bands, outlier scoping, and a scalable Fleet Thermal Density Heatmap Matrix.
+- **Long-Term Drive Trends**: Local SQLite history of drive temperatures and available SMART metrics, with configurable retention, charts, CSV export, and database backup.
 - **Protocol-Aware Failure Triage (SMART Urgent Matrix)**: High-impact diagnostic matrix separating SATA ATA registers (05, 188, 194, 197, 198, 199), SAS SCSI Grown Defect Lists and Error Counter Logs, and NVMe health logs.
 - **Custom Drive Overrides & Defect Baselines**: Per-drive baseline offsets across 5 critical attributes (05, 197, 198, 199, 188) to eliminate alert fatigue without sacrificing sensitivity to new defects.
 - **Non-Destructive LBA Read Slamming**: Direct unbuffered I/O reads (`dd iflag=direct`) bypassing the Linux page cache to force drive controllers to remap weak sectors.
@@ -53,7 +54,7 @@ multireport-studio/
 │   ├── 08_Custom_Drive_Overrides_and_Baselines.md
 │   └── 09_Thermal_Telemetry_and_Heatmap.md
 └── src/
-    ├── main.py             # NiceGUI application, 6-tab navigation, FastAPI endpoints
+    ├── main.py             # NiceGUI application, navigation, FastAPI endpoints
     ├── config/             # Pydantic models, defaults, two-tier manager with .bak failover
     ├── hal/                # Hardware Abstraction Layer (live.py, simulator.py, smart_decoder.py)
     ├── process/            # Task supervisor, scheduler, telemetry, safety checker

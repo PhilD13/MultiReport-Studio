@@ -71,3 +71,29 @@ Directly below the line chart, the **Fleet Thermal Density Matrix** provides ins
 
 * **`[ ↕ ]` Canvas Height Toggle**: Switches the inline chart between Compact mode (`h-96`, 384px) and Expanded deep-dive mode (`h-[560px]`).
 * **`[ ⛶ ]` Fullscreen Modal Dialog**: Opens the chart into a dedicated `96vw x 86vh` modal dialog with high-resolution axis scaling—ideal for monitoring temperature spikes during active ZFS pool scrubs or heavy burn-in passes.
+
+---
+
+## 6. Long-Term Drive Trends
+
+The **Drive Trends** tab charts a selected drive's temperature or available SMART
+health metrics. Filter by pool, drive, metric and range, and select **Refresh** to
+find newly recorded drives. Temperature charts show minimum, average and maximum;
+SMART values are the last available reading in each period. All timestamps are UTC.
+Gaps mean readings were unavailable, not zero. Drives with missing or duplicate
+serial numbers, sleeping drives and virtual drives are excluded from history.
+
+Collection is enabled by default and uses existing telemetry readings, without
+additional drive polls. In **Configuration**, use **Long-Term Drive History** to
+disable collection or change retention. The defaults are 30 days of hourly and
+365 days of daily summaries; shortening retention requires confirmation and
+older data is removed during a subsequent collection flush. Disabling collection
+does not delete existing history. Up to about a minute of recent readings can be
+lost if the application stops before the next flush.
+
+History is stored in `/config/user/drive_history.sqlite3` (beside the user
+configuration). Simulation uses a separate `drive_history_simulated.sqlite3`.
+**Export CSV** downloads the selected drive and time range, including all
+recorded metrics, for use in a spreadsheet. **Download History Backup** creates
+a consistent SQLite snapshot of the active database while the app is running.
+Include the user configuration directory in regular backups.

@@ -166,6 +166,75 @@ def render_system_settings_view(config_mgr: ConfigManager):
                     "Executes smartctl -n standby,q first so drives in standby/sleep remain asleep"
                 )
 
+        with ui.card().classes("w-full p-5 bg-white border border-slate-300 shadow-sm gap-3"):
+            ui.label("Long-Term Drive History").classes("font-bold text-base text-slate-800")
+            ui.label(
+                "Uses existing telemetry without extra drive polls. History is stored locally in the user configuration directory."
+            ).classes("text-xs text-slate-600")
+            with ui.row().classes("w-full items-center gap-6 flex-wrap"):
+                history_enabled = ui.switch("Collect drive history", value=sys_cfg.trend_collection_enabled)
+                hourly_days = ui.number(
+                    "Hourly retention (days)", value=sys_cfg.trend_hourly_retention_days,
+                    min=1, max=365, step=1, precision=0,
+                ).classes("w-44").props("dense outlined")
+                daily_days = ui.number(
+                    "Daily retention (days)", value=sys_cfg.trend_daily_retention_days,
+                    min=1, max=3650, step=1, precision=0,
+                ).classes("w-44").props("dense outlined")
+
+            def save_history_settings():
+                try:
+                    hourly_input = hourly_days.value
+                    daily_input = daily_days.value
+                    if hourly_input is None or daily_input is None:
+                        raise ValueError("Both retention periods are required.")
+                    hourly_value = int(hourly_input)
+                    daily_value = int(daily_input)
+                    if hourly_value != hourly_input or daily_value != daily_input:
+                        raise ValueError("Retention periods must be whole days.")
+                    if not (1 <= hourly_value <= 365 and 1 <= daily_value <= 3650):
+                        raise ValueError("Hourly retention must be 1–365 days and daily retention 1–3650 days.")
+                except (TypeError, ValueError, OverflowError) as exc:
+                    ui.notify(f"Invalid history retention: {exc}", type="negative")
+                    return
+
+                def apply_settings():
+                    previous = (
+                        sys_cfg.trend_collection_enabled,
+                        sys_cfg.trend_hourly_retention_days,
+                        sys_cfg.trend_daily_retention_days,
+                    )
+                    sys_cfg.trend_collection_enabled = history_enabled.value is True
+                    sys_cfg.trend_hourly_retention_days = hourly_value
+                    sys_cfg.trend_daily_retention_days = daily_value
+                    if not config_mgr.save():
+                        (
+                            sys_cfg.trend_collection_enabled,
+                            sys_cfg.trend_hourly_retention_days,
+                            sys_cfg.trend_daily_retention_days,
+                        ) = previous
+                        ui.notify("Could not save drive history settings.", type="negative")
+                        return
+                    ui.notify("Drive history settings saved.", type="positive")
+
+                if (hourly_value < sys_cfg.trend_hourly_retention_days
+                        or daily_value < sys_cfg.trend_daily_retention_days):
+                    with ui.dialog() as dialog, ui.card().classes("w-[500px] max-w-full p-5"):
+                        ui.label("Shorten Drive History Retention?").classes("text-lg font-bold")
+                        ui.label(
+                            "Older history outside the new limits will be permanently deleted during collection."
+                        )
+                        with ui.row().classes("justify-end w-full"):
+                            ui.button("Cancel", on_click=dialog.close).props("flat")
+                            ui.button(
+                                "Confirm", on_click=lambda: (dialog.close(), apply_settings()),
+                            ).props("color=negative")
+                    dialog.open()
+                else:
+                    apply_settings()
+
+            ui.button("Save History Settings", on_click=save_history_settings).props("outline color=primary")
+
         # =========================================================
         # CARD 3: REPORT ARCHIVING & STORAGE RETENTION
         # =========================================================

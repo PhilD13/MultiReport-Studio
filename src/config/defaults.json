@@ -1,12 +1,17 @@
 {
-  "version": "5.0.0",
+  "version": "5.0.0-beta.1",
   "system": {
     "simulator_mode": false,
     "log_level": "INFO",
     "telemetry_poll_interval_seconds": 3,
     "skip_standby_polling": true,
+    "trend_collection_enabled": true,
+    "trend_hourly_retention_days": 30,
+    "trend_daily_retention_days": 365,
     "report_output_directory": "/reports",
     "report_retention_count": 60,
+    "report_retention_approved_directory": "",
+    "report_retention_approved_count": -1,
     "lock_file_path": "/tmp/multi_report.lock",
     "host_display_name": "TrueNAS",
     "theme": "light",

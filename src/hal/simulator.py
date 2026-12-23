@@ -38,6 +38,9 @@ class SimulatorBackend(StorageHardwareBackend):
                 udma_crc_errors=23,
                 power_on_hours=12670,
                 wear_level_remaining=100,
+                available_smart_metrics=["smart_status", "reallocated_sectors", "current_pending_sectors",
+                                         "offline_uncorrectable", "udma_crc_errors", "power_on_hours",
+                                         "wear_level_remaining"],
                 last_test_age_days=0,
             ),
             DiskTelemetry(
@@ -53,6 +56,7 @@ class SimulatorBackend(StorageHardwareBackend):
                 power_on_hours=15784,
                 wear_level_remaining=1,
                 media_errors=0,
+                available_smart_metrics=["smart_status", "power_on_hours", "wear_level_remaining", "media_errors"],
                 last_test_age_days=0,
             ),
             DiskTelemetry(
@@ -70,6 +74,8 @@ class SimulatorBackend(StorageHardwareBackend):
                 offline_uncorrectable=2,
                 udma_crc_errors=0,
                 power_on_hours=42190,
+                available_smart_metrics=["smart_status", "reallocated_sectors", "current_pending_sectors",
+                                         "offline_uncorrectable", "udma_crc_errors", "power_on_hours"],
                 last_test_age_days=5,
             ),
             DiskTelemetry(
@@ -87,6 +93,8 @@ class SimulatorBackend(StorageHardwareBackend):
                 offline_uncorrectable=0,
                 udma_crc_errors=0,
                 power_on_hours=18200,
+                available_smart_metrics=["smart_status", "reallocated_sectors", "current_pending_sectors",
+                                         "offline_uncorrectable", "udma_crc_errors", "power_on_hours"],
                 last_test_age_days=2,
             ),
         ]

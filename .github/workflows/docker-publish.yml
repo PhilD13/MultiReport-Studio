@@ -1,8 +1,6 @@
 name: Build and Publish Container Image
 
 on:
-  release:
-    types: [published]
   push:
     tags:
       - 'v*'
@@ -36,7 +34,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata (tags, labels)
+      - name: Extract Docker metadata (Tags & Labels)
         id: meta
         uses: docker/metadata-action@v5
         with:
@@ -44,7 +42,9 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ !contains(github.ref, '-alpha') && !contains(github.ref, '-beta') && !contains(github.ref, '-rc') }}
+            type=raw,value=beta,enable=${{ contains(github.ref, '-beta') }}
+            type=raw,value=rc,enable=${{ contains(github.ref, '-rc') }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v5
@@ -57,13 +57,18 @@ jobs:
 
       - name: Export offline image bundle (.tar.gz)
         run: |
-          IMAGE_TAG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
-          docker pull $IMAGE_TAG || true
-          docker save $IMAGE_TAG | gzip > multireport-image-offline.tar.gz
+          PRIMARY_TAG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}"
+          docker pull $PRIMARY_TAG || docker pull "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:beta" || true
+          docker save "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest" $PRIMARY_TAG 2>/dev/null | gzip > multireport-image-offline.tar.gz || \
+          docker save $PRIMARY_TAG | gzip > multireport-image-offline.tar.gz
           ls -lh multireport-image-offline.tar.gz
 
-      - name: Attach offline image bundle to Release
-        if: github.event_name == 'release'
+      - name: Create GitHub Release and Attach Offline Bundle
         uses: softprops/action-gh-release@v2
         with:
-          files: multireport-image-offline.tar.gz
+          name: MultiReport Studio ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref, '-beta') || contains(github.ref, '-alpha') || contains(github.ref, '-rc') }}
+          generate_release_notes: true
+          files: |
+            multireport-image-offline.tar.gz

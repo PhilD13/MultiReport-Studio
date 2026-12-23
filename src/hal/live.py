@@ -615,6 +615,7 @@ class HostSystemBackend(StorageHardwareBackend):
                         udma_crc_errors=decoded.udma_crc_errors,
                         media_errors=decoded.media_errors,
                         critical_warning=decoded.critical_warning,
+                        available_smart_metrics=sorted(decoded.available_smart_metrics),
                         power_on_hours=decoded.power_on_hours,
                         wear_level_remaining=decoded.wear_level_remaining,
                         last_test_age_days=0,

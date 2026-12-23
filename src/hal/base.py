@@ -7,7 +7,7 @@ Includes partition mountpoint and filesystem mount status tracking.
 
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional, Tuple
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class DiskTelemetry(BaseModel):
@@ -31,6 +31,7 @@ class DiskTelemetry(BaseModel):
     media_errors: Optional[int] = None
     last_test_age_days: int = 0
     critical_warning: bool = False
+    available_smart_metrics: List[str] = Field(default_factory=list)
     smart_short_duration_min: Optional[int] = None
     smart_long_duration_min: Optional[int] = None
     smart_duration_source: str = "unknown"

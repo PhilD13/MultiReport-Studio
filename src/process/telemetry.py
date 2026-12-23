@@ -10,12 +10,17 @@ Provides pool-scoped filtering, cold-boot disk cache preloading, and instantaneo
 
 import asyncio
 import logging
+import sqlite3
+import time
 from datetime import datetime
 from typing import Dict, List, Deque, Any, Optional
 from collections import deque, defaultdict
 
 from src.hal.base import StorageHardwareBackend, DiskTelemetry
 from src.core.cache import StateCacheManager
+from src.core.trends import DriveSample, TrendStore, collect_samples
+from src.config.manager import ConfigManager
+from src.hal.simulator import SimulatorBackend
 
 logger = logging.getLogger("multireport.telemetry")
 
@@ -23,7 +28,8 @@ logger = logging.getLogger("multireport.telemetry")
 class TelemetryEngine:
     """Continuously polls drive thermals and health metrics into rolling ring buffers."""
 
-    def __init__(self, hal: StorageHardwareBackend, max_history_points: int = 60):
+    def __init__(self, hal: StorageHardwareBackend, max_history_points: int = 60,
+                 config_mgr: Optional[ConfigManager] = None):
         self.hal = hal
         self.max_history_points = max_history_points
         # History format: { dev_name: deque([{"time": "15:30:05", "temp": 38, "serial": "...", "pool": "..."}, ...]) }
@@ -33,6 +39,17 @@ class TelemetryEngine:
         cached_disks, _, _ = StateCacheManager.load_telemetry()
         self.latest_disks: List[DiskTelemetry] = cached_disks
         self._running: bool = False
+        self.config_mgr = config_mgr
+        self.history_store = (
+            TrendStore(config_mgr.user_file.parent / (
+                "drive_history_simulated.sqlite3" if isinstance(hal, SimulatorBackend) else "drive_history.sqlite3"
+            ))
+            if config_mgr else None
+        )
+        self.history_error = ""
+        self.history_skipped = 0
+        self._history_pending: Dict[tuple[str, str, int], DriveSample] = {}
+        self._history_last_flush = float("-inf")
 
     async def start(self, poll_interval_seconds: int = 3):
         """Starts the persistent background telemetry loop."""
@@ -57,6 +74,8 @@ class TelemetryEngine:
                             "pool": d.pool or "No Pool",
                         })
 
+                await self._record_history(disks)
+
                 # Persist updated telemetry to disk cache for future instant cold-boots
                 if disks or pools:
                     StateCacheManager.save_telemetry(disks, pools)
@@ -65,6 +84,33 @@ class TelemetryEngine:
                 logger.error(f"Error scraping telemetry: {e}")
 
             await asyncio.sleep(poll_interval_seconds)
+
+    async def _record_history(self, disks: List[DiskTelemetry]) -> None:
+        if self.config_mgr is None or self.history_store is None:
+            return
+        settings = self.config_mgr.config.system
+        now = int(time.time())
+        if settings.trend_collection_enabled:
+            self.history_skipped = collect_samples(self._history_pending, disks, now)
+        else:
+            self.history_skipped = 0
+        if not self._history_pending or time.monotonic() - self._history_last_flush < 60:
+            return
+        try:
+            await asyncio.to_thread(
+                self.history_store.write, list(self._history_pending.values()),
+                int(settings.trend_hourly_retention_days), int(settings.trend_daily_retention_days), now,
+            )
+        except (OSError, sqlite3.Error, RuntimeError, TypeError, ValueError) as exc:
+            self.history_error = str(exc)
+            logger.error("Could not save drive history: %s", exc)
+            if len(self._history_pending) > 50000:
+                logger.error("Dropping unsaved drive history because the pending buffer is full.")
+                self._history_pending.clear()
+        else:
+            self._history_pending.clear()
+            self._history_last_flush = time.monotonic()
+            self.history_error = ""
 
     def get_series_data(
         self,

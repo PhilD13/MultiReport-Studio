@@ -5,6 +5,7 @@ Auto-annotates GPT partuuids in vdev trees and evaluates custom drive baseline o
 Enforces psutil as a core container dependency for authoritative memory telemetry.
 Dynamically resolves OS distribution and release without hardcoded machine fingerprints.
 Exempts kernel RAM disks (zram) and hypervisor virtual disks from false S.M.A.R.T. alarms.
+Dynamically sets application version from configuration metadata.
 """
 
 import os
@@ -97,7 +98,7 @@ class ReportDataCollector:
                             m_name = re.search(r'NAME="?([^"\n]+)"?', content)
                             if m_name:
                                 os_name = m_name.group(1).strip()
-                            m_ver = re.search(r'VERSION="?([^"\n]+)"?', content)
+                            m_ver = re.search(r'VERSION_ID="?([^"\n]+)"?', content)
                             if m_ver:
                                 release_str = m_ver.group(1).strip()
                 except Exception:
@@ -461,7 +462,7 @@ class ReportDataCollector:
                 scsi_phy_errors=getattr(d, "scsi_phy_errors", 0),
             )
 
-            # Track alerts only for physical drives
+            # Track alerts strictly for physical hardware drives
             if not is_virtual:
                 track_alert(drive_item.smart_status)
                 track_alert(drive_item.temp)
@@ -582,10 +583,12 @@ class ReportDataCollector:
         os_name, os_rel = self._get_os_info()
         tot_mem, used_mem, free_mem = self._get_memory_stats()
 
+        app_ver = f"v{getattr(config, 'version', '5.0.0-beta.1')}"
+
         meta = SystemReportMeta(
             hostname=hostname,
             app_name="MultiReport Studio",
-            app_version="v5.0.0",
+            app_version=app_ver,
             dtd_date=self._get_dtd_date(),
             os_name=os_name,
             os_release=os_rel,

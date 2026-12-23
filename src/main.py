@@ -90,6 +90,7 @@ from src.utils.system_info import SystemInfoCollector
 from src.ui.layout import setup_theme, render_header
 from src.ui.views.dashboard import render_dashboard_view
 from src.ui.views.diagnostics_wizard import render_diagnostics_view
+from src.ui.views.drive_trends import render_drive_trends_view
 from src.ui.views.reports_viewer import render_reports_view
 from src.ui.views.terminal_console import render_terminal_view
 from src.ui.views.config_hub import render_config_hub_view
@@ -105,10 +106,10 @@ hal: StorageHardwareBackend = (
 )
 
 scheduler = AutomatedScheduler(config_mgr, hal)
-telemetry = TelemetryEngine(hal)
+telemetry = TelemetryEngine(hal, config_mgr=config_mgr)
 chassis_engine = ChassisEngine()
 
-VALID_TABS = ["dashboard", "diagnostics", "reports", "console", "config", "help"]
+VALID_TABS = ["dashboard", "diagnostics", "trends", "reports", "console", "config", "help"]
 
 
 @app.get("/api/reports/{filename:path}")
@@ -173,6 +174,7 @@ def main_page():
     ) as tabs:
         tab_dashboard = ui.tab("dashboard", label="Dashboard", icon="dashboard")
         tab_diagnostics = ui.tab("diagnostics", label="Diagnostics & Thermals", icon="monitor_heart")
+        tab_trends = ui.tab("trends", label="Drive Trends", icon="show_chart")
         tab_reports = ui.tab("reports", label="Reports Viewer", icon="article")
         tab_terminal = ui.tab("console", label="Console & Tasks", icon="terminal")
         tab_config = ui.tab("config", label="Configuration", icon="settings")
@@ -187,6 +189,9 @@ def main_page():
 
         with ui.tab_panel(tab_diagnostics):
             render_diagnostics_view(config_mgr, hal, telemetry)
+
+        with ui.tab_panel(tab_trends):
+            render_drive_trends_view(telemetry)
 
         with ui.tab_panel(tab_reports):
             refresh_reports_view = render_reports_view(config_mgr)

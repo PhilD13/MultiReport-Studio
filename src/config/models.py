@@ -13,6 +13,9 @@ class SystemConfig(BaseModel):
     log_level: str = "INFO"
     telemetry_poll_interval_seconds: int = 3
     skip_standby_polling: bool = True
+    trend_collection_enabled: bool = True
+    trend_hourly_retention_days: int = Field(default=30, ge=1, le=365)
+    trend_daily_retention_days: int = Field(default=365, ge=1, le=3650)
     report_output_directory: str = "/reports"
     report_retention_count: int = 60     # 0 = Keep All, otherwise prune older reports
     report_retention_approved_directory: str = ""
@@ -177,7 +180,7 @@ class AddonsConfig(BaseModel):
 
 
 class MasterConfig(BaseModel):
-    version: str = "5.0.0"
+    version: str = "5.0.0-beta.1"
     system: SystemConfig = Field(default_factory=SystemConfig)
     notifications: NotificationConfig = Field(default_factory=NotificationConfig)
     zpool_settings: ZpoolSettings = Field(default_factory=ZpoolSettings)
