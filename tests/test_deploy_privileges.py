@@ -1,6 +1,8 @@
 import contextlib
 import io
+import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -251,3 +253,71 @@ class TestDeploymentBuildStatus(unittest.TestCase):
             self.assertEqual(deploy.execute_smart_launch(force_build=True), 0)
         mocks["run_docker_command"].assert_called_once_with(["compose", "-f", "docker-compose.yaml", "up", "-d"])
         mocks["save_build_hash"].assert_not_called()
+
+
+class TestOfflineImageExport(unittest.TestCase):
+    def test_export_handles_large_stderr_on_success_and_failure(self):
+        runner = """
+import contextlib
+import gzip
+import importlib.util
+import io
+import json
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("deploy_under_test", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+archive = Path(sys.argv[2])
+exit_code = int(sys.argv[3])
+child = (
+    "import sys; sys.stderr.buffer.write(b'x' * 262144 + b'end-marker'); "
+    "sys.stdout.buffer.write(b'image-data'); sys.exit(" + str(exit_code) + ")"
+)
+with (
+    patch.object(module, "OFFLINE_IMAGE_TAR", archive),
+    patch.object(module, "check_output_docker", return_value=""),
+    patch.object(module, "resolve_docker_command_prefix", return_value=[sys.executable, "-c", child]),
+    patch.object(module, "get_target_ownership", return_value=(1000, 1000)),
+    patch.object(module.os, "chown"),
+    contextlib.redirect_stdout(io.StringIO()) as output,
+):
+    result = module.export_offline_image()
+with gzip.open(archive, "rb") as compressed:
+    data = compressed.read().decode()
+print(json.dumps({"result": result, "data": data, "error_reported": "end-marker" in output.getvalue()}))
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            for exit_code in (0, 7):
+                with self.subTest(exit_code=exit_code):
+                    completed = subprocess.run(
+                        [sys.executable, "-c", runner, deploy.__file__, str(Path(tmp) / "image.tar.gz"), str(exit_code)],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=True,
+                    )
+                    self.assertEqual(json.loads(completed.stdout), {
+                        "result": exit_code,
+                        "data": "image-data",
+                        "error_reported": exit_code != 0,
+                    })
+
+    def test_copy_failure_stops_the_export_process(self):
+        process = Mock(stdout=io.BytesIO(b"image-data"))
+        process.poll.return_value = None
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("deploy.OFFLINE_IMAGE_TAR", Path(tmp) / "image.tar.gz"),
+            patch("deploy.check_output_docker", return_value=""),
+            patch("deploy.resolve_docker_command_prefix", return_value=["docker"]),
+            patch("deploy.subprocess.Popen", return_value=process),
+            patch("deploy.shutil.copyfileobj", side_effect=OSError("disk full")),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(deploy.export_offline_image(), 1)
+        process.kill.assert_called_once()
+        process.wait.assert_called_once()
+        self.assertIn("disk full", output.getvalue())

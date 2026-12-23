@@ -32,6 +32,7 @@ import gzip
 import socket
 import hashlib
 import shutil
+import tempfile
 import zipfile
 import subprocess
 import webbrowser
@@ -899,25 +900,34 @@ def export_offline_image() -> int:
     full_cmd = prefix + cmd
 
     try:
-        p1 = subprocess.Popen(full_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        with gzip.open(OFFLINE_IMAGE_TAR, "wb") as f_out:
-            shutil.copyfileobj(p1.stdout, f_out)
-        p1.wait()
-
-        if p1.returncode == 0:
-            target_uid, target_gid = get_target_ownership()
+        with tempfile.TemporaryFile() as stderr_file:
+            p1 = subprocess.Popen(full_cmd, stdout=subprocess.PIPE, stderr=stderr_file)
             try:
-                os.chown(OFFLINE_IMAGE_TAR, target_uid, target_gid)
-            except OSError:
-                pass
-            size_mb = round(OFFLINE_IMAGE_TAR.stat().st_size / (1024 * 1024), 1)
-            print(f"  [✓] Successfully exported {OFFLINE_IMAGE_TAR.name} ({size_mb} MB)!")
-            print(f"  You can now copy this file to an offline server to install in seconds.\n")
-            return 0
-        else:
-            err = p1.stderr.read().decode("utf-8", errors="replace")
-            print(f"  [ERROR] Image export failed: {err}")
-            return p1.returncode
+                if p1.stdout is None:
+                    raise RuntimeError("Docker save output pipe was not created")
+                with p1.stdout as image_stream, gzip.open(OFFLINE_IMAGE_TAR, "wb") as f_out:
+                    shutil.copyfileobj(image_stream, f_out)
+                returncode = p1.wait()
+
+                if returncode != 0:
+                    stderr_file.seek(0)
+                    err = stderr_file.read().decode("utf-8", errors="replace")
+                    print(f"  [ERROR] Image export failed: {err}")
+                    return returncode
+            finally:
+                if p1.poll() is None:
+                    p1.kill()
+                    p1.wait()
+
+        target_uid, target_gid = get_target_ownership()
+        try:
+            os.chown(OFFLINE_IMAGE_TAR, target_uid, target_gid)
+        except OSError:
+            pass
+        size_mb = round(OFFLINE_IMAGE_TAR.stat().st_size / (1024 * 1024), 1)
+        print(f"  [✓] Successfully exported {OFFLINE_IMAGE_TAR.name} ({size_mb} MB)!")
+        print(f"  You can now copy this file to an offline server to install in seconds.\n")
+        return 0
     except Exception as e:
         print(f"  [ERROR] Exception during export: {e}")
         return 1
