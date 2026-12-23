@@ -15,6 +15,8 @@ class SystemConfig(BaseModel):
     skip_standby_polling: bool = True
     report_output_directory: str = "/reports"
     report_retention_count: int = 60     # 0 = Keep All, otherwise prune older reports
+    report_retention_approved_directory: str = ""
+    report_retention_approved_count: int = -1
     lock_file_path: str = "/tmp/multi_report.lock"
     host_display_name: str = "TrueNAS"
     theme: str = "light"

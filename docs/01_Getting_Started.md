@@ -47,6 +47,13 @@ The application is organized into six primary navigation tabs across the top hea
      reports; existing files and directories are not automatically repaired, although a
      file overwritten by a new report will use that ownership. The container must be
      permitted to set that ownership, or report creation will fail.
+   - Under **Configuration → System & Diagnostics**, choose a storage-report retention
+     limit (60 by default), then select **Preview and Enable Pruning**. Confirm the
+     listed existing reports before they are deleted and automatic pruning begins.
+     Changing the directory or limit requires a new confirmation. **Disable Pruning**
+     turns it off and selects **Keep All**; re-enabling requires selecting a limit and
+     a new preview. Diagnostic reports, backups, and emailed copies
+     are not affected.
 
 4. **Console & Tasks**:
    - Live streaming execution log console supporting both newline and carriage-return (`\r`) progress updates (e.g. `badblocks` percentage and `dd` passes).

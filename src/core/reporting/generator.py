@@ -15,6 +15,7 @@ from src.hal.base import StorageHardwareBackend
 from src.core.reporting.collector import ReportDataCollector
 from src.core.reporting.compiler import ReportCompiler
 from src.core.reporting.models import AlertLevel, StorageReportSnapshot, ReportTestResult
+from src.core.reporting.retention import prune_approved_reports
 from src.utils.notifications import EmailNotifier
 from src.utils.report_files import open_report_text
 
@@ -100,6 +101,17 @@ class ReportGenerator:
             output.write(html_content)
         log(f"[3/4] Archived report to {report_file}")
 
+        retention_error = ""
+        try:
+            pruned = prune_approved_reports(self.config_mgr.config.system, reports_dir, report_file)
+            if pruned:
+                log(f"Pruned {pruned} older storage report(s).")
+        except (OSError, RuntimeError, ValueError) as exc:
+            retention_error = f"Report retention failed: {exc}"
+            logger.warning(retention_error)
+            if log_callback:
+                log_callback(retention_error)
+
         # 4. Dispatch Email (if enabled)
         email_sent = False
         email_status = "Email dispatch disabled"
@@ -123,6 +135,9 @@ class ReportGenerator:
         else:
             email_status = "Email dispatch skipped (auto-send disabled)"
             log(f"[4/4] {email_status}")
+
+        if retention_error:
+            email_status = f"{email_status}; {retention_error}"
 
         log("============================================================")
         log(f"[✓] Native Multi-Report completed in {snapshot.meta.report_generation_time}")

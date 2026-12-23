@@ -5,8 +5,16 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from src.config.manager import ConfigManager
+from src.config.models import SystemConfig
 from src.core.reporting.generator import ReportGenerator
 from src.core.reporting.models import StorageReportSnapshot, SystemReportMeta
+from src.core.reporting.retention import (
+    approve_report_retention,
+    disable_report_retention,
+    preview_report_pruning,
+    prune_approved_reports,
+)
 from src.process.supervisor import DiagnosticDriveTask, TaskState, TaskSupervisor
 from src.utils.report_files import ensure_report_subdirectory, match_reports_owner, open_report_text
 from src.utils.system_dump import SystemDumpGenerator
@@ -86,7 +94,7 @@ class TestReportOutputIntegration(unittest.IsolatedAsyncioTestCase):
             reports_dir = Path(directory)
             generator = ReportGenerator.__new__(ReportGenerator)
             generator.config_mgr = SimpleNamespace(config=SimpleNamespace(
-                system=SimpleNamespace(report_output_directory=directory),
+                system=SystemConfig(report_output_directory=directory),
                 notifications=SimpleNamespace(email_on_alarm_only=False),
             ))
             snapshot = StorageReportSnapshot(meta=SystemReportMeta(hostname="nas"))
@@ -123,3 +131,152 @@ class TestReportOutputIntegration(unittest.IsolatedAsyncioTestCase):
             with tarfile.open(archive, "r:gz") as bundle:
                 self.assertTrue(any(name.endswith("zpool_status_v.txt") for name in bundle.getnames()))
             self.assertFalse(staging.exists())
+
+
+class TestReportRetention(unittest.TestCase):
+    def test_disabling_persists_keep_all_and_preserves_reports(self):
+        with TemporaryDirectory() as directory:
+            reports = Path(directory)
+            manager = ConfigManager(user_file=reports / "config.json", base_file=reports / "missing.json")
+            config = manager.config.system
+            config.report_output_directory = directory
+            config.report_retention_count = 1
+            config.report_retention_approved_directory = str(reports.resolve())
+            config.report_retention_approved_count = 1
+            self.assertTrue(manager.save())
+            old = reports / "multi_report_2026-01-01_080000.html"
+            new = reports / "multi_report_2026-01-02_080000.html"
+            old.write_text("old")
+            new.write_text("new")
+
+            disable_report_retention(manager)
+            reloaded = ConfigManager(user_file=reports / "config.json", base_file=reports / "missing.json")
+            self.assertEqual(reloaded.config.system.report_retention_count, 0)
+            self.assertIsNone(prune_approved_reports(reloaded.config.system, reports, new))
+            self.assertTrue(old.exists())
+
+    def test_failed_disable_restores_approval(self):
+        config = SystemConfig(
+            report_retention_count=60,
+            report_retention_approved_count=60,
+            report_retention_approved_directory="/reports",
+        )
+        manager = Mock(spec=ConfigManager)
+        manager.config = SimpleNamespace(system=config)
+        manager.save.return_value = False
+
+        with self.assertRaisesRegex(RuntimeError, "Could not save"):
+            disable_report_retention(manager)
+        self.assertEqual(config.report_retention_count, 60)
+        self.assertEqual(config.report_retention_approved_count, 60)
+        self.assertEqual(config.report_retention_approved_directory, "/reports")
+
+    def test_preview_and_approval_only_delete_old_storage_reports(self):
+        with TemporaryDirectory() as directory:
+            reports = Path(directory)
+            for day in range(1, 5):
+                (reports / f"multi_report_2026-01-0{day}_080000.html").write_text("report")
+            diagnostics = reports / "diagnostics"
+            diagnostics.mkdir()
+            diagnostic = diagnostics / "diag_test.html"
+            diagnostic.write_text("diagnostic")
+            unrelated = reports / "multi_report_notes.html"
+            unrelated.write_text("notes")
+            link = reports / "multi_report_2026-01-01_070000.html"
+            link.symlink_to(diagnostic)
+            config = SystemConfig(report_output_directory=directory, report_retention_count=2)
+            manager = Mock(spec=ConfigManager)
+            manager.config = SimpleNamespace(system=config)
+            manager.save.return_value = True
+
+            preview = preview_report_pruning(reports, 2)
+            self.assertEqual([item.name for item in preview], [
+                "multi_report_2026-01-02_080000.html",
+                "multi_report_2026-01-01_080000.html",
+            ])
+            self.assertEqual(len(list(reports.glob("multi_report_2026*.html"))), 5)
+            self.assertEqual(approve_report_retention(manager, reports, 2, preview), 2)
+            manager.save.assert_called_once()
+            self.assertTrue(diagnostic.exists())
+            self.assertTrue(unrelated.exists())
+            self.assertTrue(link.is_symlink())
+            self.assertTrue((reports / "multi_report_2026-01-03_080000.html").exists())
+            self.assertTrue((reports / "multi_report_2026-01-04_080000.html").exists())
+
+    def test_approval_rejects_stale_preview_and_failed_save(self):
+        with TemporaryDirectory() as directory:
+            reports = Path(directory)
+            old = reports / "multi_report_2026-01-01_080000.html"
+            old.write_text("old")
+            (reports / "multi_report_2026-01-02_080000.html").write_text("new")
+            config = SystemConfig(report_output_directory=directory, report_retention_count=1)
+            manager = Mock(spec=ConfigManager)
+            manager.config = SimpleNamespace(system=config)
+            manager.save.return_value = False
+            preview = preview_report_pruning(reports, 1)
+
+            old.write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "changed since preview"):
+                approve_report_retention(manager, reports, 1, preview)
+            manager.save.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "Could not save"):
+                approve_report_retention(manager, reports, 1, preview_report_pruning(reports, 1))
+            self.assertTrue(old.exists())
+            self.assertEqual(config.report_retention_approved_directory, "")
+
+    def test_pruning_requires_matching_approval_and_preserves_new_report(self):
+        with TemporaryDirectory() as directory, TemporaryDirectory() as other:
+            reports = Path(directory)
+            new_report = reports / "multi_report_2025-01-01_080000.html"
+            new_report.write_text("newly generated")
+            future = reports / "multi_report_2026-01-01_080000.html"
+            future.write_text("future")
+            config = SystemConfig(report_retention_count=1)
+            self.assertIsNone(prune_approved_reports(config, reports, new_report))
+            config.report_retention_approved_count = 1
+            config.report_retention_approved_directory = str(Path(other).resolve())
+            self.assertIsNone(prune_approved_reports(config, reports, new_report))
+            config.report_retention_approved_directory = str(reports.resolve())
+            config.report_retention_count = 2
+            self.assertIsNone(prune_approved_reports(config, reports, new_report))
+            config.report_retention_count = 0
+            self.assertIsNone(prune_approved_reports(config, reports, new_report))
+            config.report_retention_count = 1
+            self.assertEqual(prune_approved_reports(config, reports, new_report), 1)
+            self.assertTrue(new_report.exists())
+            self.assertFalse(future.exists())
+
+
+class TestReportRetentionIntegration(unittest.IsolatedAsyncioTestCase):
+    async def test_report_save_prunes_only_after_approval_and_reports_errors(self):
+        with TemporaryDirectory() as directory:
+            reports = Path(directory)
+            old = reports / "multi_report_2000-01-01_080000.html"
+            old.write_text("old")
+            config = SystemConfig(report_output_directory=directory, report_retention_count=1)
+            generator = ReportGenerator.__new__(ReportGenerator)
+            manager = SimpleNamespace(config=SimpleNamespace(
+                system=config,
+                notifications=SimpleNamespace(email_on_alarm_only=False),
+            ))
+            snapshot = StorageReportSnapshot(meta=SystemReportMeta(hostname="nas"))
+            collector = SimpleNamespace(collect_snapshot=AsyncMock(return_value=snapshot))
+            compiler = SimpleNamespace(compile_html=Mock(return_value="<html>report</html>"))
+
+            with (
+                patch.object(generator, "config_mgr", manager, create=True),
+                patch.object(generator, "collector", collector, create=True),
+                patch.object(generator, "compiler", compiler, create=True),
+            ):
+                report, _, _, status = await generator.generate_report()
+                self.assertTrue(old.exists())
+                config.report_retention_approved_directory = str(reports.resolve())
+                config.report_retention_approved_count = 1
+                report, _, _, _ = await generator.generate_report()
+                self.assertTrue(report.exists())
+                self.assertFalse(old.exists())
+
+                with patch("src.core.reporting.generator.prune_approved_reports", side_effect=PermissionError("denied")):
+                    report, _, _, status = await generator.generate_report()
+                self.assertTrue(report.exists())
+                self.assertIn("Report retention failed: denied", status)
