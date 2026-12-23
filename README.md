@@ -78,12 +78,46 @@ multireport-studio/
 
 ---
 
-### Installation (Quick Start)
+### Appliance Installation
+
+For a clean installation, download `multireport-appliance.tar.gz` from the
+GitHub Release and extract it into a **new, empty** application directory:
+
+```bash
+tar -xzf multireport-appliance.tar.gz
+./deploy.sh
+```
+
+The appliance bundle contains the launcher, Compose file and base configuration,
+but no source-code mounts or development override. It pulls the published image;
+the beta release uses `ghcr.io/phild13/multireport-studio:beta`. The image
+includes the application, tests and built-in documentation.
+The published GHCR package must be public for unauthenticated pulls; otherwise
+sign in to GHCR with an account that can access it.
+
+For an offline installation, also download `multireport-image-offline.tar.gz`
+from the **same release** and place it in the application directory before
+running `./deploy.sh`. The launcher loads it into Docker automatically.
+Keep `config/user/`, `reports/` and `.env` when updating an existing installation.
+Do not extract a new appliance bundle over an existing directory without first
+backing up its configuration.
+
+The `beta` tag can move to a newer beta. To update an online appliance, run
+`docker compose -f docker-compose.yaml pull` and then `./deploy.sh`. If an
+older offline image archive is present, move it out of the application directory
+first; otherwise the launcher will load that older archive again. Set `APP_IMAGE`
+in `.env` to select a specific published image instead.
+
+### Source Checkout (Development)
 
 #### 1. Choose or Create an Application Dataset
 In TrueNAS SCALE under **Datasets**, select your pool (e.g., `Pool1`) and ensure you have an `apps` or `docker_apps` dataset.
 
 #### 2. Clone the Repository
+Source checkouts include `docker-compose.override.yaml` and use local builds and
+live source mounts. By default, local builds use the separate
+`multireport-studio:dev` image tag. Use the appliance bundle above to test a clean
+installation.
 Open an SSH terminal to your server and clone the project:
 ```bash
 cd /mnt/Pool1/docker_apps   # Adjust to your pool path
@@ -162,7 +196,7 @@ services:
 ## Maintenance & Common Operations
 
 ### Executing Automated Unit Tests
-Run the entire 28-test suite directly inside the container environment:
+Run the unit tests directly inside the container environment:
 ```bash
 ./deploy.sh test
 ```

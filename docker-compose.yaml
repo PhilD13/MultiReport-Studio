@@ -1,6 +1,6 @@
 services:
   multireport-studio:
-    image: ${APP_IMAGE:-ghcr.io/multireport-studio/multireport-studio:latest}
+    image: ${APP_IMAGE:-ghcr.io/phild13/multireport-studio:beta}
     container_name: multireport-studio
     restart: unless-stopped
     privileged: true

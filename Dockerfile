@@ -65,6 +65,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY src/ /app/src/
+COPY docs/ /app/docs/
 COPY tests/ /app/tests/
 COPY deploy.py /app/deploy.py
 

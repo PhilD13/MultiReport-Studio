@@ -5,6 +5,7 @@
 # ==============================================================================
 services:
   multireport-studio:
+    image: ${APP_IMAGE:-multireport-studio:dev}
     build:
       context: .
       dockerfile: Dockerfile
