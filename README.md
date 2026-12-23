@@ -88,12 +88,27 @@ tar -xzf multireport-appliance.tar.gz
 ./deploy.sh
 ```
 
-The appliance bundle contains the launcher, Compose file and base configuration,
+The appliance bundle contains the launcher, Compose file, start guide and base configuration,
 but no source-code mounts or development override. It pulls the published image;
 the beta release uses `ghcr.io/phild13/multireport-studio:beta`. The image
 includes the application, tests and built-in documentation.
 The published GHCR package must be public for unauthenticated pulls; otherwise
 sign in to GHCR with an account that can access it.
+
+Some graphical extractors create an extra subdirectory. Put the launcher and
+Compose file in the intended application directory beside its existing
+`config/` and `reports/`, not inside that extra directory. The bundled
+`APPLIANCE-START-HERE.txt` has additional guidance.
+
+When existing user data or reports are detected one directory above an appliance
+launcher, installation pauses before Docker checks. Choose the parent, the
+current directory, another absolute path, or cancel. The launcher shows the
+selected paths, asks separately about conflicting files, and requires final
+confirmation. It copies only appliance files; it never moves user data. The
+launcher may still apply its usual ownership repair to the selected config and
+reports directories. The prompt will reappear while data remains in the parent
+directory. If a location choice is needed, non-interactive installation stops
+instead of choosing automatically.
 
 For an offline installation, also download `multireport-image-offline.tar.gz`
 from the **same release** and place it in the application directory before

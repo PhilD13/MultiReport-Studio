@@ -29,9 +29,11 @@ import os
 import re
 import sys
 import gzip
+import filecmp
 import socket
 import hashlib
 import shutil
+import stat
 import tempfile
 import zipfile
 import subprocess
@@ -89,6 +91,192 @@ def detect_service_name() -> str:
 
 
 SERVICE_NAME = detect_service_name()
+
+
+def _set_installation_directory(directory: Path) -> None:
+    global BASE_DIR, ENV_FILE, BUILD_HASH_FILE, TXT_INFO_FILE, HTML_INFO_FILE
+    global OFFLINE_IMAGE_TAR, COMPOSE_FILE, SERVICE_NAME
+    BASE_DIR = directory
+    ENV_FILE = directory / ".env"
+    BUILD_HASH_FILE = directory / ".build_hash"
+    TXT_INFO_FILE = directory / "ACCESS_INFO.txt"
+    HTML_INFO_FILE = directory / "OPEN_WEB_UI.html"
+    OFFLINE_IMAGE_TAR = directory / "multireport-image-offline.tar.gz"
+    COMPOSE_FILE = find_compose_file()
+    SERVICE_NAME = detect_service_name()
+
+
+def _location_choice(prompt: str, choices: set[str]) -> str:
+    while True:
+        try:
+            answer = input(prompt).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nInstallation cancelled.")
+            return ""
+        if not answer or answer in choices:
+            return answer
+        print("Invalid choice. Please try again, or press Enter to cancel.")
+
+
+def _parent_data_paths(directory: Path) -> list[Path]:
+    candidates = (directory / "config" / "user", directory / "reports")
+    return [
+        path for path in candidates
+        if path.is_dir() and any(item.name != ".gitkeep" for item in path.iterdir())
+    ]
+
+
+def _copy_installation_file(source: Path, destination: Path, previous: Optional[os.stat_result]) -> None:
+    """Copy one approved file without copying metadata or overwriting unapproved files."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".multireport-", delete=False) as output:
+            temporary = Path(output.name)
+            with source.open("rb") as input_file:
+                shutil.copyfileobj(input_file, output)
+            if previous is not None:
+                current = os.fstat(output.fileno())
+                if (current.st_uid, current.st_gid) != (previous.st_uid, previous.st_gid):
+                    os.fchown(output.fileno(), previous.st_uid, previous.st_gid)
+            os.fchmod(output.fileno(), stat.S_IMODE(source.stat().st_mode))
+        if previous is not None:
+            current = destination.lstat()
+            if (not stat.S_ISREG(current.st_mode)
+                    or (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns, current.st_size)
+                    != (previous.st_dev, previous.st_ino, previous.st_mtime_ns, previous.st_ctime_ns, previous.st_size)):
+                raise OSError(f"File changed since approval: {destination}")
+            os.replace(temporary, destination)
+        else:
+            os.link(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def confirm_installation_location() -> bool:
+    """Ask before installing an appliance beneath existing application data."""
+    if (BASE_DIR / "src").exists():
+        return True
+    try:
+        parent_data = _parent_data_paths(BASE_DIR.parent)
+    except OSError as exc:
+        print(f"[ERROR] Cannot check the parent directory for existing data: {exc}")
+        return False
+    if not parent_data:
+        return True
+
+    print("\n[!] Possible existing application data was found one directory above.")
+    print(f"    Current installation directory: {BASE_DIR}")
+    for path in parent_data:
+        print(f"    Existing data: {path}")
+    print(f"    Installing here would use: {BASE_DIR / 'config'} and {BASE_DIR / 'reports'}")
+    if not sys.stdin.isatty():
+        print("[ERROR] An interactive location choice is required. No installation was started.")
+        return False
+
+    print("\n  [1] Use the parent directory")
+    print("  [2] Stay here and use separate data")
+    print("  [3] Choose another directory")
+    print("  [4] Cancel")
+    choice = _location_choice("Choose [1-4] (Enter cancels): ", {"1", "2", "3", "4"})
+    if choice in ("", "4"):
+        print("Installation cancelled.")
+        return False
+    if choice == "1":
+        target = BASE_DIR.parent
+    elif choice == "2":
+        target = BASE_DIR
+    else:
+        try:
+            entered = input("Enter an absolute installation directory (Enter cancels): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nInstallation cancelled.")
+            return False
+        if not entered:
+            print("Installation cancelled.")
+            return False
+        target = Path(entered).expanduser()
+        if not target.is_absolute():
+            print("[ERROR] The installation directory must be an absolute path.")
+            return False
+
+    try:
+        target = target.resolve()
+        if target == Path(target.anchor):
+            raise ValueError("The filesystem root cannot be used as the installation directory")
+        if target.exists() and not target.is_dir():
+            raise ValueError(f"Installation destination is not a directory: {target}")
+        if target != BASE_DIR and ((target / "src").exists() or (target / "docker-compose.override.yaml").exists()):
+            raise ValueError(f"The destination contains a source checkout or Compose override: {target}")
+
+        copies: list[tuple[Path, Path, Optional[os.stat_result]]] = []
+        if target != BASE_DIR:
+            files = ["deploy.sh", "deploy.py", "docker-compose.yaml", "config/base/base_config.json"]
+            if (BASE_DIR / "APPLIANCE-START-HERE.txt").exists():
+                files.append("APPLIANCE-START-HERE.txt")
+            offline = BASE_DIR / "multireport-image-offline.tar.gz"
+            if offline.exists():
+                print(f"\nAn offline image archive is present: {offline}")
+                copy_offline = _location_choice("Copy it to the selected directory? [y/n/cancel]: ", {"y", "n", "c"})
+                if copy_offline in ("", "c"):
+                    print("Installation cancelled.")
+                    return False
+                if copy_offline == "y":
+                    files.append(offline.name)
+            for name in files:
+                source = BASE_DIR / name
+                destination = target / name
+                if source.is_symlink() or not source.is_file():
+                    raise ValueError(f"Required appliance file is missing or is a symbolic link: {source}")
+                for part in (destination, *destination.relative_to(target).parents):
+                    candidate = part if part.is_absolute() else target / part
+                    if candidate != target and candidate.is_symlink():
+                        raise ValueError(f"Symbolic link in destination path: {candidate}")
+                previous = None
+                if destination.exists():
+                    if not destination.is_file():
+                        raise ValueError(f"Destination is not a regular file: {destination}")
+                    if filecmp.cmp(source, destination, shallow=False):
+                        continue
+                    print(f"\nFile already exists and differs: {destination}")
+                    print("Replacing it preserves ownership but may change filesystem ACLs.")
+                    decision = _location_choice(
+                        "Replace it, keep the existing file, or cancel? [r/k/c]: ", {"r", "k", "c"}
+                    )
+                    if decision in ("", "c"):
+                        print("Installation cancelled.")
+                        return False
+                    if decision == "k":
+                        print(f"Keeping {destination}; the existing file may differ from this release.")
+                        continue
+                    previous = destination.stat()
+                copies.append((source, destination, previous))
+
+        print(f"\nSelected installation directory: {target}")
+        print(f"Configuration: {target / 'config'}")
+        print(f"Reports:       {target / 'reports'}")
+        if target != BASE_DIR:
+            print("Existing user configuration, reports and .env files will not be copied or removed.")
+            for _, destination, previous in copies:
+                print(f"  {'Replace' if previous else 'Copy'}: {destination}")
+        print("The deployment may adjust ownership of configuration and report files.")
+        print("An existing container for this installation may be recreated.")
+        confirmed = _location_choice("Proceed with this installation? [y/cancel]: ", {"y", "c"})
+        if confirmed != "y":
+            print("Installation cancelled.")
+            return False
+        if target != BASE_DIR:
+            target.mkdir(parents=True, exist_ok=True)
+            for source, destination, previous in copies:
+                _copy_installation_file(source, destination, previous)
+            _set_installation_directory(target)
+            print(f"Future commands should use: {target / 'deploy.sh'}")
+        return True
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] Could not prepare the installation location: {exc}")
+        print("Installation stopped. Previously approved files may have been copied; user data was not moved.")
+        return False
 
 
 # ==============================================================================
@@ -1020,8 +1208,13 @@ def run_interactive_menu() -> None:
 
 
 def main() -> None:
-    ensure_executable_bits()
     raw_args = sys.argv[1:]
+
+    if (not raw_args or raw_args[0] in ("up", "start", "build", "restart", "menu")):
+        if not confirm_installation_location():
+            sys.exit(1)
+
+    ensure_executable_bits()
 
     # Check for local .zip extraction before running commands
     check_and_extract_local_archives()

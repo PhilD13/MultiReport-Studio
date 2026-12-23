@@ -583,7 +583,7 @@ class ReportDataCollector:
         os_name, os_rel = self._get_os_info()
         tot_mem, used_mem, free_mem = self._get_memory_stats()
 
-        app_ver = f"v{getattr(config, 'version', '5.0.0-beta.1')}"
+        app_ver = f"v{getattr(config, 'version', '5.0.0-beta.2')}"
 
         meta = SystemReportMeta(
             hostname=hostname,

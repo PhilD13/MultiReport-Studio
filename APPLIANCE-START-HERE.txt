@@ -1,0 +1,26 @@
+MultiReport Studio Appliance Installation
+=========================================
+
+Choose the directory where the application should keep its config and reports.
+Back up existing config and reports before installing or updating.
+
+Place multireport-appliance.tar.gz in that directory. In a terminal opened
+there, extract the archive and run the launcher:
+
+    tar -xzf multireport-appliance.tar.gz
+    ./deploy.sh
+
+The archive contains deploy.sh, deploy.py, docker-compose.yaml, this guide,
+and config/base/base_config.json. The launcher creates config/user and reports
+as needed. Existing config/user, reports and .env files are not in the archive.
+Extraction replaces an existing config/base/base_config.json.
+
+Some graphical extractors create an extra multireport-appliance subdirectory.
+If you use one, make sure the launcher and docker-compose.yaml are in the
+intended application directory, next to its existing config and reports.
+Do not replace an existing config or reports folder when copying files.
+
+If existing data is detected one directory above, the launcher stops and asks
+where to install. It will show the chosen paths and ask for confirmation before
+copying launcher files or starting the installation. It will not move user data.
+The usual deployment ownership repair can still affect config and reports.

@@ -180,7 +180,7 @@ class AddonsConfig(BaseModel):
 
 
 class MasterConfig(BaseModel):
-    version: str = "5.0.0-beta.1"
+    version: str = "5.0.0-beta.2"
     system: SystemConfig = Field(default_factory=SystemConfig)
     notifications: NotificationConfig = Field(default_factory=NotificationConfig)
     zpool_settings: ZpoolSettings = Field(default_factory=ZpoolSettings)

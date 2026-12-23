@@ -273,6 +273,223 @@ class TestDeploymentBuildStatus(unittest.TestCase):
         mocks["save_build_hash"].assert_not_called()
 
 
+class TestInstallationLocation(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.parent = Path(self.temporary.name) / "installation"
+        self.source = self.parent / "multireport-appliance"
+        self.source.mkdir(parents=True)
+        for name in ("deploy.sh", "deploy.py", "docker-compose.yaml", "config/base/base_config.json"):
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"new {name}")
+        self.user_config = self.parent / "config/user/master_config.json"
+        self.user_config.parent.mkdir(parents=True)
+        self.user_config.write_text("existing user configuration")
+        self.report = self.parent / "reports/multi_report_2026-01-01_000000.html"
+        self.report.parent.mkdir()
+        self.report.write_text("existing report")
+        self.environment = self.parent / ".env"
+        self.environment.write_text("PORT=9999\n")
+        paths = {
+            "BASE_DIR": self.source,
+            "ENV_FILE": self.source / ".env",
+            "BUILD_HASH_FILE": self.source / ".build_hash",
+            "TXT_INFO_FILE": self.source / "ACCESS_INFO.txt",
+            "HTML_INFO_FILE": self.source / "OPEN_WEB_UI.html",
+            "OFFLINE_IMAGE_TAR": self.source / "multireport-image-offline.tar.gz",
+            "COMPOSE_FILE": self.source / "docker-compose.yaml",
+            "SERVICE_NAME": deploy.STANDARD_SERVICE_NAME,
+        }
+        patcher = patch.multiple(deploy, **paths)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def choose(self, answers, interactive=True):
+        with (
+            patch("deploy.sys.stdin.isatty", return_value=interactive),
+            patch("builtins.input", side_effect=answers),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            result = deploy.confirm_installation_location()
+        return result, output.getvalue()
+
+    def assert_data_preserved(self):
+        self.assertEqual(self.user_config.read_text(), "existing user configuration")
+        self.assertEqual(self.report.read_text(), "existing report")
+        self.assertEqual(self.environment.read_text(), "PORT=9999\n")
+
+    def test_select_parent_copies_only_appliance_files_and_preserves_data(self):
+        result, output = self.choose(["1", "y"])
+        self.assertTrue(result)
+        self.assertEqual(deploy.BASE_DIR, self.parent)
+        self.assertEqual(deploy.ENV_FILE, self.environment)
+        self.assertEqual((self.parent / "deploy.py").read_text(), "new deploy.py")
+        self.assertEqual((self.parent / "config/base/base_config.json").read_text(), "new config/base/base_config.json")
+        self.assertTrue((self.source / "deploy.py").exists())
+        self.assertIn(str(self.user_config.parent), output)
+        self.assertIn(str(self.parent / "reports"), output)
+        self.assert_data_preserved()
+
+    def test_stay_uses_separate_directory_only_after_confirmation(self):
+        result, output = self.choose(["2", "y"])
+        self.assertTrue(result)
+        self.assertEqual(deploy.BASE_DIR, self.source)
+        self.assertIn(str(self.source / "config"), output)
+        self.assertFalse((self.parent / "deploy.py").exists())
+        self.assert_data_preserved()
+
+    def test_custom_directory_is_created_only_after_confirmation(self):
+        target = self.parent.parent / "custom-installation"
+        result, _ = self.choose(["3", str(target), "y"])
+        self.assertTrue(result)
+        self.assertEqual(deploy.BASE_DIR, target)
+        self.assertEqual((target / "docker-compose.yaml").read_text(), "new docker-compose.yaml")
+        self.assertFalse((target / "config/user").exists())
+        self.assert_data_preserved()
+
+    def test_cancel_and_noninteractive_stop_before_preflight(self):
+        for interactive, answers, args in (
+            (True, ["4"], []), (False, [], []), (True, ["4"], ["menu"]),
+        ):
+            with (
+                self.subTest(interactive=interactive, args=args),
+                patch("deploy.sys.stdin.isatty", return_value=interactive),
+                patch("deploy.sys.argv", ["deploy.py", *args]),
+                patch("builtins.input", side_effect=answers),
+                patch("deploy.ensure_executable_bits") as permissions,
+                patch("deploy.check_and_extract_local_archives") as extract,
+                patch("deploy.check_docker") as docker,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as stopped:
+                    deploy.main()
+                self.assertEqual(stopped.exception.code, 1)
+                permissions.assert_not_called()
+                extract.assert_not_called()
+                docker.assert_not_called()
+        self.assertFalse((self.parent / "deploy.py").exists())
+        self.assert_data_preserved()
+
+    def test_confirmed_parent_is_used_for_the_actual_launch(self):
+        with (
+            mocked_launch(self.source, False, "", 0) as mocks,
+            patch("deploy.sys.stdin.isatty", return_value=True),
+            patch("deploy.sys.argv", ["deploy.py"]),
+            patch("builtins.input", side_effect=["1", "y"]),
+        ):
+            locations = []
+            mocks["run_docker_command"].side_effect = lambda args: locations.append((deploy.BASE_DIR, args)) or 0
+            with self.assertRaises(SystemExit) as stopped:
+                deploy.main()
+            self.assertEqual(stopped.exception.code, 0)
+            self.assertEqual(locations, [
+                (self.parent, ["compose", "-f", "docker-compose.yaml", "up", "-d"]),
+            ])
+        self.assert_data_preserved()
+
+    def test_copy_failure_stops_before_docker_and_removes_temporary_file(self):
+        with (
+            patch("deploy.sys.stdin.isatty", return_value=True),
+            patch("deploy.sys.argv", ["deploy.py"]),
+            patch("builtins.input", side_effect=["1", "y"]),
+            patch("deploy.os.link", side_effect=PermissionError("denied")),
+            patch("deploy.check_docker") as docker,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            with self.assertRaises(SystemExit) as stopped:
+                deploy.main()
+        self.assertEqual(stopped.exception.code, 1)
+        docker.assert_not_called()
+        self.assertIn("denied", output.getvalue())
+        self.assertEqual(list(self.parent.glob(".multireport-*")), [])
+        self.assertFalse((self.parent / "deploy.sh").exists())
+        self.assert_data_preserved()
+
+    def test_conflicts_require_individual_choices_and_final_confirmation(self):
+        launcher = self.parent / "deploy.py"
+        compose = self.parent / "docker-compose.yaml"
+        launcher.write_text("old launcher")
+        compose.write_text("custom compose")
+        result, _ = self.choose(["1", "r", "k", "c"])
+        self.assertFalse(result)
+        self.assertEqual(launcher.read_text(), "old launcher")
+        self.assertEqual(compose.read_text(), "custom compose")
+        self.assertFalse((self.parent / "deploy.sh").exists())
+
+        old_owner = launcher.stat().st_uid, launcher.stat().st_gid
+        result, _ = self.choose(["1", "r", "k", "y"])
+        self.assertTrue(result)
+        self.assertEqual(launcher.read_text(), "new deploy.py")
+        self.assertEqual((launcher.stat().st_uid, launcher.stat().st_gid), old_owner)
+        self.assertEqual(compose.read_text(), "custom compose")
+        self.assert_data_preserved()
+
+    def test_offline_archive_is_copied_only_when_requested(self):
+        archive = self.source / "multireport-image-offline.tar.gz"
+        archive.write_bytes(b"offline image")
+        result, _ = self.choose(["1", "y", "y"])
+        self.assertTrue(result)
+        self.assertEqual((self.parent / archive.name).read_bytes(), b"offline image")
+        self.assertEqual(archive.read_bytes(), b"offline image")
+        self.assert_data_preserved()
+
+    def test_conflicting_file_changed_after_approval_is_not_overwritten(self):
+        launcher = self.parent / "deploy.py"
+        launcher.write_text("old launcher")
+        answers = iter(["1", "r"])
+
+        def answer(prompt):
+            if prompt.startswith("Proceed"):
+                launcher.write_text("changed by another process")
+                return "y"
+            return next(answers)
+
+        with (
+            patch("deploy.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=answer),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertFalse(deploy.confirm_installation_location())
+        self.assertIn("File changed since approval", output.getvalue())
+        self.assertEqual(launcher.read_text(), "changed by another process")
+        self.assert_data_preserved()
+
+    def test_custom_path_must_be_absolute(self):
+        result, output = self.choose(["3", "relative/path"])
+        self.assertFalse(result)
+        self.assertIn("absolute path", output)
+        self.assertFalse((self.parent / "deploy.py").exists())
+        self.assert_data_preserved()
+
+    def test_rejects_symbolic_link_destination_and_source_checkout(self):
+        (self.parent / "deploy.sh").symlink_to(self.report)
+        result, output = self.choose(["1"])
+        self.assertFalse(result)
+        self.assertIn("Symbolic link", output)
+        self.assert_data_preserved()
+
+        (self.parent / "deploy.sh").unlink()
+        (self.parent / "src").mkdir()
+        result, output = self.choose(["1"])
+        self.assertFalse(result)
+        self.assertIn("source checkout", output)
+        self.assert_data_preserved()
+
+    def test_no_prompt_without_parent_data_or_for_source_checkout(self):
+        self.user_config.unlink()
+        self.report.unlink()
+        with patch("builtins.input") as prompt:
+            self.assertTrue(deploy.confirm_installation_location())
+        prompt.assert_not_called()
+        self.user_config.write_text("existing user configuration")
+        (self.source / "src").mkdir()
+        with patch("builtins.input") as prompt:
+            self.assertTrue(deploy.confirm_installation_location())
+        prompt.assert_not_called()
+
+
 class TestOfflineImageExport(unittest.TestCase):
     def test_export_handles_large_stderr_on_success_and_failure(self):
         runner = """

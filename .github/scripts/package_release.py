@@ -67,7 +67,7 @@ def main() -> None:
         raise ValueError("Expected exactly one APP_IMAGE default in docker-compose.yaml")
 
     with tarfile.open("multireport-appliance.tar.gz", "w:gz") as archive:
-        for path in ("deploy.sh", "deploy.py", "config/base/base_config.json"):
+        for path in ("deploy.sh", "deploy.py", "APPLIANCE-START-HERE.txt", "config/base/base_config.json"):
             archive.add(path, arcname=path)
         data = compose.encode("utf-8")
         info = tarfile.TarInfo("docker-compose.yaml")

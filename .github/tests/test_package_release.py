@@ -25,7 +25,7 @@ class TestReleasePackaging(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
-        for path in ("deploy.sh", "deploy.py", "docker-compose.yaml", "config/base/base_config.json"):
+        for path in ("deploy.sh", "deploy.py", "docker-compose.yaml", "APPLIANCE-START-HERE.txt", "config/base/base_config.json"):
             target = self.directory / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / path, target)
@@ -61,7 +61,8 @@ class TestReleasePackaging(unittest.TestCase):
             self.assertEqual(archive.read(), b"image-data")
         with tarfile.open(self.directory / "multireport-appliance.tar.gz") as archive:
             self.assertEqual(set(archive.getnames()), {
-                "deploy.sh", "deploy.py", "docker-compose.yaml", "config/base/base_config.json",
+                "deploy.sh", "deploy.py", "docker-compose.yaml", "APPLIANCE-START-HERE.txt",
+                "config/base/base_config.json",
             })
             compose = archive.extractfile("docker-compose.yaml")
             assert compose is not None
