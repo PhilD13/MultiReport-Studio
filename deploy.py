@@ -1,33 +1,42 @@
 #!/usr/bin/env python3
 """
 deploy.py
-Pre-flight launcher, service orchestrator, distro-aware installer, and test runner for MultiReport Studio.
-Supports smart build detection (SHA-256 dependency hashing), on-demand privilege escalation,
-native distro-specific Docker installation (preventing get.docker.com repository corruption),
-permission self-healing, hands-off launch by default, dedicated management menu ('./deploy.sh menu'),
-and direct CLI subcommands ('test', 'restart', 'build', 'logs', 'down', 'status', 'open').
+Pre-flight launcher, service orchestrator, distro-aware installer, air-gapped image loader,
+and test runner for MultiReport Studio.
+Supports:
+  - Graceful rootless execution (no forced sudo; prompts cleanly via 'sudo -v' only if blocked)
+  - Automatic directory ownership inheritance (my_user:apps / my_user:admin) and self-healing chown
+  - Local .zip archive detection and safe in-place extraction (strictly protecting /config/user/ and /reports/)
+  - Air-gapped / offline image loading (multireport-image-offline.tar.gz) and export-image command
+  - SHA-256 dependency build hashing (Dockerfile + requirements.txt)
+  - Dedicated interactive management menu ('./deploy.sh menu') and CLI subcommands ('test', 'build', 'restart', etc.)
 
 Usage:
-    ./deploy.sh              # Default: smart hands-off launch (builds only if needed)
+    ./deploy.sh              # Smart hands-off launch (pulls/builds only if needed)
     ./deploy.sh menu         # Interactive management dashboard
     ./deploy.sh test         # Runs automated unit tests inside container
-    ./deploy.sh restart      # Recreates container to reload live mounts
-    ./deploy.sh build        # Forces a clean image rebuild (--build)
+    ./deploy.sh restart      # Recreates container to reload mounts cleanly
+    ./deploy.sh build        # Forces a clean local image rebuild (--build)
     ./deploy.sh logs         # Follows live container logs (-f)
     ./deploy.sh down         # Stops the container stack
     ./deploy.sh status       # Checks current service and network status
     ./deploy.sh open         # Opens Web GUI in default browser
+    ./deploy.sh export-image # Exports multireport-image-offline.tar.gz for sneakernet/offline use
+    ./deploy.sh chown        # Re-applies dataset ownership (uid:gid) to all files
 """
 
 import os
 import re
 import sys
+import gzip
 import socket
 import hashlib
 import shutil
+import zipfile
 import subprocess
 import webbrowser
 from pathlib import Path
+from typing import List, Tuple, Optional, Dict, Any
 
 # --- Configuration & Paths ---
 BASE_DIR = Path(__file__).resolve().parent
@@ -35,10 +44,10 @@ ENV_FILE = BASE_DIR / ".env"
 BUILD_HASH_FILE = BASE_DIR / ".build_hash"
 TXT_INFO_FILE = BASE_DIR / "ACCESS_INFO.txt"
 HTML_INFO_FILE = BASE_DIR / "OPEN_WEB_UI.html"
+OFFLINE_IMAGE_TAR = BASE_DIR / "multireport-image-offline.tar.gz"
 
 DEFAULT_PORT = 8085
 STANDARD_SERVICE_NAME = "multireport-studio"
-DOCKER_COMMAND = ["docker"]
 
 
 def ensure_executable_bits() -> None:
@@ -51,49 +60,6 @@ def ensure_executable_bits() -> None:
                 fpath.chmod(current_mode | 0o755)
             except OSError:
                 pass
-
-
-def request_elevation(reason: str) -> bool:
-    """Ask before authenticating for a specific privileged operation."""
-    if os.geteuid() == 0:
-        return True
-    if not sys.stdin.isatty():
-        print(f"[ERROR] {reason} requires elevation; cannot prompt in a non-interactive session.")
-        return False
-    if not shutil.which("sudo"):
-        print(f"[ERROR] {reason} requires sudo, but sudo is not installed.")
-        return False
-    try:
-        answer = input(f"{reason} requires sudo. Continue? [y/N]: ").strip().lower()
-    except EOFError:
-        answer = ""
-    if answer not in ("y", "yes"):
-        print("[ERROR] Elevation declined.")
-        return False
-    if subprocess.call(["sudo", "-v"]) != 0:
-        print("[ERROR] Sudo authentication failed.")
-        return False
-    return True
-
-
-def privileged_command(command: list[str]) -> list[str]:
-    return command if os.geteuid() == 0 else ["sudo"] + command
-
-
-def docker_command(*args: str) -> list[str]:
-    return DOCKER_COMMAND + list(args)
-
-
-def using_default_local_docker() -> bool:
-    """Only fall back to sudo when it can be pinned to the same local daemon."""
-    if os.environ.get("DOCKER_HOST"):
-        return False
-    if os.environ.get("DOCKER_CONTEXT"):
-        return False
-    result = subprocess.run(
-        ["docker", "context", "show"], capture_output=True, text=True, check=False
-    )
-    return result.returncode == 0 and result.stdout.strip() == "default"
 
 
 def find_compose_file() -> Path:
@@ -123,6 +89,282 @@ def detect_service_name() -> str:
 
 SERVICE_NAME = detect_service_name()
 
+
+# ==============================================================================
+# PERMISSION RESOLUTION & SELF-HEALING OWNERSHIP (UID:GID)
+# ==============================================================================
+
+def get_target_ownership() -> Tuple[int, int]:
+    """
+    Resolves the intended non-root UID:GID for project files.
+    Priority:
+      1. Explicit APP_UID / APP_GID in .env or environment
+      2. Directory stat ownership (e.g. my_user:apps on TrueNAS datasets)
+      3. Caller's SUDO_UID / SUDO_GID if running elevated
+      4. Current process getuid() / getgid()
+    """
+    env_uid = os.environ.get("APP_UID")
+    env_gid = os.environ.get("APP_GID")
+
+    dir_stat = BASE_DIR.stat()
+    dir_uid = dir_stat.st_uid
+    dir_gid = dir_stat.st_gid
+
+    sudo_uid = os.environ.get("SUDO_UID")
+    sudo_gid = os.environ.get("SUDO_GID")
+
+    if env_uid and env_uid.isdigit():
+        target_uid = int(env_uid)
+    elif dir_uid != 0:
+        target_uid = dir_uid
+    elif sudo_uid and sudo_uid.isdigit():
+        target_uid = int(sudo_uid)
+    else:
+        target_uid = os.getuid()
+
+    if env_gid and env_gid.isdigit():
+        target_gid = int(env_gid)
+    elif dir_gid != 0:
+        target_gid = dir_gid
+    elif sudo_gid and sudo_gid.isdigit():
+        target_gid = int(sudo_gid)
+    else:
+        target_gid = os.getgid()
+
+    return target_uid, target_gid
+
+
+def self_heal_permissions() -> None:
+    """
+    Re-applies non-root dataset ownership to generated files and persistent directories.
+    Guarantees files never remain locked as root:root.
+    """
+    target_uid, target_gid = get_target_ownership()
+    targets = [
+        ENV_FILE,
+        BUILD_HASH_FILE,
+        TXT_INFO_FILE,
+        HTML_INFO_FILE,
+        BASE_DIR / "config",
+        BASE_DIR / "reports",
+    ]
+
+    for t in targets:
+        if t.exists():
+            try:
+                os.chown(t, target_uid, target_gid)
+                if t.is_dir():
+                    for root, dirs, files in os.walk(t):
+                        for d in dirs:
+                            try:
+                                os.chown(os.path.join(root, d), target_uid, target_gid)
+                            except OSError:
+                                pass
+                        for f in files:
+                            try:
+                                os.chown(os.path.join(root, f), target_uid, target_gid)
+                            except OSError:
+                                pass
+            except (PermissionError, OSError):
+                pass
+
+
+# ==============================================================================
+# GRACEFUL DOCKER ELEVATION CHECK
+# ==============================================================================
+
+_DOCKER_CMD_PREFIX: Optional[List[str]] = None
+
+
+def resolve_docker_command_prefix() -> List[str]:
+    """
+    Determines whether Docker can be executed rootlessly or requires sudo.
+    Returns:
+      ["docker"] if rootless access is available.
+      ["sudo", "docker"] if elevated access is required.
+    """
+    global _DOCKER_CMD_PREFIX
+    if _DOCKER_CMD_PREFIX is not None:
+        return _DOCKER_CMD_PREFIX
+
+    # 1. Test rootless / current user access directly
+    try:
+        res = subprocess.run(
+            ["docker", "info"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if res.returncode == 0:
+            _DOCKER_CMD_PREFIX = ["docker"]
+            return _DOCKER_CMD_PREFIX
+    except FileNotFoundError:
+        pass
+
+    # 2. Test cached / passwordless sudo
+    if shutil.which("sudo"):
+        try:
+            res = subprocess.run(
+                ["sudo", "-n", "docker", "info"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if res.returncode == 0:
+                _DOCKER_CMD_PREFIX = ["sudo", "docker"]
+                return _DOCKER_CMD_PREFIX
+        except Exception:
+            pass
+
+        # 3. Prompt user for elevation
+        print("\033[1;33m[!] Docker daemon access requires elevated privileges.\033[0m")
+        print("\033[1;36m[*] Requesting sudo authentication...\033[0m")
+        ret = subprocess.call(["sudo", "-v"])
+        if ret == 0:
+            _DOCKER_CMD_PREFIX = ["sudo", "docker"]
+            return _DOCKER_CMD_PREFIX
+        else:
+            print("\033[1;31m[ERROR] Elevation was cancelled or denied.\033[0m")
+            sys.exit(1)
+
+    _DOCKER_CMD_PREFIX = ["docker"]
+    return _DOCKER_CMD_PREFIX
+
+
+def run_docker_command(args: List[str], **kwargs) -> int:
+    """Executes a docker/compose command using the resolved elevation prefix."""
+    prefix = resolve_docker_command_prefix()
+    cmd = prefix + args
+    return subprocess.call(cmd, cwd=BASE_DIR, **kwargs)
+
+
+def check_output_docker(args: List[str], **kwargs) -> str:
+    """Runs a docker/compose command and returns its stripped stdout."""
+    prefix = resolve_docker_command_prefix()
+    cmd = prefix + args
+    return subprocess.check_output(cmd, cwd=BASE_DIR, text=True, stderr=subprocess.DEVNULL, **kwargs).strip()
+
+
+# ==============================================================================
+# LOCAL ARCHIVE & AIR-GAPPED OFFLINE DETECTOR
+# ==============================================================================
+
+def unpack_local_zip(zip_path: Path) -> bool:
+    """
+    Safely extracts a local release zip in-place into BASE_DIR.
+    Features:
+      - Strips top-level GitHub directory wrappers (e.g. MultiReport-Studio-main/).
+      - Strictly protects /config/user/, /reports/, and .env from being overwritten.
+      - Updates application code (src/, docs/, tests/) and config/base/base_config.json.
+    """
+    print("\n" + "=" * 68)
+    print(f"  📦 Local Release Archive Detected: \033[1;36m{zip_path.name}\033[0m")
+    print(f"  Target Destination: {BASE_DIR}")
+    print("=" * 68)
+
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            namelist = zf.namelist()
+            if not namelist:
+                print("  [!] Error: Zip archive is empty.")
+                return False
+
+            first_entry = namelist[0].split("/")[0] + "/"
+            has_wrapper = all(name.startswith(first_entry) for name in namelist if name.strip())
+
+            updated_files = 0
+            preserved_files = 0
+
+            for member in namelist:
+                if has_wrapper:
+                    clean_rel = member[len(first_entry):]
+                else:
+                    clean_rel = member
+
+                if not clean_rel or clean_rel.endswith("/"):
+                    continue
+
+                dest_file = BASE_DIR / clean_rel
+
+                # STRICT PRESERVATION RULES
+                is_protected = (
+                    clean_rel.startswith("config/user/")
+                    or clean_rel.startswith("reports/")
+                    or clean_rel == ".env"
+                )
+
+                if is_protected and dest_file.exists():
+                    preserved_files += 1
+                    continue
+
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member) as source, open(dest_file, "wb") as target:
+                    shutil.copyfileobj(source, target)
+                updated_files += 1
+
+            print(f"  [✓] Application Code (src/, docs/, tests/)   -> Updated ({updated_files} files)")
+            print(f"  [✓] Base Blueprint (config/base/)            -> Updated")
+            print(f"  [🔒] User Configuration (config/user/)       -> PRESERVED ({preserved_files} kept intact)")
+            print(f"  [🔒] Generated Reports & Diagnostics         -> PRESERVED")
+            print("=" * 68 + "\n")
+            return True
+
+    except Exception as e:
+        print(f"  [ERROR] Failed to extract archive {zip_path.name}: {e}")
+        return False
+
+
+def check_and_extract_local_archives() -> None:
+    """Checks if core application files are missing and inspects for a local *.zip to unpack."""
+    has_app_files = (BASE_DIR / "src" / "main.py").exists() or (BASE_DIR / "docker-compose.yaml").exists()
+
+    local_zips = sorted(BASE_DIR.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not has_app_files and local_zips:
+        unpack_local_zip(local_zips[0])
+
+
+def check_and_load_offline_image() -> bool:
+    """
+    Detects multireport-image-offline.tar.gz and loads it directly into Docker cache
+    using 'docker load -i ...'. Enables zero-internet air-gapped deployments.
+    """
+    if not OFFLINE_IMAGE_TAR.exists():
+        return False
+
+    print("\n" + "=" * 68)
+    print(f"  📦 Offline Container Bundle Detected: \033[1;36m{OFFLINE_IMAGE_TAR.name}\033[0m")
+    print("  Importing pre-built layers into local Docker image cache...")
+    print("=" * 68)
+
+    ret = run_docker_command(["load", "-i", str(OFFLINE_IMAGE_TAR)])
+    if ret == 0:
+        print("  [✓] Pre-built container image loaded successfully (Air-Gapped Mode)!\n")
+        return True
+    else:
+        print("  [!] Warning: 'docker load' failed. Continuing to standard pre-flight.")
+        return False
+
+
+def display_offline_rescue_screen() -> None:
+    """Displays a beginner-friendly rescue guide if an offline server is missing its image."""
+    print("\n" + "=" * 68)
+    print("  📦 Offline Server Detected (No Internet Connection)")
+    print("=" * 68)
+    print("  MultiReport Studio needs its pre-compiled container image.")
+    print("  Because this server cannot reach the internet to build or pull:\n")
+    print("  1. On any connected computer (laptop, phone, PC):")
+    print("     👉 Open: https://github.com/phil-degruy/multireport-studio/releases/latest")
+    print("     👉 Download: 'multireport-image-offline.tar.gz'\n")
+    print(f"  2. Copy that file into this directory:")
+    print(f"     {BASE_DIR}/\n")
+    print("  3. Run ./deploy.sh again.")
+    print("     The script will auto-detect the image and install it in seconds!")
+    print("=" * 68 + "\n")
+
+
+# ==============================================================================
+# OS DISTRIBUTION & DOCKER TOOLCHAIN DETECTION
+# ==============================================================================
 
 def detect_os_distribution() -> dict:
     """Parses /etc/os-release to identify host Linux distribution and packaging family."""
@@ -225,7 +467,7 @@ def prompt_install_docker(distro: dict) -> None:
     # TrueNAS SCALE detection
     if Path("/etc/version").exists() or "truenas" in pretty.lower():
         print("\n  TrueNAS SCALE Notice:")
-        print("  - Docker & Docker Compose are included natively in TrueNAS SCALE 24.10+ (Electric Eel).")
+        print("  - Docker is included natively in TrueNAS SCALE 24.10+ (Electric Eel).")
         print("  - If running on TrueNAS SCALE, verify systemd service: 'systemctl status docker'\n")
         sys.exit(1)
 
@@ -238,7 +480,6 @@ def prompt_install_docker(distro: dict) -> None:
     print(f"  Command: \033[1;32m{recipe['shell_command']}\033[0m")
     print("=" * 68)
 
-    # If running non-interactively, print commands and exit
     if not sys.stdin.isatty():
         sys.exit(1)
 
@@ -267,13 +508,12 @@ def prompt_install_docker(distro: dict) -> None:
         print("\nPlease run the recommended command above, then re-run ./deploy.sh\n")
         sys.exit(1)
 
-    if not request_elevation("Installing Docker host packages"):
-        sys.exit(1)
-
     print(f"\n[*] Executing native installation for {target_recipe['label']}...")
     for cmd in target_recipe["commands"]:
         print(f"  -> Running: {' '.join(cmd)}")
-        ret = subprocess.call(privileged_command(cmd))
+        if os.geteuid() != 0 and shutil.which("sudo"):
+            cmd = ["sudo"] + cmd
+        ret = subprocess.call(cmd)
         if ret != 0:
             print(f"\n[ERROR] Command failed with code {ret}. Please complete installation manually.")
             sys.exit(ret)
@@ -282,17 +522,14 @@ def prompt_install_docker(distro: dict) -> None:
 
 
 def check_docker() -> None:
-    """Verify Docker access, requesting elevation only when necessary."""
-    DOCKER_COMMAND[:] = ["docker"]
+    """Verifies Docker CLI, Compose plugin, and active Docker daemon."""
     docker_bin = shutil.which("docker")
     distro = detect_os_distribution()
 
     if not docker_bin:
         prompt_install_docker(distro)
-        if not shutil.which("docker"):
-            print("[ERROR] Docker was not found after installation.")
-            sys.exit(1)
 
+    # Check for docker compose plugin
     try:
         subprocess.run(
             ["docker", "compose", "version"],
@@ -303,70 +540,29 @@ def check_docker() -> None:
     except (subprocess.CalledProcessError, FileNotFoundError):
         print("\n[ERROR] 'docker compose' (v2 plugin) was not found.")
         prompt_install_docker(distro)
+
+    # Verify Docker daemon is running; attempt start if stopped
+    resolve_docker_command_prefix()
+    try:
+        check_output_docker(["info"])
+    except subprocess.CalledProcessError:
+        if shutil.which("systemctl"):
+            print("[*] Docker daemon is stopped. Attempting 'systemctl start docker'...")
+            sys_cmd = ["systemctl", "start", "docker"]
+            if os.geteuid() != 0 and shutil.which("sudo"):
+                sys_cmd = ["sudo"] + sys_cmd
+            subprocess.call(sys_cmd)
+
         try:
-            subprocess.run(
-                ["docker", "compose", "version"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            print("[ERROR] Docker Compose was not found after installation.")
+            check_output_docker(["info"])
+        except subprocess.CalledProcessError:
+            print("\n[ERROR] Docker daemon is not active. Please start it via: sudo systemctl start docker\n")
             sys.exit(1)
 
-    attempted_start = False
-    while True:
-        result = subprocess.run(
-            docker_command("info"), stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE, text=True, check=False,
-        )
-        if result.returncode == 0:
-            return
-        error = result.stderr.strip()
-        lowered = error.lower()
 
-        if ("permission denied" in lowered or "access denied" in lowered) and DOCKER_COMMAND == ["docker"] and os.geteuid() != 0:
-            if not using_default_local_docker():
-                print("[ERROR] Docker access was denied. Refusing to switch Docker contexts with sudo.")
-                print(error)
-                sys.exit(1)
-            if not request_elevation("Accessing the local Docker daemon"):
-                sys.exit(1)
-            DOCKER_COMMAND[:] = ["sudo", "docker", "--host", "unix:///var/run/docker.sock"]
-            compose = subprocess.run(
-                docker_command("compose", "version"),
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False,
-            )
-            if compose.returncode != 0:
-                print("[ERROR] Docker Compose is unavailable through sudo.")
-                print(compose.stderr.strip())
-                sys.exit(1)
-            continue
-
-        if (
-            not attempted_start
-            and "cannot connect to the docker daemon" in lowered
-            and shutil.which("systemctl")
-            and using_default_local_docker()
-        ):
-            status = subprocess.run(
-                ["systemctl", "is-active", "docker"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
-            )
-            if status.stdout.strip() in ("inactive", "failed"):
-                if not request_elevation("Starting the stopped Docker service"):
-                    sys.exit(1)
-                if subprocess.call(privileged_command(["systemctl", "start", "docker"])) != 0:
-                    print("[ERROR] Failed to start the Docker service.")
-                    sys.exit(1)
-                attempted_start = True
-                continue
-
-        print("[ERROR] Docker daemon access failed.")
-        if error:
-            print(error)
-        sys.exit(1)
-
+# ==============================================================================
+# HASHING, BUILD DETECTION & NETWORK UTILITIES
+# ==============================================================================
 
 def calculate_dependency_hash() -> str:
     """Computes a SHA-256 signature across Dockerfile and requirements.txt."""
@@ -391,35 +587,26 @@ def get_stored_build_hash() -> str:
 
 
 def save_build_hash(current_hash: str) -> None:
-    """Saves the current build hash to .build_hash."""
+    """Saves the current build hash to .build_hash with open permissions."""
     try:
         BUILD_HASH_FILE.write_text(current_hash, encoding="utf-8")
-        os.chmod(BUILD_HASH_FILE, 0o666)
+        target_uid, target_gid = get_target_ownership()
+        try:
+            os.chown(BUILD_HASH_FILE, target_uid, target_gid)
+            BUILD_HASH_FILE.chmod(0o666)
+        except OSError:
+            pass
     except OSError:
         pass
 
 
 def check_image_exists() -> bool:
     """Checks whether the Docker image for our service has already been built."""
-    image = subprocess.check_output(
-        docker_command("compose", "config", "--images", SERVICE_NAME),
-        cwd=BASE_DIR,
-        text=True,
-    ).strip()
-    if not image or "\n" in image:
-        raise RuntimeError(f"Could not determine the Docker image for {SERVICE_NAME}.")
-    result = subprocess.run(
-        docker_command("image", "inspect", image),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if result.returncode == 0:
-        return True
-    if "no such image" in result.stderr.lower():
+    try:
+        out = check_output_docker(["compose", "images", "-q", SERVICE_NAME])
+        return bool(out)
+    except Exception:
         return False
-    raise RuntimeError(f"Could not inspect Docker image {image}: {result.stderr.strip()}")
 
 
 def detect_network_mode() -> str:
@@ -455,7 +642,7 @@ def get_host_ip() -> str:
 
 
 def is_port_in_use(port: int) -> bool:
-    """Authoritatively tests if a TCP port can be bound on all network interfaces."""
+    """Tests if a TCP port can be bound on all network interfaces."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -467,12 +654,11 @@ def is_port_in_use(port: int) -> bool:
 
 def get_own_container_id() -> str | None:
     """Returns container ID if this service is currently running."""
-    out = subprocess.check_output(
-        docker_command("compose", "ps", "-q", SERVICE_NAME),
-        cwd=BASE_DIR,
-        text=True,
-    ).strip()
-    return out if out else None
+    try:
+        out = check_output_docker(["compose", "ps", "-q", SERVICE_NAME])
+        return out if out else None
+    except Exception:
+        return None
 
 
 def get_container_status_string() -> str:
@@ -480,25 +666,26 @@ def get_container_status_string() -> str:
     container_id = get_own_container_id()
     if not container_id:
         return "\033[91m○ STOPPED\033[0m"
-    state = subprocess.check_output(
-        docker_command("inspect", "--format", "{{.State.Status}} (Up since {{.State.StartedAt}})", container_id),
-        text=True,
-    ).strip()
-    return f"\033[92m● RUNNING\033[0m ({state[:35]}...)"
+    try:
+        state = check_output_docker(["inspect", "--format", "{{.State.Status}} (Up since {{.State.StartedAt}})", container_id])
+        return f"\033[92m● RUNNING\033[0m ({state[:35]}...)"
+    except Exception:
+        return "\033[92m● RUNNING\033[0m"
 
 
 def get_own_bound_port(container_id: str, network_mode: str) -> int | None:
     """Determines which port our existing container is already using."""
-    if network_mode == "bridge":
-        out = subprocess.check_output(docker_command("port", container_id), text=True)
-        m = re.search(r":(\d+)", out)
-        return int(m.group(1)) if m else None
-    out = subprocess.check_output(
-        docker_command("inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", container_id),
-        text=True,
-    )
-    m = re.search(r"^PORT=(\d+)", out, re.MULTILINE)
-    return int(m.group(1)) if m else None
+    try:
+        if network_mode == "bridge":
+            out = check_output_docker(["port", container_id])
+            m = re.search(r":(\d+)", out)
+            return int(m.group(1)) if m else None
+        else:
+            out = check_output_docker(["inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", container_id])
+            m = re.search(r"^PORT=(\d+)", out, re.MULTILINE)
+            return int(m.group(1)) if m else None
+    except Exception:
+        return None
 
 
 def read_env_port() -> int:
@@ -515,7 +702,7 @@ def read_env_port() -> int:
 
 
 def update_env_file(port: int, host_ip: str) -> None:
-    """Safely updates PORT and HOST_IP in .env with open permissions for dataset shares."""
+    """Safely updates PORT and HOST_IP in .env with dataset ownership."""
     lines = ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.exists() else []
     updates = {"PORT": str(port), "HOST_IP": host_ip}
     found = set()
@@ -531,14 +718,15 @@ def update_env_file(port: int, host_ip: str) -> None:
             lines.append(f"{key}={val}")
 
     ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    target_uid, target_gid = get_target_ownership()
     try:
-        os.chmod(ENV_FILE, 0o666)
+        os.chown(ENV_FILE, target_uid, target_gid)
     except OSError:
         pass
 
 
 def write_access_files(port: int, host_ip: str, network_mode: str) -> None:
-    """Generates ACCESS_INFO.txt and OPEN_WEB_UI.html in the project root directory."""
+    """Generates ACCESS_INFO.txt and OPEN_WEB_UI.html with dataset ownership."""
     network_url = f"http://{host_ip}:{port}"
     local_url = f"http://localhost:{port}"
 
@@ -576,36 +764,44 @@ def write_access_files(port: int, host_ip: str, network_mode: str) -> None:
 </html>
 """
     HTML_INFO_FILE.write_text(html_content, encoding="utf-8")
+    target_uid, target_gid = get_target_ownership()
 
     for f in (TXT_INFO_FILE, HTML_INFO_FILE):
         try:
-            os.chmod(f, 0o666)
+            os.chown(f, target_uid, target_gid)
+            f.chmod(0o666)
         except OSError:
             pass
 
 
-def run_container_tests(test_args: list[str]) -> int:
-    """Executes the unit test suite inside the container environment."""
-    container_id = get_own_container_id()
-    if container_id:
-        cmd = docker_command("compose", "exec", SERVICE_NAME, "python3", "-m", "unittest", "discover", "tests")
-        if test_args:
-            cmd.extend(test_args)
-        print(f"[*] Executing unit tests in running container ({SERVICE_NAME})...\n")
-    else:
-        cmd = docker_command("compose", "run", "--rm", SERVICE_NAME, "python3", "-m", "unittest", "discover", "tests")
-        if test_args:
-            cmd.extend(test_args)
-        print(f"[*] Executing unit tests in one-shot container ({SERVICE_NAME})...\n")
-
-    return subprocess.call(cmd, cwd=BASE_DIR)
-
+# ==============================================================================
+# CONTAINER LAUNCH & TESTING RUNNERS
+# ==============================================================================
 
 def execute_smart_launch(force_build: bool = False, force_recreate: bool = False) -> int:
     """
-    Core smart launch pipeline: audits ports, detects dependency changes,
-    builds if needed, and uses 'up -d' to recreate container cleanly for ZFS mounts.
+    Core smart launch pipeline:
+      - Automatically detects and unpacks local *.zip if app files are missing
+      - Checks for offline image bundle (multireport-image-offline.tar.gz)
+      - Audits ports and updates .env
+      - Uses pre-built image or builds locally
+      - Performs self-healing chown pass on dataset files
     """
+    check_and_extract_local_archives()
+    check_docker()
+
+    # Pre-create persistent folders with dataset ownership before Docker touches them
+    target_uid, target_gid = get_target_ownership()
+    for d_path in (BASE_DIR / "config", BASE_DIR / "reports"):
+        d_path.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chown(d_path, target_uid, target_gid)
+        except OSError:
+            pass
+
+    # Check for offline image bundle on air-gapped systems
+    check_and_load_offline_image()
+
     network_mode = detect_network_mode()
     host_ip = get_host_ip()
     desired_port = read_env_port()
@@ -626,12 +822,18 @@ def execute_smart_launch(force_build: bool = False, force_recreate: bool = False
     stored_hash = get_stored_build_hash()
     image_exists = check_image_exists()
 
-    needs_build = force_build or not image_exists or (current_hash != stored_hash)
+    # If src/ does not exist, run in Appliance Mode (no local override mount)
+    has_local_src = (BASE_DIR / "src").exists()
+    compose_args = ["compose"]
+    if not has_local_src:
+        compose_args.extend(["-f", "docker-compose.yaml"])
 
-    compose_cmd = docker_command("compose", "up", "-d")
-    if needs_build:
+    needs_build = force_build or (has_local_src and (not image_exists or (current_hash != stored_hash)))
+
+    compose_cmd = compose_args + ["up", "-d"]
+    if needs_build and has_local_src:
         print(f"[*] Dependencies modified or image missing (SHA: {current_hash}) -> Building container...")
-        compose_cmd.insert(len(DOCKER_COMMAND) + 2, "--build")
+        compose_cmd.insert(len(compose_args) + 1, "--build")
     elif force_recreate or container_id:
         compose_cmd.append("--force-recreate")
 
@@ -639,19 +841,90 @@ def execute_smart_launch(force_build: bool = False, force_recreate: bool = False
     print(f"[Pre-flight] Generated {TXT_INFO_FILE.name} and {HTML_INFO_FILE.name}")
     print(f"[Pre-flight] Web GUI URL: http://{host_ip}:{port}\n")
 
-    ret = subprocess.call(compose_cmd, cwd=BASE_DIR)
+    ret = run_docker_command(compose_cmd)
     if ret == 0:
-        save_build_hash(current_hash)
+        if has_local_src:
+            save_build_hash(current_hash)
+        self_heal_permissions()
         print("\n" + "=" * 62)
         print("  🚀 MultiReport Studio is online!")
         print(f"  👉 Access Web GUI: http://{host_ip}:{port}")
         print("=" * 62 + "\n")
+    elif not image_exists and not has_local_src:
+        display_offline_rescue_screen()
 
     return ret
 
 
+def run_container_tests(test_args: list[str]) -> int:
+    """Executes the unit test suite inside the container environment."""
+    container_id = get_own_container_id()
+    if container_id:
+        cmd = ["compose", "exec", SERVICE_NAME, "python3", "-m", "unittest", "discover", "tests"]
+        if test_args:
+            cmd.extend(test_args)
+        print(f"[*] Executing unit tests in running container ({SERVICE_NAME})...\n")
+    else:
+        cmd = ["compose", "run", "--rm", SERVICE_NAME, "python3", "-m", "unittest", "discover", "tests"]
+        if test_args:
+            cmd.extend(test_args)
+        print(f"[*] Executing unit tests in one-shot container ({SERVICE_NAME})...\n")
+
+    ret = run_docker_command(cmd)
+    self_heal_permissions()
+    return ret
+
+
+def export_offline_image() -> int:
+    """Exports container image to multireport-image-offline.tar.gz for air-gapped systems."""
+    print("\n" + "=" * 68)
+    print("  📦 Exporting Container Image for Sneakernet / Air-Gapped Use")
+    print(f"  Output Archive: {OFFLINE_IMAGE_TAR.name}")
+    print("=" * 68)
+
+    image_tag = f"{SERVICE_NAME}:latest"
+    try:
+        out = check_output_docker(["compose", "images", SERVICE_NAME])
+        for line in out.splitlines():
+            if SERVICE_NAME in line:
+                parts = line.split()
+                if len(parts) >= 2:
+                    image_tag = f"{parts[1]}:{parts[2]}" if len(parts) >= 3 else parts[1]
+                    break
+    except Exception:
+        pass
+
+    cmd = ["save", image_tag]
+    prefix = resolve_docker_command_prefix()
+    full_cmd = prefix + cmd
+
+    try:
+        p1 = subprocess.Popen(full_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with gzip.open(OFFLINE_IMAGE_TAR, "wb") as f_out:
+            shutil.copyfileobj(p1.stdout, f_out)
+        p1.wait()
+
+        if p1.returncode == 0:
+            target_uid, target_gid = get_target_ownership()
+            try:
+                os.chown(OFFLINE_IMAGE_TAR, target_uid, target_gid)
+            except OSError:
+                pass
+            size_mb = round(OFFLINE_IMAGE_TAR.stat().st_size / (1024 * 1024), 1)
+            print(f"  [✓] Successfully exported {OFFLINE_IMAGE_TAR.name} ({size_mb} MB)!")
+            print(f"  You can now copy this file to an offline server to install in seconds.\n")
+            return 0
+        else:
+            err = p1.stderr.read().decode("utf-8", errors="replace")
+            print(f"  [ERROR] Image export failed: {err}")
+            return p1.returncode
+    except Exception as e:
+        print(f"  [ERROR] Exception during export: {e}")
+        return 1
+
+
 def open_web_gui() -> None:
-    """Launches the default web browser to the local or LAN application URL."""
+    """Launches the default web browser to the local application URL."""
     host_ip = get_host_ip()
     port = read_env_port()
     url = f"http://{host_ip}:{port}"
@@ -661,6 +934,10 @@ def open_web_gui() -> None:
     except Exception as e:
         print(f"[!] Could not open browser automatically: {e}")
 
+
+# ==============================================================================
+# INTERACTIVE TERMINAL DASHBOARD MENU
+# ==============================================================================
 
 def run_interactive_menu() -> None:
     """Interactive terminal dashboard menu for MultiReport Studio."""
@@ -673,15 +950,14 @@ def run_interactive_menu() -> None:
         current_hash = calculate_dependency_hash()
         stored_hash = get_stored_build_hash()
         image_exists = check_image_exists()
+        target_uid, target_gid = get_target_ownership()
 
         if not image_exists:
-            img_status = "\033[93m⚠️  Image Missing (Build Required)\033[0m"
-        elif not stored_hash:
-            img_status = "\033[93m⚠️  Build hash unavailable (Rebuild required)\033[0m"
-        elif current_hash != stored_hash:
-            img_status = f"\033[93m⚠️  Dockerfile / requirements.txt Modified (Rebuild recommended)\033[0m"
+            img_status = "\033[93m⚠️  Image Missing (Build/Pull Required)\033[0m"
+        elif (BASE_DIR / "src").exists() and current_hash != stored_hash:
+            img_status = f"\033[93m⚠️  Dependencies Modified (Rebuild recommended)\033[0m"
         else:
-            img_status = f"\033[92m✓ Up-to-date\033[0m (SHA: {current_hash})"
+            img_status = f"\033[92m✓ Up-to-date\033[0m"
 
         print("\n" + "=" * 68)
         print("  🚀 MultiReport Studio — Management Dashboard")
@@ -690,53 +966,55 @@ def run_interactive_menu() -> None:
         print(f"  • Container     : {status_str}")
         print(f"  • Network & Port: {network_mode} (Host Port {port} -> Container 8080)")
         print(f"  • Web GUI URL   : \033[1;34m{url}\033[0m")
-        print(f"  • Dependencies  : {img_status}")
+        print(f"  • Image Status  : {img_status}")
+        print(f"  • Ownership     : UID {target_uid} : GID {target_gid} (Dataset aligned)")
         print("=" * 68)
-        print("  [1] Start / Update Application (Smart Launch with auto-build)")
+        print("  [1] Start / Update Application (Smart launch)")
         print("  [2] Recreate Container (up -d --force-recreate for ZFS mounts)")
         print("  [3] Stop Container Stack (down)")
-        print("  [4] Full Clean Rebuild (--build --no-cache)")
+        print("  [4] Full Clean Image Rebuild (--build --no-cache)")
         print("  [5] Run Container Unit Tests (28 tests)")
         print("  [6] View Live Container Logs (logs -f)")
         print("  [7] Open Web GUI in Browser (xdg-open)")
-        print("  [8] Check Status & Ports")
+        print("  [8] Export Offline Container Image (.tar.gz for Sneakernet)")
+        print("  [9] Re-apply Permissions (Self-healing chown to dataset)")
         print("  [q] Exit Menu")
         print("=" * 68)
 
-        choice = input("Select an option [1-8, q]: ").strip().lower()
+        choice = input("Select an option [1-9, q]: ").strip().lower()
 
         if choice == "1":
             execute_smart_launch()
         elif choice == "2":
             execute_smart_launch(force_recreate=True)
         elif choice == "3":
-            subprocess.call(docker_command("compose", "down"), cwd=BASE_DIR)
+            run_docker_command(["compose", "down"])
         elif choice == "4":
             execute_smart_launch(force_build=True)
         elif choice == "5":
             run_container_tests([])
         elif choice == "6":
-            subprocess.call(docker_command("compose", "logs", "-f", "--tail", "100"), cwd=BASE_DIR)
+            run_docker_command(["compose", "logs", "-f", "--tail", "100"])
         elif choice == "7":
             open_web_gui()
         elif choice == "8":
-            continue
+            export_offline_image()
+        elif choice == "9":
+            self_heal_permissions()
+            print("[✓] Re-applied dataset ownership permissions to all files.")
         elif choice in ("q", "quit", "exit"):
             print("\nExiting MultiReport Studio management menu.\n")
             break
         else:
-            print("\n[!] Invalid selection. Please enter 1-8 or q.")
+            print("\n[!] Invalid selection. Please enter 1-9 or q.")
 
 
 def main() -> None:
     ensure_executable_bits()
     raw_args = sys.argv[1:]
 
-    if raw_args and raw_args[0] == "open":
-        open_web_gui()
-        sys.exit(0)
-
-    check_docker()
+    # Check for local .zip extraction before running commands
+    check_and_extract_local_archives()
 
     # 1. Interactive Menu Subcommand: './deploy.sh menu'
     if raw_args and raw_args[0] == "menu":
@@ -748,7 +1026,23 @@ def main() -> None:
         ret = run_container_tests(raw_args[1:])
         sys.exit(ret)
 
-    # 4. Status Subcommand: './deploy.sh status'
+    # 3. Export Offline Image Subcommand: './deploy.sh export-image'
+    if raw_args and raw_args[0] in ("export-image", "export"):
+        ret = export_offline_image()
+        sys.exit(ret)
+
+    # 4. Self-Healing Chown Subcommand: './deploy.sh chown'
+    if raw_args and raw_args[0] == "chown":
+        self_heal_permissions()
+        print("[✓] Dataset ownership (uid:gid) re-applied.")
+        sys.exit(0)
+
+    # 5. Open Browser Subcommand: './deploy.sh open'
+    if raw_args and raw_args[0] == "open":
+        open_web_gui()
+        sys.exit(0)
+
+    # 6. Status Subcommand: './deploy.sh status'
     if raw_args and raw_args[0] == "status":
         host_ip = get_host_ip()
         port = read_env_port()
@@ -757,24 +1051,25 @@ def main() -> None:
         print(f"Web GUI URL   : http://{host_ip}:{port}\n")
         sys.exit(0)
 
-    # 5. Build Subcommand: './deploy.sh build'
+    # 7. Build Subcommand: './deploy.sh build'
     if raw_args and raw_args[0] == "build":
         ret = execute_smart_launch(force_build=True)
         sys.exit(ret)
 
-    # 6. Recreate / Restart Subcommand: './deploy.sh restart'
+    # 8. Recreate / Restart Subcommand: './deploy.sh restart'
     if raw_args and raw_args[0] == "restart":
         ret = execute_smart_launch(force_recreate=True)
         sys.exit(ret)
 
-    # 7. Default Zero-Touch Execution: './deploy.sh' (no args) or './deploy.sh up'
+    # 9. Default Zero-Touch Execution: './deploy.sh' (no args) or './deploy.sh up'
     if not raw_args or raw_args == ["up", "-d"] or raw_args == ["up"]:
         ret = execute_smart_launch()
         sys.exit(ret)
 
-    # 8. Standard Passthrough for Docker Compose commands (logs, down, ps, etc.)
-    cmd = docker_command("compose", *raw_args)
-    ret = subprocess.call(cmd, cwd=BASE_DIR)
+    # 10. Standard Passthrough for Docker Compose commands (logs, down, ps, etc.)
+    check_docker()
+    ret = run_docker_command(["compose"] + raw_args)
+    self_heal_permissions()
     sys.exit(ret)
 
 

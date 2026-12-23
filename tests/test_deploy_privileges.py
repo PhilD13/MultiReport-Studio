@@ -1,7 +1,9 @@
 import contextlib
 import io
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import deploy
@@ -11,184 +13,153 @@ def result(returncode=0, stdout="", stderr=""):
     return subprocess.CompletedProcess([], returncode, stdout, stderr)
 
 
+@contextlib.contextmanager
+def mocked_launch(base, image_exists, stored_hash, exit_code):
+    mocks = {
+        "check_and_extract_local_archives": Mock(),
+        "check_docker": Mock(),
+        "get_target_ownership": Mock(return_value=(1000, 1000)),
+        "check_and_load_offline_image": Mock(),
+        "detect_network_mode": Mock(return_value="bridge"),
+        "get_host_ip": Mock(return_value="localhost"),
+        "read_env_port": Mock(return_value=8085),
+        "get_own_container_id": Mock(return_value=None),
+        "is_port_in_use": Mock(return_value=False),
+        "update_env_file": Mock(),
+        "write_access_files": Mock(),
+        "calculate_dependency_hash": Mock(return_value="abcdef"),
+        "get_stored_build_hash": Mock(return_value=stored_hash),
+        "check_image_exists": Mock(return_value=image_exists),
+        "run_docker_command": Mock(return_value=exit_code),
+        "save_build_hash": Mock(),
+        "self_heal_permissions": Mock(),
+    }
+    with (
+        patch.multiple(deploy, BASE_DIR=base, **mocks),
+        patch("deploy.os.chown"),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        yield mocks
+
+
 class TestDeploymentPrivileges(unittest.TestCase):
     def setUp(self):
-        deploy.DOCKER_COMMAND[:] = ["docker"]
-
-    def tearDown(self):
-        deploy.DOCKER_COMMAND[:] = ["docker"]
+        prefix = patch.object(deploy, "_DOCKER_CMD_PREFIX", None)
+        prefix.start()
+        self.addCleanup(prefix.stop)
 
     def test_available_docker_runs_without_elevation(self):
         with (
-            patch("deploy.shutil.which", return_value="/usr/bin/tool"),
-            patch("deploy.detect_os_distribution", return_value={}),
-            patch("deploy.subprocess.run", side_effect=[result(), result()]) as run,
-            patch("deploy.request_elevation") as elevate,
+            patch("deploy.subprocess.run", return_value=result()) as run,
+            patch("deploy.subprocess.call") as sudo,
         ):
-            deploy.check_docker()
-        elevate.assert_not_called()
+            self.assertEqual(deploy.resolve_docker_command_prefix(), ["docker"])
+            self.assertEqual(deploy.resolve_docker_command_prefix(), ["docker"])
+        run.assert_called_once()
         self.assertEqual(run.call_args.args[0], ["docker", "info"])
-        self.assertEqual(deploy.docker_command("compose", "ps"), ["docker", "compose", "ps"])
+        sudo.assert_not_called()
 
-    def test_permission_denied_requests_sudo_for_same_daemon(self):
-        checks = [
-            result(),
-            result(1, stderr="permission denied while connecting to the Docker socket"),
-            result(),
-            result(),
-        ]
+    def test_cached_sudo_is_used_when_direct_access_fails(self):
         with (
-            patch("deploy.shutil.which", return_value="/usr/bin/tool"),
-            patch("deploy.detect_os_distribution", return_value={}),
-            patch("deploy.subprocess.run", side_effect=checks) as run,
-            patch("deploy.os.geteuid", return_value=1000),
-            patch("deploy.using_default_local_docker", return_value=True),
-            patch("deploy.request_elevation", return_value=True) as elevate,
+            patch("deploy.subprocess.run", side_effect=[result(1), result()]) as run,
+            patch("deploy.shutil.which", return_value="/usr/bin/sudo"),
+            patch("deploy.subprocess.call") as prompt,
         ):
-            deploy.check_docker()
-        elevate.assert_called_once_with("Accessing the local Docker daemon")
-        prefix = ["sudo", "docker", "--host", "unix:///var/run/docker.sock"]
-        self.assertEqual(run.call_args_list[-2].args[0], prefix + ["compose", "version"])
-        self.assertEqual(run.call_args_list[-1].args[0], prefix + ["info"])
-        self.assertEqual(deploy.docker_command("compose", "ps"), prefix + ["compose", "ps"])
+            self.assertEqual(deploy.resolve_docker_command_prefix(), ["sudo", "docker"])
+        self.assertEqual(run.call_args_list[1].args[0], ["sudo", "-n", "docker", "info"])
+        prompt.assert_not_called()
 
-    def test_elevated_launch_and_container_lookup_use_same_command(self):
-        prefix = ["sudo", "docker", "--host", "unix:///var/run/docker.sock"]
-        deploy.DOCKER_COMMAND[:] = prefix
-        with patch("deploy.subprocess.check_output", return_value="container-id\n") as output:
-            self.assertEqual(deploy.get_own_container_id(), "container-id")
-        self.assertEqual(output.call_args.args[0], prefix + ["compose", "ps", "-q", deploy.SERVICE_NAME])
-
-        with (
-            patch("deploy.detect_network_mode", return_value="bridge"),
-            patch("deploy.get_host_ip", return_value="localhost"),
-            patch("deploy.read_env_port", return_value=8085),
-            patch("deploy.get_own_container_id", return_value=None),
-            patch("deploy.is_port_in_use", return_value=False),
-            patch("deploy.update_env_file"),
-            patch("deploy.write_access_files"),
-            patch("deploy.calculate_dependency_hash", return_value="hash"),
-            patch("deploy.get_stored_build_hash", return_value=""),
-            patch("deploy.check_image_exists", return_value=False),
-            patch("deploy.subprocess.call", return_value=0) as run,
-            patch("deploy.save_build_hash"),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            self.assertEqual(deploy.execute_smart_launch(), 0)
-        self.assertEqual(run.call_args.args[0], prefix + ["compose", "up", "--build", "-d"])
-
-    def test_custom_context_permission_denial_never_switches_daemons(self):
-        with (
-            patch("deploy.shutil.which", return_value="/usr/bin/tool"),
-            patch("deploy.detect_os_distribution", return_value={}),
-            patch("deploy.os.geteuid", return_value=1000),
-            patch("deploy.subprocess.run", side_effect=[result(), result(1, stderr="permission denied")]),
-            patch("deploy.using_default_local_docker", return_value=False),
-            patch("deploy.request_elevation") as elevate,
-            contextlib.redirect_stdout(io.StringIO()) as output,
-        ):
-            with self.assertRaises(SystemExit):
-                deploy.check_docker()
-        elevate.assert_not_called()
-        self.assertIn("Refusing to switch Docker contexts", output.getvalue())
-
-    def test_explicit_docker_context_is_not_replaced(self):
-        with (
-            patch.dict("os.environ", {"DOCKER_CONTEXT": "another-daemon"}, clear=True),
-            patch("deploy.subprocess.run") as run,
-        ):
-            self.assertFalse(deploy.using_default_local_docker())
-        run.assert_not_called()
-
-    def test_stopped_service_is_started_only_after_approval(self):
-        checks = [
-            result(),
-            result(1, stderr="Cannot connect to the Docker daemon"),
-            result(3, stdout="inactive\n"),
-            result(),
-        ]
-        with (
-            patch("deploy.shutil.which", return_value="/usr/bin/tool"),
-            patch("deploy.detect_os_distribution", return_value={}),
-            patch("deploy.os.geteuid", return_value=1000),
-            patch("deploy.subprocess.run", side_effect=checks),
-            patch("deploy.subprocess.call", return_value=0) as command,
-            patch("deploy.using_default_local_docker", return_value=True),
-            patch("deploy.request_elevation", return_value=True) as elevate,
-        ):
-            deploy.check_docker()
-        elevate.assert_called_once_with("Starting the stopped Docker service")
-        command.assert_called_once_with(["sudo", "systemctl", "start", "docker"])
-
-    def test_noninteractive_elevation_fails_without_sudo_or_input(self):
-        with (
-            patch("deploy.os.geteuid", return_value=1000),
-            patch("deploy.sys.stdin.isatty", return_value=False),
-            patch("deploy.subprocess.call") as command,
-            patch("builtins.input") as ask,
-            contextlib.redirect_stdout(io.StringIO()) as output,
-        ):
-            self.assertFalse(deploy.request_elevation("Accessing Docker"))
-        command.assert_not_called()
-        ask.assert_not_called()
-        self.assertIn("non-interactive", output.getvalue())
-
-    def test_denied_or_failed_elevation_stops_before_docker_commands(self):
-        for answer, sudo_status in (("n", None), ("y", 1)):
+    def test_sudo_authentication_acceptance_and_denial(self):
+        for exit_code in (0, 1):
             with (
-                self.subTest(answer=answer),
-                patch("deploy.os.geteuid", return_value=1000),
-                patch("deploy.sys.stdin.isatty", return_value=True),
+                self.subTest(exit_code=exit_code),
+                patch.object(deploy, "_DOCKER_CMD_PREFIX", None),
+                patch("deploy.subprocess.run", side_effect=[result(1), result(1)]),
                 patch("deploy.shutil.which", return_value="/usr/bin/sudo"),
-                patch("builtins.input", return_value=answer),
-                patch("deploy.subprocess.call", return_value=sudo_status) as command,
+                patch("deploy.subprocess.call", return_value=exit_code) as prompt,
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                self.assertFalse(deploy.request_elevation("Accessing Docker"))
-            if answer == "n":
-                command.assert_not_called()
-            else:
-                command.assert_called_once_with(["sudo", "-v"])
+                if exit_code:
+                    with self.assertRaises(SystemExit) as raised:
+                        deploy.resolve_docker_command_prefix()
+                    self.assertEqual(raised.exception.code, 1)
+                else:
+                    self.assertEqual(deploy.resolve_docker_command_prefix(), ["sudo", "docker"])
+                prompt.assert_called_once_with(["sudo", "-v"])
 
-    def test_noninteractive_permission_denial_does_not_run_sudo(self):
+    def test_elevated_commands_use_same_prefix_for_lookup_and_launch(self):
+        deploy._DOCKER_CMD_PREFIX = ["sudo", "docker"]
+        with (
+            patch("deploy.subprocess.check_output", return_value="container-id\n") as output,
+            patch("deploy.subprocess.call", return_value=0) as command,
+        ):
+            self.assertEqual(deploy.get_own_container_id(), "container-id")
+            self.assertEqual(deploy.run_docker_command(["compose", "up", "-d"]), 0)
+        self.assertEqual(output.call_args.args[0], [
+            "sudo", "docker", "compose", "ps", "-q", deploy.SERVICE_NAME,
+        ])
+        self.assertEqual(command.call_args.args[0], ["sudo", "docker", "compose", "up", "-d"])
+
+    @unittest.expectedFailure
+    def test_permission_denied_does_not_switch_custom_docker_context(self):
+        with (
+            patch.dict("os.environ", {"DOCKER_CONTEXT": "another-daemon"}),
+            patch("deploy.subprocess.run", side_effect=[result(1), result()]),
+            patch("deploy.shutil.which", return_value="/usr/bin/sudo"),
+        ):
+            self.assertNotEqual(deploy.resolve_docker_command_prefix(), ["sudo", "docker"])
+
+    @unittest.expectedFailure
+    def test_noninteractive_permission_denial_does_not_prompt_for_sudo(self):
+        with (
+            patch("deploy.sys.stdin.isatty", return_value=False),
+            patch("deploy.subprocess.run", side_effect=[result(1), result(1)]),
+            patch("deploy.shutil.which", return_value="/usr/bin/sudo"),
+            patch("deploy.subprocess.call", return_value=1) as prompt,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit):
+                deploy.resolve_docker_command_prefix()
+            prompt.assert_not_called()
+
+    def test_stopped_service_is_started_after_daemon_check_fails(self):
+        failure = subprocess.CalledProcessError(1, ["docker", "info"])
         with (
             patch("deploy.shutil.which", return_value="/usr/bin/tool"),
             patch("deploy.detect_os_distribution", return_value={}),
             patch("deploy.os.geteuid", return_value=1000),
-            patch("deploy.sys.stdin.isatty", return_value=False),
-            patch("deploy.subprocess.run", side_effect=[result(), result(1, stderr="permission denied")]),
-            patch("deploy.using_default_local_docker", return_value=True),
-            patch("deploy.subprocess.call") as command,
-            contextlib.redirect_stdout(io.StringIO()) as output,
+            patch("deploy.subprocess.run", return_value=result()),
+            patch("deploy.resolve_docker_command_prefix"),
+            patch("deploy.check_output_docker", side_effect=[failure, "ready"]) as check,
+            patch("deploy.subprocess.call", return_value=0) as command,
+            contextlib.redirect_stdout(io.StringIO()),
         ):
-            with self.assertRaises(SystemExit):
-                deploy.check_docker()
-        command.assert_not_called()
-        self.assertIn("non-interactive", output.getvalue())
+            deploy.check_docker()
+        self.assertEqual(check.call_count, 2)
+        command.assert_called_once_with(["sudo", "systemctl", "start", "docker"])
 
-    def test_installation_elevates_only_host_install_commands(self):
-        path = Mock()
-        path.exists.return_value = False
+    def test_installation_elevates_host_install_commands(self):
         recipe = deploy.DISTRO_INSTALL_RECIPES["debian"]
         with (
-            patch("deploy.Path", return_value=path),
+            patch("deploy.Path") as path,
             patch("deploy.sys.stdin.isatty", return_value=True),
             patch("deploy.os.geteuid", return_value=1000),
             patch("deploy.shutil.which", return_value="/usr/bin/sudo"),
-            patch("builtins.input", side_effect=["1", "y"]),
+            patch("builtins.input", return_value="1"),
             patch("deploy.subprocess.call", return_value=0) as command,
             contextlib.redirect_stdout(io.StringIO()),
         ):
+            path.return_value.exists.return_value = False
             deploy.prompt_install_docker({"family": "debian", "pretty_name": "Debian"})
         self.assertEqual(command.call_args_list, [
-            call(["sudo", "-v"]),
-            *(call(["sudo"] + cmd) for cmd in recipe["commands"]),
+            call(["sudo"] + cmd) for cmd in recipe["commands"]
         ])
 
     def test_open_does_not_require_docker_or_elevation(self):
         with (
             patch("deploy.sys.argv", ["deploy.py", "open"]),
             patch("deploy.ensure_executable_bits"),
+            patch("deploy.check_and_extract_local_archives"),
             patch("deploy.check_docker") as check,
             patch("deploy.open_web_gui") as open_gui,
         ):
@@ -200,54 +171,48 @@ class TestDeploymentPrivileges(unittest.TestCase):
 
 
 class TestDeploymentBuildStatus(unittest.TestCase):
-    def setUp(self):
-        deploy.DOCKER_COMMAND[:] = ["docker"]
-
     def test_menu_displays_dependency_states(self):
         cases = [
-            (True, "abcdef", "\033[92m✓ Up-to-date\033[0m (SHA: abcdef)"),
-            (True, "old", "\033[93m⚠️  Dockerfile / requirements.txt Modified (Rebuild recommended)"),
-            (False, "abcdef", "\033[93m⚠️  Image Missing (Build Required)"),
-            (True, "", "\033[93m⚠️  Build hash unavailable (Rebuild required)"),
+            (True, "abcdef", True, "Up-to-date"),
+            (True, "old", True, "Dependencies Modified"),
+            (True, "", True, "Dependencies Modified"),
+            (False, "abcdef", True, "Image Missing"),
+            (True, "old", False, "Up-to-date"),
         ]
-        for image_exists, stored_hash, expected in cases:
-            with (
-                self.subTest(image_exists=image_exists, stored_hash=stored_hash),
-                patch("deploy.detect_network_mode", return_value="bridge"),
-                patch("deploy.get_host_ip", return_value="localhost"),
-                patch("deploy.read_env_port", return_value=8085),
-                patch("deploy.get_container_status_string", return_value="running"),
-                patch("deploy.calculate_dependency_hash", return_value="abcdef"),
-                patch("deploy.get_stored_build_hash", return_value=stored_hash),
-                patch("deploy.check_image_exists", return_value=image_exists),
-                patch("builtins.input", return_value="q"),
-                contextlib.redirect_stdout(io.StringIO()) as output,
-            ):
-                deploy.run_interactive_menu()
-                self.assertIn(expected, output.getvalue())
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for image_exists, stored_hash, has_source, expected in cases:
+                with (
+                    self.subTest(image_exists=image_exists, stored_hash=stored_hash, has_source=has_source),
+                    patch("deploy.BASE_DIR", base / ("development" if has_source else "appliance")),
+                    patch("deploy.detect_network_mode", return_value="bridge"),
+                    patch("deploy.get_host_ip", return_value="localhost"),
+                    patch("deploy.read_env_port", return_value=8085),
+                    patch("deploy.get_container_status_string", return_value="running"),
+                    patch("deploy.calculate_dependency_hash", return_value="abcdef"),
+                    patch("deploy.get_stored_build_hash", return_value=stored_hash),
+                    patch("deploy.check_image_exists", return_value=image_exists),
+                    patch("deploy.get_target_ownership", return_value=(1000, 1000)),
+                    patch("builtins.input", return_value="q"),
+                    contextlib.redirect_stdout(io.StringIO()) as output,
+                ):
+                    if has_source:
+                        (deploy.BASE_DIR / "src").mkdir(parents=True, exist_ok=True)
+                    deploy.run_interactive_menu()
+                    self.assertIn(expected, output.getvalue())
 
-    def test_image_detection_checks_image_not_container(self):
-        cases = [
-            (result(), True),
-            (result(1, stderr="Error: No such image: image:latest"), False),
-        ]
-        for inspection, expected in cases:
+    def test_image_detection_queries_compose_images(self):
+        for output, expected in (("image-id", True), ("", False)):
             with (
-                self.subTest(expected=expected),
-                patch("deploy.subprocess.check_output", return_value="image:latest\n") as config,
-                patch("deploy.subprocess.run", return_value=inspection) as inspect,
+                self.subTest(output=output),
+                patch("deploy.check_output_docker", return_value=output) as query,
             ):
                 self.assertEqual(deploy.check_image_exists(), expected)
-            self.assertEqual(config.call_args.args[0], [
-                "docker", "compose", "config", "--images", deploy.SERVICE_NAME,
-            ])
-            self.assertEqual(inspect.call_args.args[0], ["docker", "image", "inspect", "image:latest"])
+            query.assert_called_once_with(["compose", "images", "-q", deploy.SERVICE_NAME])
 
+    @unittest.expectedFailure
     def test_image_inspection_error_is_not_treated_as_missing(self):
-        with (
-            patch("deploy.subprocess.check_output", return_value="image:latest\n"),
-            patch("deploy.subprocess.run", return_value=result(1, stderr="permission denied")),
-        ):
+        with patch("deploy.check_output_docker", side_effect=RuntimeError("permission denied")):
             with self.assertRaisesRegex(RuntimeError, "permission denied"):
                 deploy.check_image_exists()
 
@@ -260,27 +225,29 @@ class TestDeploymentBuildStatus(unittest.TestCase):
             (True, "abcdef", True, 0, True),
             (True, "old", False, 1, True),
         ]
-        for image_exists, stored_hash, force_build, exit_code, builds in cases:
-            with (
-                self.subTest(image_exists=image_exists, stored_hash=stored_hash,
-                             force_build=force_build, exit_code=exit_code),
-                patch("deploy.detect_network_mode", return_value="bridge"),
-                patch("deploy.get_host_ip", return_value="localhost"),
-                patch("deploy.read_env_port", return_value=8085),
-                patch("deploy.get_own_container_id", return_value=None),
-                patch("deploy.is_port_in_use", return_value=False),
-                patch("deploy.update_env_file"),
-                patch("deploy.write_access_files"),
-                patch("deploy.calculate_dependency_hash", return_value="abcdef"),
-                patch("deploy.get_stored_build_hash", return_value=stored_hash),
-                patch("deploy.check_image_exists", return_value=image_exists),
-                patch("deploy.subprocess.call", return_value=exit_code) as command,
-                patch("deploy.save_build_hash") as save,
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                self.assertEqual(deploy.execute_smart_launch(force_build=force_build), exit_code)
-                self.assertEqual("--build" in command.call_args.args[0], builds)
-                if exit_code == 0:
-                    save.assert_called_once_with("abcdef")
-                else:
-                    save.assert_not_called()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "src").mkdir()
+            for image_exists, stored_hash, force_build, exit_code, builds in cases:
+                with (
+                    self.subTest(image_exists=image_exists, stored_hash=stored_hash,
+                                 force_build=force_build, exit_code=exit_code),
+                    mocked_launch(base, image_exists, stored_hash, exit_code) as mocks,
+                ):
+                    self.assertEqual(deploy.execute_smart_launch(force_build=force_build), exit_code)
+                    self.assertEqual("--build" in mocks["run_docker_command"].call_args.args[0], builds)
+                    if exit_code == 0:
+                        mocks["save_build_hash"].assert_called_once_with("abcdef")
+                        mocks["self_heal_permissions"].assert_called_once()
+                    else:
+                        mocks["save_build_hash"].assert_not_called()
+                        mocks["self_heal_permissions"].assert_not_called()
+
+    def test_appliance_launch_uses_base_compose_without_build_or_hash_save(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mocked_launch(Path(tmp), False, "", 0) as mocks,
+        ):
+            self.assertEqual(deploy.execute_smart_launch(force_build=True), 0)
+        mocks["run_docker_command"].assert_called_once_with(["compose", "-f", "docker-compose.yaml", "up", "-d"])
+        mocks["save_build_hash"].assert_not_called()

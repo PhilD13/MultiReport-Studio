@@ -1,8 +1,6 @@
 services:
   multireport-studio:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ${APP_IMAGE:-ghcr.io/multireport-studio/multireport-studio:latest}
     container_name: multireport-studio
     restart: unless-stopped
     privileged: true
@@ -14,7 +12,7 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
       - PYTHONPATH=/app
-      - CONFIG_FILE=/config/master_config.json
+      - CONFIG_FILE=/config/user/master_config.json
       - HOST_IP=${HOST_IP:-localhost}
       - HOST_PORT=${PORT:-8085}
     tmpfs:
@@ -24,9 +22,8 @@ services:
       - /dev:/dev
       - /sys:/sys
       - /run/udev:/run/udev:ro
-      # TrueNAS Middleware Socket
+      # TrueNAS Host Sockets & Tools pass-through
       - /var/run/middleware/middlewared.sock:/var/run/middleware/middlewared.sock:ro
-      # TrueNAS Host Tools pass-through
       - /usr/sbin:/host/sbin:ro
       - /usr/local/sbin:/host/local_sbin:ro
       - /usr/bin:/host/bin:ro
@@ -36,10 +33,6 @@ services:
       - /etc/os-release:/etc/host-os-release:ro
       - /etc/localtime:/etc/localtime:ro
       - /etc/timezone:/etc/timezone:ro
-      # Native live code, storage, docs, and test mounts:
-      - ./src:/app/src
+      # Persistent User Storage (Appliance Mode: No host source code mounts required)
       - ./config:/config
       - ./reports:/reports
-      - ./docs:/app/docs:ro
-      - ./tests:/app/tests:ro
-      - ./deploy.py:/app/deploy.py:ro

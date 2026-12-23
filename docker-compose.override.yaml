@@ -1,0 +1,14 @@
+# ==============================================================================
+# MultiReport Studio — Developer & Local Testbed Compose Override
+# Docker Compose automatically merges this file when present in the directory.
+# Enables local image building and live code mounts for development.
+# ==============================================================================
+services:
+  multireport-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    volumes:
+      - ./src:/app/src
+      - ./docs:/app/docs:ro
+      - ./tests:/app/tests:ro

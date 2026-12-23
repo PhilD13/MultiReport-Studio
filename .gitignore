@@ -3,8 +3,10 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.tmp
+*.bak
 *~
 *.kate-swp
+*corrupted*.json
 
 # User Configuration Directory (NEVER TRACKED BY GIT)
 config/user/*
@@ -34,11 +36,24 @@ reports/*
 # Environment & Editors
 .env
 /.build_hash
+.build_hash
+.build_hash.tmp
 .venv/
 env/
 venv/
 .vscode/
 .idea/
 .DS_Store
+Thumbs.db
 ACCESS_INFO.txt
+OPEN_WEB_UI.html
+
+# Local Archives and Offline Image Bundles
+*.zip
+*.tar.gz
+*.tgz
 multireport-studio-beta.tar.gz
+multireport-image-offline.tar.gz
+
+# Logs
+*.log
