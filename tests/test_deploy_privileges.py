@@ -173,6 +173,24 @@ class TestDeploymentPrivileges(unittest.TestCase):
 
 
 class TestDeploymentBuildStatus(unittest.TestCase):
+    def test_menu_test_action_has_no_stale_count_and_runs_tests(self):
+        with (
+            patch("deploy.detect_network_mode", return_value="bridge"),
+            patch("deploy.get_host_ip", return_value="localhost"),
+            patch("deploy.read_env_port", return_value=8085),
+            patch("deploy.get_container_status_string", return_value="running"),
+            patch("deploy.calculate_dependency_hash", return_value="abcdef"),
+            patch("deploy.get_stored_build_hash", return_value="abcdef"),
+            patch("deploy.check_image_exists", return_value=True),
+            patch("deploy.get_target_ownership", return_value=(1000, 1000)),
+            patch("deploy.run_container_tests") as run_tests,
+            patch("builtins.input", side_effect=["5", "q"]),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            deploy.run_interactive_menu()
+        self.assertIn("  [5] Run Container Unit Tests\n", output.getvalue())
+        run_tests.assert_called_once_with([])
+
     def test_menu_displays_dependency_states(self):
         cases = [
             (True, "abcdef", True, "Up-to-date"),

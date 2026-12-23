@@ -983,7 +983,7 @@ def run_interactive_menu() -> None:
         print("  [2] Recreate Container (up -d --force-recreate for ZFS mounts)")
         print("  [3] Stop Container Stack (down)")
         print("  [4] Full Clean Image Rebuild (--build --no-cache)")
-        print("  [5] Run Container Unit Tests (28 tests)")
+        print("  [5] Run Container Unit Tests")
         print("  [6] View Live Container Logs (logs -f)")
         print("  [7] Open Web GUI in Browser (xdg-open)")
         print("  [8] Export Offline Container Image (.tar.gz for Sneakernet)")
