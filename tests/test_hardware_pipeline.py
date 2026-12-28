@@ -27,6 +27,7 @@ from src.core.chassis.models_hardware import (
     normalize_wwn,
 )
 from src.core.chassis.mapper import TopologyMapper, addresses_match
+from src.core.chassis.catalog import ChassisCatalog
 from src.core.chassis.models import ChassisConfig, Compartment, BaySlot, SlotType, IlluminationMode
 from src.core.chassis.drift import DriftType
 from src.hal.base import DiskTelemetry, PoolTelemetry
@@ -415,6 +416,93 @@ class TestTopologyAndChassisReconciliation(unittest.TestCase):
         self.assertIn(DriftType.MOVED, drift_types)      # Drive A moved
         self.assertIn(DriftType.REPLACED, drift_types)   # Slot 0 has Drive X
         self.assertIn(DriftType.MISSING, drift_types)    # Drive C missing
+
+
+class TestChassisLayoutRegression(unittest.TestCase):
+    def test_manufacturer_presets_keep_physical_display_order(self):
+        examples = (
+            ("supermicro_sc847_36bay", ["Slot 05", "Slot 11", "Slot 17", "Slot 23"]),
+            ("dell_r740xd_12lff_2rear", ["Bay 00", "Bay 01", "Bay 02", "Bay 03"]),
+            ("qnap_12bay_2u", ["Bay 09", "Bay 10", "Bay 11", "Bay 12"]),
+        )
+        for preset_id, expected in examples:
+            with self.subTest(preset=preset_id):
+                chassis = ChassisCatalog.get_preset_by_id(preset_id)
+                self.assertIsNotNone(chassis)
+                assert chassis is not None
+                self.assertEqual([s.slot_id for s in chassis.compartments[0].slots[:4]], expected)
+
+    def test_offline_shelf_retains_assignments_and_is_excluded_from_drift(self):
+        slot = BaySlot(
+            slot_id="Bay 00", serial="SHELF001",
+            address="Enc:0x5000000000000002 Slot:0",
+        )
+        shelf = Compartment(
+            id="shelf", name="JBOD", is_external=True,
+            enclosure_wwn="0x5000000000000002", slots=[slot],
+        )
+        config = ChassisConfig(compartments=[shelf])
+        offline = HardwareTopologySnapshot()
+
+        summary = TopologyMapper.audit_drift(config, offline)
+
+        self.assertFalse(shelf.is_powered_on)
+        self.assertFalse(summary.has_drift)
+        self.assertEqual(slot.serial, "SHELF001")
+        self.assertEqual(slot.address, "Enc:0x5000000000000002 Slot:0")
+
+        online = HardwareTopologySnapshot(
+            enclosures=[EnclosureDevice(enclosure_id="19:0:2:0", wwn="0x5000000000000002")],
+            drives=[DiscoveredDrive(
+                serial="SHELF001", compartment_id="shelf",
+                canonical_address="Enc:0x5000000000000002 Slot:0",
+            )],
+        )
+        summary = TopologyMapper.audit_drift(config, online)
+        self.assertTrue(shelf.is_powered_on)
+        self.assertFalse(summary.has_drift)
+        self.assertEqual(slot.serial, "SHELF001")
+
+    @unittest.expectedFailure
+    def test_ses_drives_do_not_fill_empty_rear_or_external_bays(self):
+        config = ChassisConfig(compartments=[
+            Compartment(id="front", name="Front", slots=[BaySlot(slot_id="Slot 00")]),
+            Compartment(id="rear", name="Rear", slots=[BaySlot(slot_id="Slot 00")]),
+            Compartment(id="shelf", name="JBOD", is_external=True, slots=[BaySlot(slot_id="Bay 00")]),
+        ])
+        snapshot = HardwareTopologySnapshot(
+            enclosures=[EnclosureDevice(enclosure_id="front", wwn="0x5000000000000001")],
+            drives=[DiscoveredDrive(
+                serial="FRONT001", device_path="/dev/sda", compartment_id="front",
+                canonical_address="Enc:0x5000000000000001 Slot:0",
+            )],
+        )
+
+        TopologyMapper.populate_chassis_from_snapshot(config, snapshot, [])
+
+        self.assertEqual([c.slots[0].serial for c in config.compartments], ["FRONT001", "", ""])
+
+    @unittest.expectedFailure
+    def test_reordered_bays_use_hardware_slot_not_display_position(self):
+        slots = [BaySlot(slot_id="Slot 01"), BaySlot(slot_id="Slot 00")]
+        config = ChassisConfig(compartments=[Compartment(id="front", name="Front", slots=slots)])
+        snapshot = HardwareTopologySnapshot(
+            controllers=[ControllerDevice(tool="sas2ircu")],
+            drives=[DiscoveredDrive(
+                serial="FRONT001", compartment_id="front", slot_raw=1, slot_normalized=1,
+                canonical_address="Enc:0x5000000000000001 Slot:1",
+            )],
+        )
+
+        TopologyMapper.populate_chassis_from_snapshot(config, snapshot, [])
+
+        self.assertEqual([slot.serial for slot in slots], ["FRONT001", ""])
+
+    @unittest.expectedFailure
+    def test_controller_and_enclosure_ids_do_not_match_by_partial_address(self):
+        self.assertFalse(addresses_match("HBA:01:00.0 Target:0", "HBA:02:00.0 Target:0"))
+        self.assertFalse(addresses_match("AHCI:00:17.0 Port:1", "AHCI:00:1f.2 Port:1"))
+        self.assertFalse(addresses_match("Enc:ctrl0_enc1 Slot:0", "Enc:ctrl0_enc10 Slot:0"))
 
 
 if __name__ == "__main__":
