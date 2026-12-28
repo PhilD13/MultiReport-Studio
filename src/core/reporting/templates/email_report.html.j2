@@ -7,7 +7,7 @@
 </head>
 <body style="margin: 0; padding: 15px; background-color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #0f172a;">
 
-  <table role="presentation" style="width: 100%; max-width: 1020px; margin: 0 auto; border-collapse: collapse; background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden;">
+  <table role="presentation" style="width: 100%; max-width: 1020px; table-layout: fixed; margin: 0 auto; border-collapse: collapse; background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px;">
 
   <!-- HEADER BANNER -->
   <tr>
@@ -43,39 +43,40 @@
   <!-- 1. ZFS POOLS SECTION -->
   {% if snapshot.pools %}
   <h2 style="font-size: 15px; font-weight: bold; color: #1e293b; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; margin-top: 5px; margin-bottom: 12px;">ZFS Storage Pools</h2>
-  <table style="width: 100%; border-collapse: collapse; font-size: 11px; margin-bottom: 25px;">
+  <div style="width: 100%; overflow-x: auto; margin-bottom: 25px;">
+  <table style="width: 100%; min-width: 600px; border-collapse: collapse; font-family: Arial, sans-serif; font-size: 11px;">
   <thead>
   <tr style="background-color: #f8fafc; border-bottom: 2px solid #cbd5e1; text-align: left;">
-  <th style="padding: 8px; font-weight: bold; color: #475569;">Pool</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Status</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: right;">Capacity</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Used</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Frag</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Errors (R/W/Ck)</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Scrub / Scan Status</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569;">Pool</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Status</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: right;">Capacity</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Used</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Frag</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Errors (R/W/Ck)</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Scrub / Scan Status</th>
   </tr>
   </thead>
   <tbody>
   {% for p in snapshot.pools %}
   <tr style="border-bottom: 1px solid #e2e8f0;">
-  <td style="padding: 8px; font-weight: bold; color: #0f172a;">
+  <td style="padding: 6px 4px; font-weight: bold; color: #0f172a; vertical-align: top; word-wrap: break-word; overflow-wrap: anywhere;">
     <div>{{ p.name }}</div>
     {% if p.ashift %}
     <span style="display: inline-block; font-size: 9px; padding: 1px 4px; border-radius: 3px; margin-top: 2px; font-family: monospace; {% if p.ashift_mismatch %}background-color: #fef3c7; color: #92400e; font-weight: bold;{% else %}background-color: #f1f5f9; color: #64748b;{% endif %}">ashift={{ p.ashift }}</span>
     {% endif %}
   </td>
-  <td style="padding: 8px; text-align: center;">
+  <td style="padding: 6px 4px; text-align: center;">
   <span style="display: inline-block; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 10px; {{ p.status.status | alert_badge }}">{{ p.status.display }}</span>
   </td>
-  <td style="padding: 8px; text-align: right; color: #334155;">{{ p.allocated }} / {{ p.size }}</td>
-  <td style="padding: 8px; text-align: center; {{ p.used_percent.status | alert_cell }}">{{ p.used_percent.display }}</td>
-  <td style="padding: 8px; text-align: center; {{ p.frag_percent.status | alert_cell }}">{{ p.frag_percent.display }}</td>
-  <td style="padding: 8px; text-align: center;">
+  <td style="padding: 6px 4px; text-align: right; color: #334155;">{{ p.allocated }} / {{ p.size }}</td>
+  <td style="padding: 6px 4px; text-align: center; {{ p.used_percent.status | alert_cell }}">{{ p.used_percent.display }}</td>
+  <td style="padding: 6px 4px; text-align: center; {{ p.frag_percent.status | alert_cell }}">{{ p.frag_percent.display }}</td>
+  <td style="padding: 6px 4px; text-align: center;">
   <span style="{{ p.read_errors.status | alert_cell }}">{{ p.read_errors.display }}</span> /
   <span style="{{ p.write_errors.status | alert_cell }}">{{ p.write_errors.display }}</span> /
   <span style="{{ p.cksum_errors.status | alert_cell }}">{{ p.cksum_errors.display }}</span>
   </td>
-  <td style="padding: 8px; text-align: center;">
+  <td style="padding: 6px 4px; text-align: center;">
     {% if p.is_scan_active %}
     <div style="background-color: #fef3c7; color: #92400e; padding: 3px 6px; border-radius: 4px; font-weight: bold; font-size: 10px;">
       ⚡ {{ p.scan_type }}: {{ p.scan_progress_percent }}% ({{ p.scan_rate_human }}, ETA: {{ p.scan_eta_human }})
@@ -92,35 +93,37 @@
   {% endfor %}
   </tbody>
   </table>
+  </div>
   {% endif %}
 
   <!-- 2. HARD DISK DRIVES (HDD) SECTION -->
   {% if snapshot.hdds %}
   <h2 style="font-size: 15px; font-weight: bold; color: #1e293b; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; margin-top: 20px; margin-bottom: 12px;">Spinning Hard Drives (HDD)</h2>
-  <table style="width: 100%; border-collapse: collapse; font-size: 11px; margin-bottom: 25px;">
+  <div style="width: 100%; overflow-x: auto; margin-bottom: 25px;">
+  <table style="width: 100%; min-width: 780px; border-collapse: collapse; font-family: Arial, sans-serif; font-size: 11px;">
   <thead>
   <tr style="background-color: #f8fafc; border-bottom: 2px solid #cbd5e1; text-align: left;">
-  <th style="padding: 8px; font-weight: bold; color: #475569;">Device & Badges</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569;">Serial</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569;">Model</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Proto</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: right;">Size</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Temp</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Test</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">SMART Status</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Realloc</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Pending</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">TLER / Recovery</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569;">Device & Badges</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569;">Serial</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569;">Model</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Proto</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: right;">Size</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Temp</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Test</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">SMART Status</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Realloc</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Pending</th>
+  <th width="110" style="width: 110px; min-width: 110px; padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">TLER / Recovery</th>
   {% if snapshot.columns_visible.show_poh %}
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Power-On</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Power-On</th>
   {% endif %}
-  <th style="padding: 8px; font-weight: bold; color: #475569;">Pool</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569;">Pool</th>
   </tr>
   </thead>
   <tbody>
   {% for d in snapshot.hdds %}
   <tr style="border-bottom: 1px solid #e2e8f0;">
-  <td style="padding: 8px; vertical-align: top;">
+  <td style="padding: 6px 4px; vertical-align: top;">
     <div style="font-weight: bold; font-family: monospace; color: #0284c7;">/dev/{{ d.device }}</div>
     {% if d.micro_badges %}
     <div style="margin-top: 3px;">
@@ -134,15 +137,15 @@
     </div>
     {% endif %}
   </td>
-  <td style="padding: 8px; font-family: monospace; color: #475569; vertical-align: top;">{{ d.serial }}</td>
-  <td style="padding: 8px; color: #334155; vertical-align: top;">{{ d.model }}</td>
-  <td style="padding: 8px; text-align: center; vertical-align: top;">
+  <td style="padding: 6px 4px; font-family: monospace; color: #475569; vertical-align: top; word-wrap: break-word; overflow-wrap: anywhere;">{{ d.serial }}</td>
+  <td style="padding: 6px 4px; color: #334155; vertical-align: top; word-wrap: break-word; overflow-wrap: anywhere;">{{ d.model }}</td>
+  <td style="padding: 6px 4px; text-align: center; vertical-align: top;">
     <span style="font-weight: bold; font-size: 10px; color: {% if d.interface_type == 'SAS' %}#4338ca{% else %}#0f766e{% endif %};">{{ d.interface_type }}</span>
   </td>
-  <td style="padding: 8px; text-align: right; color: #334155; vertical-align: top;">{{ d.capacity }}</td>
-  <td style="padding: 8px; text-align: center; vertical-align: top; {{ d.temp.status | alert_cell }}">{{ d.temp.display }}</td>
-  <td style="padding: 8px; text-align: center; vertical-align: top;">{{ d.test_type }}</td>
-  <td style="padding: 8px; text-align: center; font-weight: bold; vertical-align: top; {% if d.test_status == 'FAILED' %}background-color: #fee2e2; color: #991b1b;{% elif d.test_status in ('IN_PROGRESS', 'ALREADY_RUNNING', 'ABORTED') %}background-color: #fef3c7; color: #92400e;{% elif not d.test_status %}{{ d.smart_status.status | alert_cell }}{% endif %}">
+  <td nowrap style="padding: 6px 4px; text-align: right; color: #334155; vertical-align: top; white-space: nowrap;">{{ d.capacity }}</td>
+  <td style="padding: 6px 4px; text-align: center; vertical-align: top; {{ d.temp.status | alert_cell }}">{{ d.temp.display }}</td>
+  <td style="padding: 6px 4px; text-align: center; vertical-align: top;">{{ d.test_type }}</td>
+  <td {% if d.test_status in ('PASSED', 'FAILED') %}nowrap{% endif %} style="padding: 6px 4px; text-align: center; font-weight: bold; vertical-align: top; {% if d.test_status in ('PASSED', 'FAILED') %}white-space: nowrap; {% endif %}{% if d.test_status == 'FAILED' %}background-color: #fee2e2; color: #991b1b;{% elif d.test_status in ('IN_PROGRESS', 'ALREADY_RUNNING', 'ABORTED') %}background-color: #fef3c7; color: #92400e;{% elif not d.test_status %}{{ d.smart_status.status | alert_cell }}{% endif %}">
     {% if d.test_status %}
     <div style="margin-top: 2px; {% if d.test_status == 'FAILED' %}color: #991b1b;{% elif d.test_status in ('IN_PROGRESS', 'ALREADY_RUNNING', 'ABORTED') %}color: #92400e;{% elif d.test_status == 'PASSED' %}color: #166534;{% else %}color: #64748b;{% endif %}">
       {{ d.test_status | upper }}{% if d.test_progress_percent is not none %} ({{ "%.0f"|format(d.test_progress_percent) }}%){% endif %}
@@ -151,43 +154,45 @@
     <div>{{ d.smart_status.display }}</div>
     {% endif %}
   </td>
-  <td style="padding: 8px; text-align: center; vertical-align: top; {{ d.realloc_sectors.status | alert_cell }}">{{ d.realloc_sectors.display }}</td>
-  <td style="padding: 8px; text-align: center; vertical-align: top; {{ d.pending_sectors.status | alert_cell }}">{{ d.pending_sectors.display }}</td>
-  <td style="padding: 8px; text-align: center; vertical-align: top; {{ d.tler.status | alert_cell }}">
-    <span style="font-family: monospace; font-size: 10px;">{{ d.tler.display }}</span>
+  <td style="padding: 6px 4px; text-align: center; vertical-align: top; {{ d.realloc_sectors.status | alert_cell }}">{{ d.realloc_sectors.display }}</td>
+  <td style="padding: 6px 4px; text-align: center; vertical-align: top; {{ d.pending_sectors.status | alert_cell }}">{{ d.pending_sectors.display }}</td>
+  <td style="padding: 6px 4px; text-align: center; vertical-align: top; {{ d.tler.status | alert_cell }}">
+    <span style="font-family: monospace; font-size: 10px;">{{ d.tler.display | replace('s R /', 's&nbsp;R /') | replace('s W)', 's&nbsp;W)') }}</span>
   </td>
   {% if snapshot.columns_visible.show_poh %}
-  <td style="padding: 8px; text-align: center; color: #64748b; vertical-align: top;">{{ d.power_on_hours }}</td>
+  <td style="padding: 6px 4px; text-align: center; color: #64748b; vertical-align: top;">{{ d.power_on_hours }}</td>
   {% endif %}
-  <td style="padding: 8px; font-weight: bold; color: #1e293b; vertical-align: top;">{{ d.assigned_pool }}</td>
+  <td style="padding: 6px 4px; font-weight: bold; color: #1e293b; vertical-align: top; word-wrap: break-word; overflow-wrap: anywhere;">{{ d.assigned_pool }}</td>
   </tr>
   {% endfor %}
   </tbody>
   </table>
+  </div>
   {% endif %}
 
   <!-- 3. SOLID STATE DRIVES (SSD & NVME) SECTION -->
   {% if snapshot.ssds or snapshot.nvmes %}
   <h2 style="font-size: 15px; font-weight: bold; color: #1e293b; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; margin-top: 20px; margin-bottom: 12px;">Solid State Drives (SSD / NVMe)</h2>
-  <table style="width: 100%; border-collapse: collapse; font-size: 11px; margin-bottom: 25px;">
+  <div style="width: 100%; overflow-x: auto; margin-bottom: 25px;">
+  <table style="width: 100%; min-width: 640px; border-collapse: collapse; font-family: Arial, sans-serif; font-size: 11px;">
   <thead>
   <tr style="background-color: #f8fafc; border-bottom: 2px solid #cbd5e1; text-align: left;">
-  <th style="padding: 8px; font-weight: bold; color: #475569;">Device & Badges</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569;">Serial</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569;">Model</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Proto</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: right;">Size</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Temp</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Test</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">SMART Status</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569; text-align: center;">Life Remaining</th>
-  <th style="padding: 8px; font-weight: bold; color: #475569;">Pool</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569;">Device & Badges</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569;">Serial</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569;">Model</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Proto</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: right;">Size</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Temp</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Test</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">SMART Status</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569; text-align: center;">Life Remaining</th>
+  <th style="padding: 6px 4px; font-weight: bold; color: #475569;">Pool</th>
   </tr>
   </thead>
   <tbody>
   {% for d in snapshot.ssds + snapshot.nvmes %}
   <tr style="border-bottom: 1px solid #e2e8f0;">
-  <td style="padding: 8px; vertical-align: top;">
+  <td style="padding: 6px 4px; vertical-align: top;">
     <div style="font-weight: bold; font-family: monospace; color: #0284c7;">/dev/{{ d.device }}</div>
     {% if d.micro_badges %}
     <div style="margin-top: 3px;">
@@ -200,13 +205,13 @@
     </div>
     {% endif %}
   </td>
-  <td style="padding: 8px; font-family: monospace; color: #475569; vertical-align: top;">{{ d.serial }}</td>
-  <td style="padding: 8px; color: #334155; vertical-align: top;">{{ d.model }}</td>
-  <td style="padding: 8px; text-align: center; color: #4338ca; font-weight: bold; vertical-align: top;">{{ d.interface_type }}</td>
-  <td style="padding: 8px; text-align: right; color: #334155; vertical-align: top;">{{ d.capacity }}</td>
-  <td style="padding: 8px; text-align: center; vertical-align: top; {{ d.temp.status | alert_cell }}">{{ d.temp.display }}</td>
-  <td style="padding: 8px; text-align: center; vertical-align: top;">{{ d.test_type }}</td>
-  <td style="padding: 8px; text-align: center; font-weight: bold; vertical-align: top; {% if d.test_status == 'FAILED' %}background-color: #fee2e2; color: #991b1b;{% elif d.test_status in ('IN_PROGRESS', 'ALREADY_RUNNING', 'ABORTED') %}background-color: #fef3c7; color: #92400e;{% elif not d.test_status %}{{ d.smart_status.status | alert_cell }}{% endif %}">
+  <td style="padding: 6px 4px; font-family: monospace; color: #475569; vertical-align: top; word-wrap: break-word; overflow-wrap: anywhere;">{{ d.serial }}</td>
+  <td style="padding: 6px 4px; color: #334155; vertical-align: top; word-wrap: break-word; overflow-wrap: anywhere;">{{ d.model }}</td>
+  <td style="padding: 6px 4px; text-align: center; color: #4338ca; font-weight: bold; vertical-align: top;">{{ d.interface_type }}</td>
+  <td nowrap style="padding: 6px 4px; text-align: right; color: #334155; vertical-align: top; white-space: nowrap;">{{ d.capacity }}</td>
+  <td style="padding: 6px 4px; text-align: center; vertical-align: top; {{ d.temp.status | alert_cell }}">{{ d.temp.display }}</td>
+  <td style="padding: 6px 4px; text-align: center; vertical-align: top;">{{ d.test_type }}</td>
+  <td {% if d.test_status in ('PASSED', 'FAILED') %}nowrap{% endif %} style="padding: 6px 4px; text-align: center; font-weight: bold; vertical-align: top; {% if d.test_status in ('PASSED', 'FAILED') %}white-space: nowrap; {% endif %}{% if d.test_status == 'FAILED' %}background-color: #fee2e2; color: #991b1b;{% elif d.test_status in ('IN_PROGRESS', 'ALREADY_RUNNING', 'ABORTED') %}background-color: #fef3c7; color: #92400e;{% elif not d.test_status %}{{ d.smart_status.status | alert_cell }}{% endif %}">
     {% if d.test_status %}
     <div style="margin-top: 2px; {% if d.test_status == 'FAILED' %}color: #991b1b;{% elif d.test_status in ('IN_PROGRESS', 'ALREADY_RUNNING', 'ABORTED') %}color: #92400e;{% elif d.test_status == 'PASSED' %}color: #166534;{% else %}color: #64748b;{% endif %}">
       {{ d.test_status | upper }}{% if d.test_progress_percent is not none %} ({{ "%.0f"|format(d.test_progress_percent) }}%){% endif %}
@@ -215,12 +220,13 @@
     <div>{{ d.smart_status.display }}</div>
     {% endif %}
   </td>
-  <td style="padding: 8px; text-align: center; vertical-align: top; {% if d.wear_level %}{{ d.wear_level.status | alert_cell }}{% endif %}">{{ d.wear_level.display if d.wear_level else '—' }}</td>
-  <td style="padding: 8px; font-weight: bold; color: #1e293b; vertical-align: top;">{{ d.assigned_pool }}</td>
+  <td style="padding: 6px 4px; text-align: center; vertical-align: top; {% if d.wear_level %}{{ d.wear_level.status | alert_cell }}{% endif %}">{{ d.wear_level.display if d.wear_level else '—' }}</td>
+  <td style="padding: 6px 4px; font-weight: bold; color: #1e293b; vertical-align: top; word-wrap: break-word; overflow-wrap: anywhere;">{{ d.assigned_pool }}</td>
   </tr>
   {% endfor %}
   </tbody>
   </table>
+  </div>
   {% endif %}
 
   <!-- 4. CHASSIS VISUALIZATION -->

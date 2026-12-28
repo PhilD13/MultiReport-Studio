@@ -2,6 +2,8 @@
 
 MultiReport Studio delivers automated storage status reports and critical hardware failure alerts directly to your inbox via standard SMTP or Google/Microsoft OAuth 2.0 (XOAUTH2).
 
+Report tables adapt to the available width. In browsers and email clients that support horizontal scrolling, narrow views can scroll wide tables sideways. Email clients vary in their HTML support; if a table is clipped or looks misaligned, open the archived report in a browser or widen the email reading pane.
+
 ---
 
 ## 1. TrueNAS Mail Auto-Discovery (Recommended)

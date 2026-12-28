@@ -1,4 +1,5 @@
 import unittest
+from html.parser import HTMLParser
 
 from src.core.reporting.compiler import ReportCompiler
 from src.core.reporting.generator import ReportGenerator
@@ -54,6 +55,27 @@ def _drive():
         tler=_metric("—"),
         last_test_age_days=_metric(0),
     )
+
+
+class _TableCells(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.cells = []
+        self._cell = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "td":
+            self._cell = (dict(attrs), [])
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell[1].append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "td" and self._cell is not None:
+            attrs, text = self._cell
+            self.cells.append((attrs, " ".join("".join(text).split())))
+            self._cell = None
 
 
 class TestReportRendering(unittest.TestCase):
@@ -152,6 +174,69 @@ class TestReportRendering(unittest.TestCase):
         self.assertNotIn("ZFS Storage Pools", html)
         self.assertNotIn("Scrub / Scan Status", html)
         self.assertNotIn("Errors (R/W/Ck)", html)
+
+    def test_completed_status_stays_together_in_each_drive_table(self):
+        hdd = _drive()
+        hdd.test_status = "PASSED"
+        hdd.test_progress_percent = 100
+        ssd = _drive()
+        ssd.test_status = "FAILED"
+        ssd.test_progress_percent = 37
+        snapshot = StorageReportSnapshot(
+            meta=SystemReportMeta(hostname="nas"), hdds=[hdd], ssds=[ssd]
+        )
+
+        cells = _TableCells()
+        cells.feed(ReportCompiler().compile_html(snapshot))
+
+        for expected in ("PASSED (100%)", "FAILED (37%)"):
+            with self.subTest(status=expected):
+                matches = [attrs for attrs, text in cells.cells if text == expected]
+                self.assertEqual(len(matches), 1)
+                self.assertIn("nowrap", matches[0])
+                self.assertIn("white-space: nowrap", matches[0]["style"])
+
+    def test_long_drive_identifiers_can_wrap_in_their_own_cells(self):
+        drive = _drive()
+        drive.serial = "VERY-LONG-SERIAL-IDENTIFIER"
+        drive.model = "A-VERY-LONG-MODEL-IDENTIFIER"
+        drive.assigned_pool = "A-VERY-LONG-POOL-NAME"
+        snapshot = StorageReportSnapshot(meta=SystemReportMeta(hostname="nas"), hdds=[drive])
+
+        cells = _TableCells()
+        cells.feed(ReportCompiler().compile_html(snapshot))
+
+        for expected in (drive.serial, drive.model, drive.assigned_pool):
+            with self.subTest(value=expected):
+                matches = [attrs for attrs, text in cells.cells if text == expected]
+                self.assertEqual(len(matches), 1)
+                self.assertIn("overflow-wrap: anywhere", matches[0]["style"])
+                self.assertLess(
+                    matches[0]["style"].index("word-wrap: break-word"),
+                    matches[0]["style"].index("overflow-wrap: anywhere"),
+                )
+
+    def test_drive_capacity_and_tler_units_stay_with_their_values(self):
+        hdd = _drive()
+        hdd.capacity = "7.28 TB"
+        hdd.tler = _metric("ACTIVE (7.0s R / 12.5s W)")
+        ssd = _drive()
+        ssd.capacity = "931.5 GB"
+        snapshot = StorageReportSnapshot(
+            meta=SystemReportMeta(hostname="nas"), hdds=[hdd], ssds=[ssd]
+        )
+
+        html = ReportCompiler().compile_html(snapshot)
+        cells = _TableCells()
+        cells.feed(html)
+
+        for capacity in (hdd.capacity, ssd.capacity):
+            with self.subTest(capacity=capacity):
+                matches = [attrs for attrs, text in cells.cells if text == capacity]
+                self.assertEqual(len(matches), 1)
+                self.assertIn("nowrap", matches[0])
+                self.assertIn("white-space: nowrap", matches[0]["style"])
+        self.assertIn("ACTIVE (7.0s&nbsp;R / 12.5s&nbsp;W)", html)
 
 
 if __name__ == "__main__":
