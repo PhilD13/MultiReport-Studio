@@ -390,9 +390,9 @@ class TestTopologyAndChassisReconciliation(unittest.TestCase):
 
     def test_04_hardware_drift_detection_types(self):
         """Verifies detection of MOVED, REPLACED, and MISSING drives."""
-        slot0 = BaySlot(slot_id="Slot 00", serial="SERIAL_DRIVE_A", address="Enc:0x1111 Slot:0")
-        slot1 = BaySlot(slot_id="Slot 01", serial="SERIAL_DRIVE_B", address="Enc:0x1111 Slot:1")
-        slot2 = BaySlot(slot_id="Slot 02", serial="SERIAL_DRIVE_C", address="Enc:0x1111 Slot:2")
+        slot0 = BaySlot(slot_id="Slot 00", serial="SERIAL_DRIVE_A", address="Enc:0x5000000000001111 Slot:0")
+        slot1 = BaySlot(slot_id="Slot 01", serial="SERIAL_DRIVE_B", address="Enc:0x5000000000001111 Slot:1")
+        slot2 = BaySlot(slot_id="Slot 02", serial="SERIAL_DRIVE_C", address="Enc:0x5000000000001111 Slot:2")
 
         comp = Compartment(id="front", name="Front", rows=3, cols=1, slots=[slot0, slot1, slot2])
         saved_chassis = ChassisConfig(name="Server", compartments=[comp])
@@ -404,8 +404,8 @@ class TestTopologyAndChassisReconciliation(unittest.TestCase):
         live_snapshot = HardwareTopologySnapshot(
             hostname="test",
             drives=[
-                DiscoveredDrive(name="sda", device_path="/dev/sda", serial="SERIAL_DRIVE_X", canonical_address="Enc:0x1111 Slot:0"),
-                DiscoveredDrive(name="sdb", device_path="/dev/sdb", serial="SERIAL_DRIVE_A", canonical_address="Enc:0x1111 Slot:1"),
+                DiscoveredDrive(name="sda", device_path="/dev/sda", serial="SERIAL_DRIVE_X", canonical_address="Enc:0x5000000000001111 Slot:0"),
+                DiscoveredDrive(name="sdb", device_path="/dev/sdb", serial="SERIAL_DRIVE_A", canonical_address="Enc:0x5000000000001111 Slot:1"),
             ]
         )
 
@@ -463,7 +463,6 @@ class TestChassisLayoutRegression(unittest.TestCase):
         self.assertFalse(summary.has_drift)
         self.assertEqual(slot.serial, "SHELF001")
 
-    @unittest.expectedFailure
     def test_ses_drives_do_not_fill_empty_rear_or_external_bays(self):
         config = ChassisConfig(compartments=[
             Compartment(id="front", name="Front", slots=[BaySlot(slot_id="Slot 00")]),
@@ -482,7 +481,6 @@ class TestChassisLayoutRegression(unittest.TestCase):
 
         self.assertEqual([c.slots[0].serial for c in config.compartments], ["FRONT001", "", ""])
 
-    @unittest.expectedFailure
     def test_reordered_bays_use_hardware_slot_not_display_position(self):
         slots = [BaySlot(slot_id="Slot 01"), BaySlot(slot_id="Slot 00")]
         config = ChassisConfig(compartments=[Compartment(id="front", name="Front", slots=slots)])
@@ -498,7 +496,6 @@ class TestChassisLayoutRegression(unittest.TestCase):
 
         self.assertEqual([slot.serial for slot in slots], ["FRONT001", ""])
 
-    @unittest.expectedFailure
     def test_sc847_sparse_drives_follow_hardware_bay_labels(self):
         config = ChassisCatalog.get_preset_by_id("supermicro_sc847_36bay")
         self.assertIsNotNone(config)
@@ -521,11 +518,95 @@ class TestChassisLayoutRegression(unittest.TestCase):
         occupied = {slot.slot_id: slot.serial for slot in front.slots if slot.serial}
         self.assertEqual(occupied, {"Slot 00": "FRONT00", "Slot 05": "FRONT05"})
 
-    @unittest.expectedFailure
     def test_controller_and_enclosure_ids_do_not_match_by_partial_address(self):
         self.assertFalse(addresses_match("HBA:01:00.0 Target:0", "HBA:02:00.0 Target:0"))
         self.assertFalse(addresses_match("AHCI:00:17.0 Port:1", "AHCI:00:1f.2 Port:1"))
         self.assertFalse(addresses_match("Enc:ctrl0_enc1 Slot:0", "Enc:ctrl0_enc10 Slot:0"))
+        self.assertFalse(addresses_match("Enc:host1_ctrl0_enc1 Slot:0", "Enc:host2_ctrl0_enc1 Slot:0"))
+
+    def test_controller_address_change_is_unresolved_not_proof_of_movement(self):
+        config = ChassisConfig(compartments=[Compartment(
+            id="front", name="Front",
+            slots=[BaySlot(slot_id="Slot 00", serial="A", address="HBA:01:00.0 Target:0")],
+        )])
+        snapshot = HardwareTopologySnapshot(drives=[
+            DiscoveredDrive(serial="A", canonical_address="HBA:02:00.0 Target:0"),
+        ])
+        summary = TopologyMapper.audit_drift(config, snapshot)
+        self.assertEqual(summary.moved_count, 0)
+        self.assertEqual(summary.unresolved_count, 1)
+        self.assertEqual(summary.reports[0].drift_type, DriftType.UNRESOLVED)
+
+    def test_population_does_not_guess_between_enclosures_or_missing_slot_addresses(self):
+        config = ChassisConfig(compartments=[
+            Compartment(id="front", name="Front", slots=[BaySlot(slot_id="Slot 00"), BaySlot(slot_id="Slot 01")]),
+        ])
+        snapshot = HardwareTopologySnapshot(drives=[
+            DiscoveredDrive(serial="A", compartment_id="front", slot_raw=0, canonical_address="Enc:ctrl0_enc1 Slot:0"),
+            DiscoveredDrive(serial="B", compartment_id="front", slot_raw=1, canonical_address="Enc:ctrl1_enc1 Slot:1"),
+        ])
+        TopologyMapper.populate_chassis_from_snapshot(config, snapshot, [])
+        self.assertEqual([s.serial for s in config.compartments[0].slots], ["", ""])
+
+        snapshot.drives = [DiscoveredDrive(serial="A", compartment_id="front")]
+        TopologyMapper.populate_chassis_from_snapshot(config, snapshot, [])
+        self.assertEqual([s.serial for s in config.compartments[0].slots], ["", ""])
+
+        config.compartments[0].slots = [BaySlot(slot_id="Left sled")]
+        snapshot.drives = [DiscoveredDrive(
+            serial="A", compartment_id="front", slot_normalized=0,
+            canonical_address="AHCI:0000:00:1f.2 Port:1",
+        )]
+        TopologyMapper.populate_chassis_from_snapshot(config, snapshot, [])
+        self.assertEqual(config.compartments[0].slots[0].serial, "")
+
+    def test_population_preserves_saved_assignments_and_does_not_duplicate_them(self):
+        config = ChassisConfig(compartments=[
+            Compartment(id="front", name="Front", slots=[
+                BaySlot(slot_id="Slot 00"), BaySlot(slot_id="Slot 01", serial="A"),
+            ]),
+        ])
+        snapshot = HardwareTopologySnapshot(drives=[
+            DiscoveredDrive(serial="A", compartment_id="front", slot_raw=0,
+                            canonical_address="Enc:0x5000000000000001 Slot:0"),
+        ])
+        TopologyMapper.populate_chassis_from_snapshot(config, snapshot, [])
+        self.assertEqual([s.serial for s in config.compartments[0].slots], ["", "A"])
+
+    def test_review_proposes_reordered_bays_and_duplicate_removal_without_mutating_saved_layout(self):
+        wwn = "0x5000000000000001"
+        slots = [
+            BaySlot(slot_id="Slot 00", serial="B", address=f"Enc:{wwn} Slot:1"),
+            BaySlot(slot_id="Slot 01", serial="A", address=f"Enc:{wwn} Slot:0"),
+            BaySlot(slot_id="Slot 02", serial="A", address=f"Enc:{wwn} Slot:0"),
+        ]
+        config = ChassisConfig(compartments=[Compartment(id="front", name="Front", slots=slots)])
+        before = config.model_dump_json()
+        snapshot = HardwareTopologySnapshot(drives=[
+            DiscoveredDrive(serial="A", slot_raw=0, canonical_address=f"Enc:{wwn} Slot:0"),
+            DiscoveredDrive(serial="B", slot_raw=1, canonical_address=f"Enc:{wwn} Slot:1"),
+        ])
+
+        proposed, changes, warnings = TopologyMapper.propose_drift_resolution(config, snapshot)
+
+        self.assertEqual(config.model_dump_json(), before)
+        self.assertEqual([s.serial for s in proposed.compartments[0].slots], ["A", "B", ""])
+        self.assertEqual(proposed.compartments[0].slots[2].address, f"Enc:{wwn} Slot:2")
+        self.assertEqual(len(changes), 3)
+        self.assertEqual(warnings, [])
+
+    def test_review_preserves_ambiguous_and_offline_assignments(self):
+        config = ChassisConfig(compartments=[
+            Compartment(id="front", name="Front", slots=[BaySlot(slot_id="Slot 00", serial="A")]),
+            Compartment(id="shelf", name="Shelf", is_external=True, is_powered_on=False,
+                        enclosure_wwn="0x5000000000000002",
+                        slots=[BaySlot(slot_id="Slot 00", serial="B")]),
+        ])
+        before = config.model_dump_json()
+        proposed, changes, warnings = TopologyMapper.propose_drift_resolution(config, HardwareTopologySnapshot())
+        self.assertEqual(proposed.model_dump_json(), before)
+        self.assertEqual(changes, [])
+        self.assertTrue(any("Front" in warning for warning in warnings))
 
 
 if __name__ == "__main__":

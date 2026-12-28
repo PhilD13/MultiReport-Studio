@@ -56,9 +56,9 @@ Each calibration button illuminates an amber lightbulb icon with a 60-second aut
 
 ---
 
-## 4. Immutable Canonical Hardware Addressing
+## 4. Observed Hardware Addressing
 
-Cosmetic bay labels (`Slot 00`, `Rear Bay 12`) can change, but electrical physical paths do not. MultiReport Studio identifies every slot using immutable canonical hardware addresses:
+Bay labels describe the physical layout. Hardware addresses are observations and can change after a reboot, bus reset, or hardware change; they are not permanent identities. An enclosure WWN and its hardware slot number can help identify a bay when available. Other addresses may require manual verification:
 
 * **SCSI Enclosure Services (SES)**: `Enc:<WWN_or_ID> Slot:<NUM>`
   - Example: `Enc:0x5003048001dc1a3f Slot:0` (Identifies expander WWN and physical slot number).
@@ -68,6 +68,8 @@ Cosmetic bay labels (`Slot 00`, `Rear Bay 12`) can change, but electrical physic
   - Example: `AHCI:0000:00:1f.2 Port:1` (Motherboard SATA header for rear boot caddies).
 * **PCIe NVMe Slots**: `NVMe:<PCI_BDF> NS:<NUM>`
   - Example: `NVMe:0000:01:00.0 NS:1` (U.2 / M.2 PCIe carrier slot).
+
+Use **Review Bay Assignments** in the layout builder to inspect proposed corrections before saving. Proposals require an identifiable enclosure and unambiguous numbered slots; assignments without enough evidence remain unchanged and can be edited manually. Check the physical labels and addresses before approving a proposal.
 
 ---
 

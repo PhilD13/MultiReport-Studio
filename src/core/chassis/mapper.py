@@ -45,6 +45,11 @@ def normalize_address(addr: str) -> str:
     return re.sub(r'\s+', ' ', addr.strip().upper())
 
 
+def enclosure_wwn_from_address(address: str) -> str:
+    match = re.search(r'\bENC:((?:0X)?[0-9A-F]{12,})\b', normalize_address(address))
+    return normalize_wwn(match.group(1)) if match else ""
+
+
 def addresses_match(addr1: str, addr2: str) -> bool:
     """
     Determines whether two hardware addresses point to the exact same electrical location.
@@ -68,34 +73,16 @@ def addresses_match(addr1: str, addr2: str) -> bool:
             if m1_enc and m2_enc:
                 e1 = m1_enc.group(1)
                 e2 = m2_enc.group(1)
-                w1 = normalize_wwn(e1)
-                w2 = normalize_wwn(e2)
-                if (w1 and w2 and w1 == w2) or e1 == e2 or e1 in e2 or e2 in e1:
+                w1 = normalize_wwn(e1) if re.fullmatch(r'(?:0X)?[0-9A-F]{12,}', e1) else ""
+                w2 = normalize_wwn(e2) if re.fullmatch(r'(?:0X)?[0-9A-F]{12,}', e2) else ""
+                def enclosure_alias(value: str) -> str:
+                    match = re.fullmatch(r'HOST(\d+)_(\d+:\d+:\d+:\d+)', value)
+                    return match.group(2) if match and match.group(2).split(":")[0] == match.group(1) else value
+
+                e1_alias = enclosure_alias(e1)
+                e2_alias = enclosure_alias(e2)
+                if (w1 and w2 and w1 == w2) or e1_alias == e2_alias:
                     return True
-
-    # 2. Compare AHCI SATA Port Addresses: AHCI:<BDF> Port:<NUM>
-    if "AHCI:" in n1 and "AHCI:" in n2:
-        m1_port = re.search(r'PORT:(\d+)', n1)
-        m2_port = re.search(r'PORT:(\d+)', n2)
-        if m1_port and m2_port and m1_port.group(1) == m2_port.group(1):
-            return True
-
-    # 3. Compare Direct HBA Target Addresses: HBA:<BDF> Target:<NUM>
-    if "HBA:" in n1 and "HBA:" in n2:
-        m1_tgt = re.search(r'TARGET:(\d+)', n1)
-        m2_tgt = re.search(r'TARGET:(\d+)', n2)
-        if m1_tgt and m2_tgt and m1_tgt.group(1) == m2_tgt.group(1):
-            return True
-
-    # 4. Compare PCIe NVMe Addresses: NVME:<BDF> NS:<NUM>
-    if "NVME:" in n1 and "NVME:" in n2:
-        m1_ns = re.search(r'NS:(\d+)', n1)
-        m2_ns = re.search(r'NS:(\d+)', n2)
-        if m1_ns and m2_ns and m1_ns.group(1) == m2_ns.group(1):
-            m1_bdf = re.search(r'NVME:([0-9a-fA-F:\.]+)', n1)
-            m2_bdf = re.search(r'NVME:([0-9a-fA-F:\.]+)', n2)
-            if m1_bdf and m2_bdf and m1_bdf.group(1) == m2_bdf.group(1):
-                return True
 
     return False
 
@@ -218,6 +205,23 @@ class TopologyMapper:
                         if is_same_address:
                             summary.aligned_count += 1
                         else:
+                            if not (
+                                enclosure_wwn_from_address(slot_addr)
+                                and enclosure_wwn_from_address(live_location_of_drive.canonical_address)
+                            ):
+                                summary.has_drift = True
+                                summary.unresolved_count += 1
+                                summary.reports.append(SlotDriftReport(
+                                    compartment_id=comp.id,
+                                    compartment_name=comp.name,
+                                    slot_id=slot.slot_id,
+                                    drift_type=DriftType.UNRESOLVED,
+                                    expected_serial=exp_sn,
+                                    address=slot_addr,
+                                    detected_address=live_location_of_drive.canonical_address,
+                                    details=f"Drive S/N: {exp_sn} has a different hardware address; its physical bay needs review."
+                                ))
+                                continue
                             summary.has_drift = True
                             summary.moved_count += 1
                             curr_addr = live_location_of_drive.canonical_address or live_location_of_drive.bay_label
@@ -293,64 +297,108 @@ class TopologyMapper:
         return summary
 
     @classmethod
-    def apply_drift_resolution(
-        cls,
-        saved_config: ChassisConfig,
-        snapshot: HardwareTopologySnapshot
-    ) -> bool:
-        """
-        Updates saved configuration to match live snapshot hardware locations.
-        Preserves user-customized bay names (slot_id) while stamping canonical addresses
-        and aligning matching drive serials.
-        """
-        live_by_address = {normalize_address(d.canonical_address): d for d in snapshot.drives if d.canonical_address}
-        live_by_serial = {normalize_serial(d.serial): d for d in snapshot.drives if d.serial}
-        live_by_comp_and_idx: Dict[Tuple[str, int], DiscoveredDrive] = {
-            (d.compartment_id, d.slot_normalized): d for d in snapshot.drives
-        }
+    def propose_drift_resolution(
+        cls, saved_config: ChassisConfig, snapshot: HardwareTopologySnapshot
+    ) -> Tuple[ChassisConfig, List[Tuple[str, str, str, str, str, str]], List[str]]:
+        """Build a reviewable proposal only for bays with an identifiable SES enclosure."""
+        proposed = saved_config.model_copy(deep=True)
+        changes: List[Tuple[str, str, str, str, str, str]] = []
+        warnings: List[str] = []
+        serial_counts: Dict[str, int] = {}
+        for drive in snapshot.drives:
+            serial = normalize_serial(drive.serial)
+            if serial:
+                serial_counts[serial] = serial_counts.get(serial, 0) + 1
 
-        for comp in saved_config.compartments:
-            if comp.is_external and not comp.is_powered_on:
+        for comp in proposed.compartments:
+            saved_wwns = {enclosure_wwn_from_address(slot.address) for slot in comp.slots}
+            saved_wwns.discard("")
+            if comp.enclosure_wwn:
+                saved_wwns.add(normalize_wwn(comp.enclosure_wwn))
+            if len(saved_wwns) != 1:
+                warnings.append(f"{comp.name}: enclosure identity is unavailable or ambiguous.")
                 continue
-
-            for slot_pos, slot in enumerate(comp.slots):
-                matched_live: Optional[DiscoveredDrive] = None
-
-                # 1. Match by canonical address
-                if slot.address:
-                    norm_addr = normalize_address(slot.address)
-                    matched_live = live_by_address.get(norm_addr)
-                    if not matched_live:
-                        for l_addr, l_drive in live_by_address.items():
-                            if addresses_match(slot.address, l_addr):
-                                matched_live = l_drive
-                                break
-
-                # 2. Match by serial if slot was assigned a serial
-                if not matched_live and slot.serial:
-                    matched_live = live_by_serial.get(normalize_serial(slot.serial))
-
-                # 3. Sequential fallback within compartment (resolves rear boot caddies 0 and 1)
-                if not matched_live:
-                    matched_live = live_by_comp_and_idx.get((comp.id, slot_pos))
-
-                # 4. Numeric slot index fallback
-                if not matched_live:
-                    hw_num = get_hw_slot_from_slot(slot, fallback=slot_pos)
-                    matched_live = live_by_comp_and_idx.get((comp.id, hw_num))
-
-                if matched_live:
-                    slot.serial = matched_live.serial
-                    slot.model = matched_live.model
-                    slot.device_path = matched_live.device_path
-                    slot.address = matched_live.canonical_address or slot.address
-                    slot.slot_type = matched_live.slot_type
-                    slot.has_led = matched_live.has_led
-                    slot.illumination_mode = matched_live.illumination_mode
-                    if matched_live.location_guide:
-                        slot.location_guide = matched_live.location_guide
-
-        return True
+            wwn = next(iter(saved_wwns))
+            drives = [
+                d for d in snapshot.drives
+                if (normalize_wwn(d.enclosure_wwn) if d.enclosure_wwn else enclosure_wwn_from_address(d.canonical_address)) == wwn
+            ]
+            if not drives:
+                if not comp.is_external or any(d.is_external for d in snapshot.drives):
+                    warnings.append(f"{comp.name}: no drives with a matching enclosure identity were found.")
+                continue
+            numbered_slots: Dict[int, BaySlot] = {}
+            for slot in comp.slots:
+                numbers = re.findall(r'\d+', slot.slot_id)
+                if len(numbers) != 1:
+                    break
+                number = int(numbers[0])
+                if "QNAP" in comp.name.upper() or "REXP" in comp.name.upper():
+                    number -= 1
+                if number in numbered_slots:
+                    break
+                numbered_slots[number] = slot
+            else:
+                live_by_slot: Dict[int, DiscoveredDrive] = {}
+                for drive in drives:
+                    match = re.search(r'\bSLOT:(\d+)\b', normalize_address(drive.canonical_address))
+                    serial = normalize_serial(drive.serial)
+                    if (
+                        not match or int(match.group(1)) != drive.slot_raw
+                        or drive.slot_raw in live_by_slot or not serial
+                        or serial_counts.get(serial) != 1
+                        or drive.slot_raw not in numbered_slots
+                    ):
+                        break
+                    live_by_slot[drive.slot_raw] = drive
+                else:
+                    other_serials = {
+                        normalize_serial(s.serial)
+                        for other in proposed.compartments if other is not comp
+                        for s in other.slots if s.serial
+                    }
+                    if any(normalize_serial(d.serial) in other_serials for d in drives):
+                        warnings.append(f"{comp.name}: a detected drive is assigned to another compartment.")
+                        continue
+                    live_serials = {normalize_serial(d.serial) for d in drives}
+                    for number, slot in numbered_slots.items():
+                        drive = live_by_slot.get(number)
+                        old_serial = normalize_serial(slot.serial)
+                        if drive:
+                            new_serial = normalize_serial(drive.serial)
+                            if old_serial != new_serial or not addresses_match(slot.address, drive.canonical_address):
+                                changes.append((comp.name, slot.slot_id, old_serial, new_serial, slot.address, drive.canonical_address))
+                                slot.serial = new_serial
+                                slot.address = drive.canonical_address
+                                slot.model = drive.model
+                                slot.device_path = drive.device_path
+                                slot.capacity = drive.capacity_human
+                                slot.pool = ""
+                                slot.temp = drive.temperature_c
+                                slot.led_color = "grey"
+                                slot.is_mounted = False
+                                slot.mount_point = ""
+                                slot.slot_type = drive.slot_type
+                                slot.has_led = drive.has_led
+                                slot.illumination_mode = drive.illumination_mode
+                                slot.location_guide = drive.location_guide
+                        elif old_serial and old_serial in live_serials:
+                            changes.append((comp.name, slot.slot_id, old_serial, "", slot.address, f"Enc:0x{wwn.lower()} Slot:{number}"))
+                            slot.serial = ""
+                            slot.device_path = ""
+                            slot.model = ""
+                            slot.capacity = ""
+                            slot.pool = ""
+                            slot.temp = None
+                            slot.led_color = "grey"
+                            slot.address = f"Enc:0x{wwn.lower()} Slot:{number}"
+                            slot.is_mounted = False
+                            slot.mount_point = ""
+                    continue
+                warnings.append(f"{comp.name}: live slot or drive identity is incomplete or ambiguous.")
+                continue
+            warnings.append(f"{comp.name}: bay labels do not uniquely identify hardware slots.")
+        return proposed, changes, warnings
 
     @classmethod
     def detect_unmapped_shelves(
@@ -638,53 +686,81 @@ class TopologyMapper:
         disk_map = {normalize_serial(d.serial): d for d in disks if d.serial}
         mapped_count = 0
 
-        drives_by_address = {normalize_address(d.canonical_address): d for d in snapshot.drives if d.canonical_address}
-        drives_by_serial = {normalize_serial(d.serial): d for d in snapshot.drives if d.serial}
-        drives_by_comp_and_idx: Dict[Tuple[str, int], DiscoveredDrive] = {
-            (d.compartment_id, d.slot_normalized): d for d in snapshot.drives
-        }
-        drives_by_comp_and_raw: Dict[Tuple[str, int], DiscoveredDrive] = {
-            (d.compartment_id, d.slot_raw): d for d in snapshot.drives
-        }
-
-        has_discrete_hba = any(c.tool in ("sas2ircu", "sas3ircu", "storcli") for c in snapshot.controllers)
+        serial_counts: Dict[str, int] = {}
+        for drive in snapshot.drives:
+            serial = normalize_serial(drive.serial)
+            if serial:
+                serial_counts[serial] = serial_counts.get(serial, 0) + 1
+        assigned_serials: Set[str] = set()
+        existing_serial_slots: Dict[str, List[BaySlot]] = {}
+        for compartment in chassis.compartments:
+            for existing_slot in compartment.slots:
+                serial = normalize_serial(existing_slot.serial)
+                if serial:
+                    existing_serial_slots.setdefault(serial, []).append(existing_slot)
 
         for comp in chassis.compartments:
-            # Bind compartment enclosure WWN if matching enclosure found
-            for enc in snapshot.enclosures:
-                if enc.enclosure_id == comp.id or (comp.enclosure_wwn and normalize_wwn(comp.enclosure_wwn) == normalize_wwn(enc.wwn)):
-                    comp.enclosure_wwn = enc.wwn
-                    break
+            if not comp.enclosure_wwn and not any(slot.serial for slot in comp.slots):
+                matching_wwns = {
+                    normalize_wwn(enc.wwn) for enc in snapshot.enclosures
+                    if enc.enclosure_id == comp.id and enc.wwn
+                }
+                if len(matching_wwns) == 1:
+                    comp.enclosure_wwn = f"0x{next(iter(matching_wwns)).lower()}"
 
-            for slot_pos, slot in enumerate(comp.slots):
-                matched_d: Optional[DiscoveredDrive] = None
+            if comp.is_external and not comp.is_powered_on:
+                continue
 
-                # 1. Match by canonical address
-                if slot.address:
-                    matched_d = drives_by_address.get(normalize_address(slot.address))
+            comp_wwn = normalize_wwn(comp.enclosure_wwn)
+            comp_drives = [
+                d for d in snapshot.drives
+                if (
+                    (comp_wwn and (normalize_wwn(d.enclosure_wwn) or enclosure_wwn_from_address(d.canonical_address)) == comp_wwn)
+                    or (not comp_wwn and d.compartment_id == comp.id)
+                )
+            ]
+            enclosure_groups = set()
+            for drive in comp_drives:
+                address_match = re.search(r'\bENC:([^\s]+)', normalize_address(drive.canonical_address))
+                drive_wwn = normalize_wwn(drive.enclosure_wwn) or enclosure_wwn_from_address(drive.canonical_address)
+                identity = drive_wwn or (address_match.group(1) if address_match else drive.enclosure_id)
+                if identity:
+                    enclosure_groups.add((identity, drive.controller_index if not drive_wwn else None))
+            if len(enclosure_groups) > 1:
+                continue
+            for slot in comp.slots:
+                numbers = re.findall(r'\d+', slot.slot_id)
+                if comp.id == "onboard" and slot.address:
+                    candidates = [
+                        d for d in snapshot.drives
+                        if normalize_address(d.canonical_address) == normalize_address(slot.address)
+                    ]
+                elif len(numbers) == 1:
+                    number = int(numbers[0])
+                    if "QNAP" in comp.name.upper() or "REXP" in comp.name.upper():
+                        number -= 1
+                    candidates = [
+                        d for d in comp_drives
+                        if d.slot_raw == number and re.search(
+                            rf'\bSLOT:{number}\b', normalize_address(d.canonical_address)
+                        )
+                    ]
+                else:
+                    candidates = []
 
-                # 2. Match by serial if slot was assigned a serial
-                if not matched_d and slot.serial:
-                    matched_d = drives_by_serial.get(normalize_serial(slot.serial))
-
-                # 3. Match by normalized index in compartment
-                if not matched_d:
-                    matched_d = drives_by_comp_and_idx.get((comp.id, slot_pos))
-
-                # 4. Match by raw slot number (for expansion shelves)
-                if not matched_d:
-                    s_num = get_hw_slot_from_slot(slot, fallback=slot_pos)
-                    hw_target = (s_num - 1) if ("QNAP" in comp.name or "REXP" in comp.name) else s_num
-                    matched_d = drives_by_comp_and_raw.get((comp.id, hw_target))
-
-                # 5. Onboard fallback: for onboard/laptop systems without discrete HBAs
-                if not matched_d and (not has_discrete_hba or comp.id in ("onboard", "boot")):
-                    primary_unassigned = [d for d in snapshot.drives if not d.is_external]
-                    if slot_pos < len(primary_unassigned):
-                        matched_d = primary_unassigned[slot_pos]
+                matched_d = candidates[0] if len(candidates) == 1 else None
+                if matched_d:
+                    serial = normalize_serial(matched_d.serial)
+                    if (
+                        not serial or serial_counts.get(serial) != 1 or serial in assigned_serials
+                        or (slot.serial and normalize_serial(slot.serial) != serial)
+                        or any(existing is not slot for existing in existing_serial_slots.get(serial, []))
+                    ):
+                        matched_d = None
 
                 if matched_d:
                     clean_sn = normalize_serial(matched_d.serial)
+                    assigned_serials.add(clean_sn)
                     slot.serial = clean_sn
                     slot.model = matched_d.model
                     slot.address = matched_d.canonical_address or slot.address
@@ -707,13 +783,4 @@ class TopologyMapper:
                         slot.led_color = "grey"
 
                     mapped_count += 1
-                else:
-                    slot.serial = ""
-                    slot.model = ""
-                    slot.device_path = ""
-                    slot.capacity = ""
-                    slot.pool = ""
-                    slot.temp = None
-                    slot.led_color = "grey"
-
         return mapped_count

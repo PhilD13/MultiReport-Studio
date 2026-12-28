@@ -27,6 +27,7 @@ class DriftType(str, Enum):
     REPLACED = "REPLACED"                  # A different drive serial is in this hardware address
     MISSING = "MISSING"                    # The drive expected at this address is missing/pulled
     NEW_UNASSIGNED = "NEW_UNASSIGNED"      # A drive is detected in a previously unassigned address
+    UNRESOLVED = "UNRESOLVED"              # Current and saved locations cannot be reliably compared
     STANDBY_SHELF = "STANDBY_SHELF"        # External shelf is powered off (audit skipped)
 
 
@@ -52,6 +53,7 @@ class ChassisDriftSummary:
     replaced_count: int = 0
     missing_count: int = 0
     new_count: int = 0
+    unresolved_count: int = 0
     standby_shelves_count: int = 0
     standby_shelves: List[str] = field(default_factory=list)
     reports: List[SlotDriftReport] = field(default_factory=list)

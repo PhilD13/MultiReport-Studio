@@ -142,6 +142,9 @@ def render_case_builder_view(
 
                 with ui.row().classes("items-center gap-2 flex-wrap"):
                     async def run_auto_detect():
+                        if is_scanning["active"]:
+                            ui.notify("A hardware scan is already running.", type="info")
+                            return
                         auto_btn.props("loading")
                         is_scanning["active"] = True
                         refresh_view(render_controllers_strip)
@@ -161,9 +164,9 @@ def render_case_builder_view(
 
                             rec_cfg, rec_msg = TopologyMapper.auto_detect_layout(snapshot, disks, pools)
                         except Exception as e:
-                            logger.error(f"Auto-detect error: {e}")
-                            rec_cfg = None
-                            rec_msg = str(e)
+                            logger.exception("Auto-detect failed")
+                            ui.notify(f"Auto-detect failed: {e}", type="negative")
+                            return
                         finally:
                             auto_btn.props(remove="loading")
                             is_scanning["active"] = False
@@ -186,6 +189,9 @@ def render_case_builder_view(
                     ).props("dense flat color=indigo text-xs")
 
                     async def run_drift_check():
+                        if is_scanning["active"]:
+                            ui.notify("A hardware scan is already running.", type="info")
+                            return
                         drift_btn.props("loading")
                         is_scanning["active"] = True
                         refresh_view(render_controllers_strip)
@@ -205,10 +211,13 @@ def render_case_builder_view(
                             summary = TopologyMapper.audit_drift(chassis_engine.config, snapshot)
                             drift_state["summary"] = summary
                         except Exception as e:
-                            logger.error(f"Drift check error: {e}")
+                            logger.exception("Hardware drift check failed")
+                            ui.notify(f"Hardware drift check failed: {e}", type="negative")
+                            return
                         finally:
                             drift_btn.props(remove="loading")
                             is_scanning["active"] = False
+                            refresh_view(render_controllers_strip)
 
                         unmapped_shelves_state.clear()
                         unmapped_shelves_state.extend(TopologyMapper.detect_unmapped_shelves(chassis_engine.config, snapshot_state["snapshot"]))
@@ -221,7 +230,7 @@ def render_case_builder_view(
                         if drift_state["summary"]:
                             s = drift_state["summary"]
                             if s.has_drift:
-                                ui.notify(f"Hardware drift detected ({s.moved_count} moved, {s.replaced_count} replaced).", type="warning")
+                                ui.notify(f"Hardware review needed ({s.moved_count} moved, {s.replaced_count} replaced, {s.unresolved_count} unresolved).", type="warning")
                             elif s.standby_shelves_count > 0:
                                 ui.notify(f"Hardware aligned (Note: {s.standby_shelves_count} external shelf/shelves in standby).", type="info")
                             else:
@@ -229,6 +238,11 @@ def render_case_builder_view(
 
                     drift_btn = ui.button("Check Hardware Drift", icon="fact_check", on_click=run_drift_check).props("dense flat color=teal text-xs")
 
+                    async def refresh_hardware():
+                        await initial_chassis_probe()
+
+                    ui.button("Refresh Hardware", icon="refresh", on_click=refresh_hardware).props("dense flat color=blue-8 text-xs")
+                    ui.button("Review Bay Assignments", icon="manage_search", on_click=lambda: review_corrections()).props("dense flat color=amber-9 text-xs")
                     ui.button("Calibrate Backplane LEDs", icon="tune", on_click=lambda: open_calibration_wizard()).props("dense flat color=indigo-9 text-xs")
                     ui.button("Save as New Preset", icon="bookmark_add", on_click=lambda: save_preset_dialog.open()).props("dense flat color=purple-8 text-xs")
                     ui.button("Add Compartment", icon="add_box", on_click=lambda: add_comp_dialog.open()).props("dense flat color=secondary text-xs")
@@ -378,7 +392,20 @@ def render_case_builder_view(
                     chassis_engine.config.compartments.append(new_comp)
 
                     if snapshot_state["snapshot"]:
-                        TopologyMapper.populate_chassis_from_snapshot(chassis_engine.config, snapshot_state["snapshot"], disks)
+                        reserved = {
+                            normalize_serial(slot.serial)
+                            for comp in chassis_engine.config.compartments if comp is not new_comp
+                            for slot in comp.slots if slot.serial
+                        }
+                        available_snapshot = snapshot_state["snapshot"].model_copy(update={
+                            "drives": [
+                                drive for drive in snapshot_state["snapshot"].drives
+                                if normalize_serial(drive.serial) not in reserved
+                            ]
+                        })
+                        TopologyMapper.populate_chassis_from_snapshot(
+                            ChassisConfig(compartments=[new_comp]), available_snapshot, disks
+                        )
 
                     chassis_engine.save_config()
                     add_shelf_dialog.close()
@@ -404,7 +431,6 @@ def render_case_builder_view(
                         with ui.row().classes("justify-center items-center gap-3 w-full py-2"):
                             ui.spinner("dots", size="2rem", color="primary")
                             ui.label("Enumerating storage controllers and SAS backplanes...").classes("text-xs text-slate-600 font-semibold animate-pulse")
-                    return
 
                 if snapshot and snapshot.controllers:
                     with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm gap-2"):
@@ -638,6 +664,46 @@ def render_case_builder_view(
         # =========================================================
         drift_banner_container = ui.column().classes("w-full")
 
+        def review_corrections():
+            snapshot = snapshot_state["snapshot"]
+            if not snapshot:
+                ui.notify("Scan the hardware before reviewing bay assignments.", type="warning")
+                return
+            baseline = chassis_engine.config.model_dump_json()
+            proposed, changes, warnings = TopologyMapper.propose_drift_resolution(chassis_engine.config, snapshot)
+            with ui.dialog() as dialog, ui.card().classes("w-[760px] max-w-full p-5 gap-3"):
+                ui.label("Review Proposed Bay Corrections").classes("text-lg font-bold")
+                ui.label("No changes are saved until you approve them. Uncertain assignments remain unchanged.").classes("text-xs text-slate-600")
+                with ui.column().classes("w-full max-h-96 overflow-auto gap-1"):
+                    if not changes:
+                        ui.label("No corrections can be proposed from the available evidence.").classes("text-sm")
+                    for compartment, bay, old, new, old_address, new_address in changes:
+                        ui.label(f"{compartment} / {bay}: {old or 'Empty'} → {new or 'Empty'}").classes("text-xs font-mono")
+                        if old_address != new_address:
+                            ui.label(f"{old_address or 'No address'} → {new_address or 'No address'}").classes("text-xs font-mono text-slate-500")
+                    for warning in warnings:
+                        ui.label(warning).classes("text-xs text-amber-800")
+                with ui.row().classes("justify-end w-full"):
+                    ui.button("Cancel", on_click=dialog.close).props("flat")
+                    if changes:
+                        def save_reviewed():
+                            if snapshot_state["snapshot"] is not snapshot or chassis_engine.config.model_dump_json() != baseline:
+                                ui.notify("The layout or hardware snapshot changed. Review the corrections again.", type="warning")
+                                dialog.close()
+                                return
+                            if not chassis_engine.save_config(proposed):
+                                ui.notify("Failed to save the reviewed layout. Check permissions.", type="negative")
+                                return
+                            drift_state["summary"] = None
+                            dialog.close()
+                            refresh_view(render_drift_banner)
+                            refresh_view(render_calibration_cluster)
+                            refresh_view(render_editor)
+                            ui.notify("Reviewed bay corrections saved.", type="positive")
+
+                        ui.button("Save Reviewed Corrections", on_click=save_reviewed).props("color=primary")
+            dialog.open()
+
         @ui.refreshable
         def render_drift_banner():
             drift_banner_container.clear()
@@ -655,22 +721,9 @@ def render_case_builder_view(
                             with ui.row().classes("items-center gap-2 text-amber-900 font-bold"):
                                 ui.icon("warning", size="1.6rem").classes("text-amber-600")
                                 ui.label("Physical Hardware Drift Detected").classes("text-base")
-                                ui.badge(f"{summary.moved_count} Moved | {summary.replaced_count} Replaced", color="amber-9").props("text-color=white text-xs")
+                                ui.badge(f"{summary.moved_count} Moved | {summary.replaced_count} Replaced | {summary.unresolved_count} Unresolved", color="amber-9").props("text-color=white text-xs")
 
-                            def resolve_drift():
-                                if snapshot_state["snapshot"]:
-                                    TopologyMapper.apply_drift_resolution(chassis_engine.config, snapshot_state["snapshot"])
-                                ok = chassis_engine.save_config()
-                                drift_state["summary"] = None
-                                render_drift_banner.refresh()
-                                render_calibration_cluster.refresh()
-                                render_editor.refresh()
-                                if ok:
-                                    ui.notify("Updated saved layout to match current physical hardware positions!", type="positive")
-                                else:
-                                    ui.notify("Failed to save resolved layout to disk! Check permissions.", type="negative")
-
-                            ui.button("Update Layout to Match Hardware", icon="sync", on_click=resolve_drift).props("dense color=amber-9 text-xs")
+                            ui.button("Review Proposed Corrections", icon="fact_check", on_click=review_corrections).props("dense color=amber-9 text-xs")
 
                         with ui.column().classes("gap-1 mt-1"):
                             for r in summary.reports:
@@ -799,8 +852,8 @@ def render_case_builder_view(
 
                 def close_auto_dialog():
                     auto_detect_dialog.close()
-                    render_controllers_strip.refresh()
-                    render_editor.refresh()
+                    refresh_view(render_controllers_strip)
+                    refresh_view(render_editor)
 
                 ui.button(icon="close", on_click=close_auto_dialog).props("flat dense round")
 
@@ -872,7 +925,7 @@ def render_case_builder_view(
                         ).classes("w-full bg-white").props("dense outlined text-xs")
 
                 with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2 flex-wrap gap-2"):
-                    ui.button("Cancel", on_click=close_auto_dialog).props("flat dense text-xs")
+                    ui.button("Continue Without Changing Layout", on_click=close_auto_dialog).props("flat dense text-xs")
 
                     with ui.row().classes("gap-2 items-center"):
                         def launch_custom_wizard():
@@ -1586,13 +1639,21 @@ def render_case_builder_view(
 
                                         # Canonical Hardware Address Badge
                                         if slot.address:
-                                            ui.label(slot.address).classes("font-mono text-[9px] text-slate-500 truncate w-full").tooltip(f"Immutable Physical Address: {slot.address}")
+                                            ui.label(slot.address).classes("font-mono text-[9px] text-slate-500 truncate w-full").tooltip(f"Observed Hardware Address: {slot.address}")
                                         else:
                                             ui.label("Address Unassigned").classes("text-[9px] text-slate-400 italic")
 
                                         # Drive Assignment with Canonical Address Pre-Stamping
                                         def assign_drive(selected_serial: str, target_slot: BaySlot = slot):
                                             clean = normalize_serial(selected_serial)
+                                            if clean and any(
+                                                other is not target_slot and normalize_serial(other.serial) == clean
+                                                for compartment in chassis_engine.config.compartments
+                                                for other in compartment.slots
+                                            ):
+                                                ui.notify("This drive is already assigned to another bay. Unassign it there first.", type="warning")
+                                                refresh_view(render_editor)
+                                                return
                                             target_slot.serial = clean
                                             if clean:
                                                 d = next((x for x in disks if serials_match(x.serial, clean)), None)
@@ -1671,28 +1732,34 @@ def render_case_builder_view(
 
         # Initial controller & layout probe on mount with non-blocking loading spinner
         async def initial_chassis_probe():
+            if is_scanning["active"]:
+                ui.notify("A hardware scan is already running.", type="info")
+                return
             is_scanning["active"] = True
-            render_controllers_strip.refresh()
-            render_editor.refresh()
+            refresh_view(render_controllers_strip)
+            refresh_view(render_editor)
 
-            snapshot = await HardwareScanner.scan()
-            snapshot_state["snapshot"] = snapshot
-            StateCacheManager.save_topology(snapshot)
-
-            disks = await hal.get_disks()
-            pools = await hal.get_zpools()
-            cached_telemetry["disks"] = disks
-            cached_telemetry["pools"] = pools
-            StateCacheManager.save_telemetry(disks, pools)
-
-            chassis_engine.enrich_with_telemetry(disks, pools)
-
-            unmapped_shelves_state.clear()
-            unmapped_shelves_state.extend(TopologyMapper.detect_unmapped_shelves(chassis_engine.config, snapshot))
-            is_scanning["active"] = False
-
-            render_controllers_strip.refresh()
-            render_calibration_cluster.refresh()
-            await render_editor()
+            try:
+                snapshot = await HardwareScanner.scan()
+                disks = await hal.get_disks()
+                pools = await hal.get_zpools()
+                snapshot_state["snapshot"] = snapshot
+                drift_state["summary"] = None
+                StateCacheManager.save_topology(snapshot)
+                cached_telemetry["disks"] = disks
+                cached_telemetry["pools"] = pools
+                StateCacheManager.save_telemetry(disks, pools)
+                chassis_engine.enrich_with_telemetry(disks, pools)
+                unmapped_shelves_state.clear()
+                unmapped_shelves_state.extend(TopologyMapper.detect_unmapped_shelves(chassis_engine.config, snapshot))
+            except Exception as e:
+                logger.exception("Hardware refresh failed")
+                ui.notify(f"Hardware refresh failed: {e}", type="negative")
+            finally:
+                is_scanning["active"] = False
+                refresh_view(render_controllers_strip)
+                refresh_view(render_calibration_cluster)
+                refresh_view(render_drift_banner)
+                await render_editor()
 
         ui.timer(0.1, initial_chassis_probe, once=True)
