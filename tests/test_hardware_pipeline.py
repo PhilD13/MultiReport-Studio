@@ -499,6 +499,29 @@ class TestChassisLayoutRegression(unittest.TestCase):
         self.assertEqual([slot.serial for slot in slots], ["FRONT001", ""])
 
     @unittest.expectedFailure
+    def test_sc847_sparse_drives_follow_hardware_bay_labels(self):
+        config = ChassisCatalog.get_preset_by_id("supermicro_sc847_36bay")
+        self.assertIsNotNone(config)
+        assert config is not None
+        snapshot = HardwareTopologySnapshot(
+            controllers=[ControllerDevice(tool="sas2ircu")],
+            drives=[
+                DiscoveredDrive(
+                    serial=f"FRONT{number:02}", compartment_id="front",
+                    slot_raw=number, slot_normalized=number,
+                    canonical_address=f"Enc:0x5000000000000001 Slot:{number}",
+                )
+                for number in (0, 5)
+            ],
+        )
+
+        TopologyMapper.populate_chassis_from_snapshot(config, snapshot, [])
+
+        front = next(c for c in config.compartments if c.id == "front")
+        occupied = {slot.slot_id: slot.serial for slot in front.slots if slot.serial}
+        self.assertEqual(occupied, {"Slot 00": "FRONT00", "Slot 05": "FRONT05"})
+
+    @unittest.expectedFailure
     def test_controller_and_enclosure_ids_do_not_match_by_partial_address(self):
         self.assertFalse(addresses_match("HBA:01:00.0 Target:0", "HBA:02:00.0 Target:0"))
         self.assertFalse(addresses_match("AHCI:00:17.0 Port:1", "AHCI:00:1f.2 Port:1"))
