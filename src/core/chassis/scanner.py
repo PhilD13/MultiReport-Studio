@@ -552,6 +552,7 @@ class HardwareScanner:
 
                 for i in range(1, len(blocks), 2):
                     block_content = blocks[i + 1] if (i + 1) < len(blocks) else ""
+                    block_content = block_content.split("Device is a", 1)[0]
                     enc_m = re.search(r'Enclosure\s*#\s*:\s*(\d+)', block_content)
                     slot_m = re.search(r'Slot\s*#\s*:\s*(\d+)', block_content)
                     sas_m = re.search(r'^\s*SAS Address\s*:\s*(\S+)', block_content, re.MULTILINE)

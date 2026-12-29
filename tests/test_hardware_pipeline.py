@@ -285,6 +285,12 @@ Device is a Hard disk
   Slot # : 5
   Model Number : TEST DISK
   Serial No : DUPLICATE
+Device is a Enclosure services device
+  Enclosure # : 1
+  Slot # : 6
+  SAS Address : 9999999-9-9999-9999
+  Model Number : SAS3x28
+  Serial No : EXPANDER
 """
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -323,6 +329,7 @@ Device is a Hard disk
         self.assertEqual(drives["UNIQUE"].sas_address, "1234567-8-9000-0000")
         self.assertEqual(drives["UNIQUE"].canonical_address, "HBA:ctrl0 SAS:1234567-8-9000-0000")
         self.assertEqual(drives["DUPLICATE"].device_path, "")
+        self.assertEqual(drives["DUPLICATE"].sas_address, "")
         self.assertEqual(drives["DUPLICATE"].canonical_address, "")
 
 
