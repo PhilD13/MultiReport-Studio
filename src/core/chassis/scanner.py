@@ -73,6 +73,31 @@ class HardwareScanner:
                 return str(cand)
         return None
 
+    @staticmethod
+    def is_expansion_unit(model: str) -> bool:
+        """True for products that only exist as external JBODs, never as a server's head chassis."""
+        return "REXP" in model.upper()
+
+    @classmethod
+    def map_direct_attached_sas_drives(cls, block_dir: Path) -> Dict[str, Tuple[int, int]]:
+        """Maps serial -> (host, phy) for drives cabled straight to a SAS HBA, with no expander between."""
+        drives: Dict[str, Tuple[int, int]] = {}
+        if not block_dir.exists():
+            return drives
+        for dev_entry in block_dir.iterdir():
+            sys_dev = dev_entry / "device"
+            if not dev_entry.name.startswith("sd") or not sys_dev.exists():
+                continue
+            real_path = str(sys_dev.resolve())
+            port_m = re.search(r'^(.*/host(\d+)/port-\d+:\d+)/end_device-', real_path)
+            if not port_m:
+                continue
+            phys = [int(p.name.rsplit(":", 1)[1]) for p in Path(port_m.group(1)).glob("phy-*")]
+            serial = normalize_serial(cls.resolve_block_serial(dev_entry.name)) if phys else ""
+            if serial:
+                drives[serial] = (int(port_m.group(2)), min(phys))
+        return drives
+
     @classmethod
     def is_expander_device(cls, model: str) -> bool:
         """Determines if a discovered device string represents a backplane expander management chip."""
@@ -190,6 +215,8 @@ class HardwareScanner:
         block_dir = Path("/sys/block")
         primary_ahci_bdf = cls.detect_primary_ahci_pci_bdf()
 
+        direct_sas_phys = cls.map_direct_attached_sas_drives(block_dir)
+
         # -------------------------------------------------------------
         # 1. SCAN SYSFS SCSI ENCLOSURES (/sys/class/enclosure/)
         # -------------------------------------------------------------
@@ -198,18 +225,23 @@ class HardwareScanner:
         seen_serials: Set[str] = set()
 
         if enc_root.exists():
-            # Identify primary host by total component capacity
+            # Identify primary host by component capacity; expansion units are never the head chassis.
             host_component_counts: Dict[int, int] = {}
             for enc_dir in enc_root.iterdir():
                 if not enc_dir.is_dir():
                     continue
                 m_h = re.match(r'^([0-9]+):', enc_dir.name)
-                if m_h:
+                model_file = enc_dir / "device" / "model"
+                if m_h and not (model_file.exists() and cls.is_expansion_unit(model_file.read_text())):
                     h_num = int(m_h.group(1))
                     c_cnt = int((enc_dir / "components").read_text().strip()) if (enc_dir / "components").exists() else 0
                     host_component_counts[h_num] = host_component_counts.get(h_num, 0) + c_cnt
 
-            primary_host = max(host_component_counts.keys(), key=lambda h: host_component_counts[h]) if host_component_counts else -1
+            # Equal capacities are decided by breakout-cable drives, which only the head chassis has.
+            direct_hosts = {host for host, _ in direct_sas_phys.values()}
+            primary_host = max(
+                host_component_counts, key=lambda h: (host_component_counts[h], h in direct_hosts)
+            ) if host_component_counts else -1
 
             # Track whether an internal front compartment has already been assigned on the primary host
             has_assigned_front = False
@@ -221,11 +253,11 @@ class HardwareScanner:
                 enc_id = enc_dir.name
                 m_h = re.match(r'^([0-9]+):', enc_id)
                 host_num = int(m_h.group(1)) if m_h else -1
-                is_secondary_host = (primary_host >= 0 and host_num != primary_host)
 
                 dev_sysfs = enc_dir / "device"
                 vendor = (dev_sysfs / "vendor").read_text().strip() if (dev_sysfs / "vendor").exists() else ""
                 model = (dev_sysfs / "model").read_text().strip() if (dev_sysfs / "model").exists() else ""
+                is_secondary_host = cls.is_expansion_unit(model) or (primary_host >= 0 and host_num != primary_host)
                 components_cnt = int((enc_dir / "components").read_text().strip()) if (enc_dir / "components").exists() else 0
 
                 # Resolve SCSI Generic Node (/dev/sgX)
@@ -506,6 +538,12 @@ class HardwareScanner:
             for k, pdata in ctrl_probe_data.items():
                 if not pdata["has_serial"] or pdata["drive_count"] == 0:
                     continue
+                ses_models = re.findall(
+                    r'Device is a Enclosure services device(?:(?!Device is a).)*?Model Number\s*:\s*([^\n]*)',
+                    pdata["stdout"], re.DOTALL,
+                )
+                if ses_models and all(cls.is_expansion_unit(m) for m in ses_models):
+                    continue
                 score = pdata["drive_count"]
                 if saved_front_serials and any(s in saved_front_serials for s in pdata["serials"]):
                     score += 1000
@@ -616,14 +654,20 @@ class HardwareScanner:
                                 )
 
                             elif is_internal_tray:
-                                internal_idx = (raw_slot - 4) if raw_slot >= 4 else raw_slot
-                                observed_sas = sas_m.group(1) if sas_m else ""
+                                direct = direct_sas_phys.get(serial)
+                                if direct:
+                                    # sas3ircu slot numbers need not follow cable lanes; the kernel phy does.
+                                    internal_idx = direct[1] % 4
+                                    sled_address = f"HBA:{ctrl_bdf} PHY:{direct[1]}"
+                                else:
+                                    internal_idx = (raw_slot - 4) if raw_slot >= 4 else raw_slot
+                                    sled_address = f"HBA:{ctrl_bdf} SAS:{sas_m.group(1)}" if sas_m else ""
                                 slot_obj = DiscoveredDrive(
                                     name="",
                                     device_path="",
                                     serial=serial,
                                     model=model,
-                                    canonical_address=f"HBA:{ctrl_bdf} SAS:{observed_sas}" if observed_sas else "",
+                                    canonical_address=sled_address,
                                     controller_index=ctrl_idx,
                                     enclosure_id="internal",
                                     enclosure_wwn=exp_wwn_str,

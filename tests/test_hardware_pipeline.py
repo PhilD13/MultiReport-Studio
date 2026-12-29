@@ -333,6 +333,140 @@ Device is a Enclosure services device
         self.assertEqual(drives["DUPLICATE"].canonical_address, "")
 
 
+class TestMixedExpanderBreakoutAndJbodScan(unittest.TestCase):
+    """Head unit with a 12-bay expander plus 4 breakout-cable sleds on one HBA, and a QNAP JBOD on another."""
+
+    PHY_TO_SLED = {4: "sdb", 5: "sdc", 6: "sda", 7: "sdd"}
+
+    def scan_and_detect(self, main_host, jbod_host, main_ctrl, jbod_ctrl):
+        serials = {}
+
+        def disk(enclosure, slot, serial):
+            return (
+                f"Device is a Hard disk\n  Enclosure # : {enclosure}\n  Slot # : {slot}\n"
+                f"  Model Number : TEST DISK\n  Serial No : {serial}\n"
+            )
+
+        def ses_record(model):
+            return (
+                "Device is a Enclosure services device\n  Enclosure # : 2\n  Slot # : 12\n"
+                f"  Model Number : {model}\n  Serial No : SES\n"
+            )
+
+        preset = ChassisCatalog.get_preset_by_id("supermicro_cse829_12_4_2")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            sysfs = root / "sys"
+            (sysfs / "block").mkdir(parents=True)
+            (sysfs / "bus/pci/drivers/ahci/0000:00:1f.2").mkdir(parents=True)
+
+            def add_block(name, serial, device_path):
+                serials[name] = serial
+                device = sysfs / "devices/pci0000:00" / device_path
+                (device / "block" / name).mkdir(parents=True)
+                (sysfs / "block" / name).mkdir()
+                (sysfs / "block" / name / "device").symlink_to(device)
+                return device
+
+            def add_enclosure(host, vendor, model, wwn, prefix, names):
+                enclosure = sysfs / f"class/enclosure/{host}:0:9:0"
+                (enclosure / "device").mkdir(parents=True)
+                (enclosure / "device/vendor").write_text(vendor)
+                (enclosure / "device/model").write_text(model)
+                (enclosure / "components").write_text("12")
+                (enclosure / "id").write_text(wwn)
+                for slot, name in enumerate(names):
+                    device = add_block(
+                        name, f"{prefix}{slot:02d}",
+                        f"0000:02:00.0/host{host}/port-{host}:0/expander-{host}:0/port-{host}:0:{slot}/"
+                        f"end_device-{host}:0:{slot}/target{host}:0:{slot}/{host}:0:{slot}:0",
+                    )
+                    (enclosure / f"Slot {slot}").mkdir()
+                    (enclosure / f"Slot {slot}/slot").write_text(str(slot))
+                    (enclosure / f"Slot {slot}/device").symlink_to(device)
+
+            add_enclosure(main_host, "LSI", "SAS3x28", "0x5000000000000002", "FRONT",
+                          [f"sd{letter}" for letter in "efghijklmnop"])
+            add_enclosure(jbod_host, "QNAP", "REXP-1220U-RP", "0x5000000000000001", "QNAP",
+                          [f"sdz{letter}" for letter in "abcdefgh"])
+            for index, (phy, name) in enumerate(self.PHY_TO_SLED.items(), start=1):
+                port = f"port-{main_host}:{index}"
+                add_block(
+                    name, f"SLED{phy}",
+                    f"0000:02:00.0/host{main_host}/{port}/end_device-{main_host}:{index}/"
+                    f"target{main_host}:0:{20 + index}/{main_host}:0:{20 + index}:0",
+                )
+                (sysfs / f"devices/pci0000:00/0000:02:00.0/host{main_host}/{port}/phy-{main_host}:{phy}").mkdir()
+            for name, port in (("sdq", 1), ("sdr", 3)):
+                add_block(name, f"BOOT{port}", f"0000:00:1f.2/ata{port}/host{port + 40}/target{port + 40}:0:0/{port + 40}:0:0:0")
+                port_file = sysfs / f"class/ata_port/ata{port}/port_no"
+                port_file.parent.mkdir(parents=True)
+                port_file.write_text(str(port))
+
+            # A previously adopted, reversed layout must not steer the next scan.
+            (root / "config/user").mkdir(parents=True)
+            (root / "config/user/chassis_layout.json").write_text(json.dumps({"compartments": [{
+                "id": "front", "slots": [{"serial": f"QNAP{n:02d}"} for n in range(8)],
+            }]}))
+
+            outputs = {
+                main_ctrl: "".join(
+                    disk(1, slot, f"SLED{phy}") for slot, phy in {4: 6, 5: 7, 6: 5, 7: 4}.items()
+                )
+                + "".join(disk(2, slot, f"FRONT{slot:02d}") for slot in range(12))
+                + ses_record("SAS3x28"),
+                jbod_ctrl: ses_record("REXP-1220U-RP")
+                + "".join(disk(2, slot, f"QNAP{slot:02d}") for slot in range(8)),
+            }
+
+            def local_path(path):
+                path = str(path)
+                return root / path.lstrip("/") if path.startswith(("/sys/", "/config/")) else Path(path)
+
+            with (
+                patch("src.core.chassis.scanner.Path", side_effect=local_path),
+                patch("src.core.chassis.scanner.PROJECT_ROOT", root),
+                patch.object(HardwareScanner, "build_lsscsi_enclosure_map", return_value={}),
+                patch.object(HardwareScanner, "find_tool",
+                             side_effect=lambda name: "/usr/bin/sas3ircu" if name == "sas3ircu" else None),
+                patch.object(HardwareScanner, "get_controller_indexes", return_value=[0, 1]),
+                patch.object(HardwareScanner, "resolve_block_serial", side_effect=lambda name: serials[name]),
+                patch("src.core.chassis.scanner.subprocess.run",
+                      side_effect=lambda cmd, **kwargs: type("Result", (), {"stdout": outputs[int(cmd[1])]})()),
+            ):
+                snapshot = HardwareScanner.scan_sync()
+
+        with (
+            patch.object(ChassisCatalog, "list_presets", return_value=[]),
+            patch.object(ChassisCatalog, "get_preset_by_id", return_value=preset),
+        ):
+            layout, _ = TopologyMapper.auto_detect_layout(snapshot, [], [])
+        assert layout is not None
+        return snapshot, layout
+
+    def test_drives_land_in_their_own_chassis_regardless_of_bus_numbering(self):
+        for numbering in ((1, 14, 0, 1), (14, 1, 1, 0)):
+            with self.subTest(main_host_jbod_host_main_ctrl_jbod_ctrl=numbering):
+                snapshot, layout = self.scan_and_detect(*numbering)
+                compartments = {comp.id: comp for comp in layout.compartments}
+                front = {slot.serial for slot in compartments["front"].slots}
+                self.assertEqual(front, {f"FRONT{n:02d}" for n in range(12)})
+                self.assertEqual(
+                    [slot.serial for slot in compartments["top"].slots], ["SLED4", "SLED5", "SLED6", "SLED7"]
+                )
+                self.assertEqual([slot.serial for slot in compartments["rear"].slots], ["BOOT1", "BOOT3"])
+                shelves = [comp for comp in layout.compartments if comp.is_external]
+                self.assertEqual(len(shelves), 1)
+                self.assertIn("QNAP", shelves[0].name)
+                self.assertEqual(
+                    {slot.serial for slot in shelves[0].slots if slot.serial}, {f"QNAP{n:02d}" for n in range(8)}
+                )
+                assigned = [slot.serial for comp in layout.compartments for slot in comp.slots if slot.serial]
+                self.assertEqual(len(assigned), 26)
+                self.assertEqual(len(set(assigned)), 26)
+                self.assertFalse(TopologyMapper.audit_drift(layout, snapshot).has_drift)
+
+
 class TestTopologyAndChassisReconciliation(unittest.TestCase):
     """Verifies multi-controller HBA detection, expansion shelves, and drift auditing."""
 
@@ -576,7 +710,7 @@ class TestChassisLayoutRegression(unittest.TestCase):
                 DiscoveredDrive(
                     serial=f"SLED{number:02}", compartment_id="top", is_internal=True,
                     slot_raw=number + 4, slot_normalized=number, slot_type=SlotType.INTERNAL_SLED,
-                    canonical_address=f"HBA:0000:01:00.0 Target:{number}",
+                    canonical_address="",
                 )
                 for number in range(4)
             ] + [
@@ -599,7 +733,8 @@ class TestChassisLayoutRegression(unittest.TestCase):
         self.assertEqual(len(internal.slots), 4)
         rear = next(comp for comp in result.compartments if comp.id == "rear")
         self.assertEqual(len(rear.slots), 2)
-        self.assertFalse(any(slot.serial for slot in internal.slots + rear.slots))
+        self.assertFalse(any(slot.serial for slot in internal.slots))
+        self.assertEqual([slot.serial for slot in rear.slots], ["BOOT1", "BOOT3"])
         assigned = [slot.serial for comp in result.compartments for slot in comp.slots if slot.serial]
         self.assertEqual(len(assigned), len(set(assigned)))
 

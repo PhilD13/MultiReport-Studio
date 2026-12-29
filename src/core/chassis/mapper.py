@@ -785,7 +785,49 @@ class TopologyMapper:
             rec_msg += f" + Added {shelf_name} ({cap} Bays)."
 
         cls.populate_chassis_from_snapshot(cfg, snapshot, disks)
+        cls._propose_sata_rear_bays(cfg, snapshot, disks)
         return cfg, rec_msg
+
+    @classmethod
+    def _propose_sata_rear_bays(
+        cls,
+        chassis: ChassisConfig,
+        snapshot: HardwareTopologySnapshot,
+        disks: List[DiskTelemetry]
+    ) -> None:
+        """
+        Suggests rear boot bays in SATA port order (lower port on the left) for the user to review.
+        Only used for new recommendations; saved layouts are never filled this way.
+        """
+        bays = [s for c in chassis.compartments if c.id == "rear" for s in c.slots if "SATA" in s.slot_id.upper()]
+        assigned = {normalize_serial(s.serial) for c in chassis.compartments for s in c.slots if s.serial}
+        drives = sorted(
+            (
+                d for d in snapshot.drives
+                if d.compartment_id == "sata_unassigned" and d.canonical_address
+                and d.serial and normalize_serial(d.serial) not in assigned
+            ),
+            key=lambda d: d.slot_raw,
+        )
+        if (
+            len(bays) != 2 or any(s.serial for s in bays) or len(drives) != 2
+            or drives[0].controller_pci_bdf != drives[1].controller_pci_bdf
+            or normalize_serial(drives[0].serial) == normalize_serial(drives[1].serial)
+        ):
+            return
+
+        telemetry = {normalize_serial(d.serial): d for d in disks if d.serial}
+        for slot, drive in zip(bays, drives):
+            slot.serial = normalize_serial(drive.serial)
+            slot.model = drive.model
+            slot.address = drive.canonical_address
+            slot.device_path = drive.device_path
+            disk = telemetry.get(slot.serial)
+            if disk:
+                slot.model = disk.model
+                slot.device_path = disk.device_path
+                slot.capacity = disk.capacity_human
+                slot.pool = disk.pool
 
     @classmethod
     def populate_chassis_from_snapshot(
@@ -853,8 +895,13 @@ class TopologyMapper:
                         number -= 1
                     candidates = [
                         d for d in comp_drives
-                        if d.slot_raw == number and re.search(
-                            rf'\bSLOT:{number}\b', normalize_address(d.canonical_address)
+                        if (
+                            comp.is_internal and d.slot_normalized == number
+                            and normalize_address(d.canonical_address).startswith("HBA:")
+                        ) or (
+                            d.slot_raw == number and re.search(
+                                rf'\bSLOT:{number}\b', normalize_address(d.canonical_address)
+                            )
                         )
                     ]
                 else:
