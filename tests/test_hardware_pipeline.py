@@ -11,9 +11,11 @@ Runs offline with zero hardware dependencies on Fedora, TrueNAS, or CI.
 
 import sys
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Dict, Any
+from unittest.mock import patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -27,6 +29,8 @@ from src.core.chassis.models_hardware import (
     normalize_wwn,
 )
 from src.core.chassis.mapper import TopologyMapper, addresses_match
+from src.core.chassis.scanner import HardwareScanner
+from src.core.chassis.engine import ChassisEngine
 from src.core.chassis.catalog import ChassisCatalog
 from src.core.chassis.models import ChassisConfig, Compartment, BaySlot, SlotType, IlluminationMode
 from src.core.chassis.drift import DriftType
@@ -212,6 +216,59 @@ class TestSmartJsonDecoder(unittest.TestCase):
         self.assertEqual(decoded.reallocated_sectors, 0)
         self.assertEqual(decoded.current_pending_sectors, 0)
         self.assertEqual(decoded.offline_uncorrectable, 0)
+
+
+class TestAhciTopologyScan(unittest.TestCase):
+    def test_scanner_reports_only_observed_ports_on_their_own_controllers(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            sysfs = root / "sys"
+            block = sysfs / "block"
+            block.mkdir(parents=True)
+            drivers = sysfs / "bus/pci/drivers/ahci"
+            drivers.mkdir(parents=True)
+            for name, pci, ata, port, is_ahci in (
+                ("sda", "0000:02:00.0", "7", "1", True),
+                ("sdb", "0000:03:00.0", "8", "1", True),
+                ("sdc", "0000:03:00.0", "9", None, True),
+                ("sdd", "0000:04:00.0", "10", "3", False),
+            ):
+                if is_ahci:
+                    (drivers / pci).mkdir(exist_ok=True)
+                device = sysfs / f"devices/pci0000:00/0000:00:1c.0/{pci}/ata{ata}/host{ata}/target{ata}:0:0/{ata}:0:0:0"
+                device.mkdir(parents=True)
+                (block / name).mkdir()
+                (block / name / "device").symlink_to(device)
+                if port is not None:
+                    port_file = sysfs / f"class/ata_port/ata{ata}/port_no"
+                    port_file.parent.mkdir(parents=True)
+                    port_file.write_text(port)
+
+            def local_path(path):
+                path = str(path)
+                return root / path.lstrip("/") if path.startswith("/sys/") else Path(path)
+
+            with (
+                patch("src.core.chassis.scanner.Path", side_effect=local_path),
+                patch.object(HardwareScanner, "build_lsscsi_enclosure_map", return_value={}),
+                patch.object(HardwareScanner, "find_tool", return_value=None),
+                patch.object(HardwareScanner, "resolve_block_serial", side_effect=lambda name: f"SERIAL-{name}"),
+            ):
+                snapshot = HardwareScanner.scan_sync()
+
+        drives = {drive.name: drive for drive in snapshot.drives}
+        self.assertEqual(drives["sda"].canonical_address, "AHCI:0000:02:00.0 Port:1")
+        self.assertEqual(drives["sdb"].canonical_address, "AHCI:0000:03:00.0 Port:1")
+        self.assertEqual(drives["sdc"].canonical_address, "")
+        self.assertEqual(drives["sdc"].controller_pci_bdf, "0000:03:00.0")
+        self.assertEqual(drives["sdc"].slot_raw, -1)
+        self.assertEqual(drives["sdd"].canonical_address, "")
+        self.assertEqual(drives["sdd"].controller_pci_bdf, "")
+        self.assertTrue(all(d.compartment_id == "sata_unassigned" for d in drives.values()))
+        controllers = {controller.pci_bdf: controller for controller in snapshot.controllers if controller.tool == "ahci"}
+        self.assertEqual(set(controllers), {"0000:02:00.0", "0000:03:00.0"})
+        self.assertEqual(controllers["0000:02:00.0"].drive_count, 1)
+        self.assertEqual(controllers["0000:03:00.0"].drive_count, 2)
 
 
 class TestTopologyAndChassisReconciliation(unittest.TestCase):
@@ -462,6 +519,65 @@ class TestChassisLayoutRegression(unittest.TestCase):
         self.assertTrue(shelf.is_powered_on)
         self.assertFalse(summary.has_drift)
         self.assertEqual(slot.serial, "SHELF001")
+
+    def test_front_drive_duplicated_in_offline_shelf_does_not_make_shelf_online(self):
+        serial = "DRIVE001"
+        front = Compartment(id="front", name="Front", slots=[
+            BaySlot(slot_id="Slot 00", serial=serial, address="Enc:0x5000000000000001 Slot:0")
+        ])
+        shelf = Compartment(id="shelf", name="Shelf", is_external=True,
+                            enclosure_wwn="0x5000000000000002", slots=[
+                                BaySlot(slot_id="Slot 00", serial=serial, device_path="/dev/sda",
+                                        address="Enc:0x5000000000000002 Slot:0")
+                            ])
+        config = ChassisConfig(compartments=[front, shelf])
+        snapshot = HardwareTopologySnapshot(
+            enclosures=[EnclosureDevice(enclosure_id="front", wwn="0x5000000000000001")],
+            drives=[DiscoveredDrive(serial=serial, compartment_id="front",
+                                    canonical_address="Enc:0x5000000000000001 Slot:0")],
+        )
+
+        summary = TopologyMapper.audit_drift(config, snapshot)
+        self.assertFalse(shelf.is_powered_on)
+        self.assertFalse(summary.has_drift)
+        self.assertEqual(shelf.slots[0].serial, serial)
+
+        online_snapshot = snapshot.model_copy(deep=True)
+        online_snapshot.enclosures.append(EnclosureDevice(enclosure_id="19:0:2:0", wwn=shelf.enclosure_wwn))
+        TopologyMapper.audit_drift(config, online_snapshot)
+        self.assertTrue(shelf.is_powered_on)
+
+        shelf.is_powered_on = True
+        engine = object.__new__(ChassisEngine)
+        engine.config = config
+        disk = DiskTelemetry(
+            name="sda", device_path="/dev/sda", serial=serial, model="test",
+            drive_type="HDD", capacity_bytes=1, capacity_human="1 B",
+            temperature_c=25, smart_status="PASSED",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir, patch("src.core.chassis.engine.Path", return_value=Path(temp_dir)):
+            engine.enrich_with_telemetry([disk], [])
+        self.assertFalse(shelf.is_powered_on)
+        self.assertEqual(shelf.slots[0].serial, serial)
+        self.assertEqual(shelf.slots[0].device_path, "")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            enclosure_dir = Path(temp_dir) / "19:0:2:0"
+            enclosure_dir.mkdir()
+            (enclosure_dir / "id").write_text("0x0000000000000000")
+            (enclosure_dir / "device").mkdir()
+            (enclosure_dir / "device" / "sas_address").write_text("0x5000000000000002")
+            with patch("src.core.chassis.engine.Path", return_value=Path(temp_dir)):
+                engine.enrich_with_telemetry([disk], [])
+        self.assertTrue(shelf.is_powered_on)
+        self.assertEqual(shelf.slots[0].serial, serial)
+
+        shelf.enclosure_wwn = ""
+        TopologyMapper.audit_drift(config, snapshot)
+        self.assertFalse(shelf.is_powered_on)
+        with tempfile.TemporaryDirectory() as temp_dir, patch("src.core.chassis.engine.Path", return_value=Path(temp_dir)):
+            engine.enrich_with_telemetry([disk], [])
+        self.assertFalse(shelf.is_powered_on)
 
     def test_ses_drives_do_not_fill_empty_rear_or_external_bays(self):
         config = ChassisConfig(compartments=[

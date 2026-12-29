@@ -83,6 +83,7 @@ class TestStateCacheManager(unittest.TestCase):
             serial="TEST_SERIAL_01",
             model="ST8000NM0045",
             canonical_address="Enc:0x5003048000000002 Slot:0",
+            controller_pci_bdf="0000:02:00.0",
             slot_raw=0,
             slot_normalized=0,
         )
@@ -111,6 +112,7 @@ class TestStateCacheManager(unittest.TestCase):
         self.assertEqual(len(loaded.drives), 1)
         self.assertEqual(loaded.drives[0].serial, "TEST_SERIAL_01")
         self.assertEqual(loaded.drives[0].canonical_address, "Enc:0x5003048000000002 Slot:0")
+        self.assertEqual(loaded.drives[0].controller_pci_bdf, "0000:02:00.0")
 
     def test_03_telemetry_snapshot_save_and_load_roundtrip(self):
         """Verifies saving and loading live disk and pool telemetry."""

@@ -65,7 +65,7 @@ Bay labels describe the physical layout. Hardware addresses are observations and
 * **HBA Direct Targets**: `HBA:<PCI_BDF> Target:<NUM>`
   - Example: `HBA:0000:02:00.0 Target:2` (Mid-chassis internal sled wired to HBA channel).
 * **Motherboard SATA / AHCI**: `AHCI:<PCI_BDF> Port:<NUM>`
-  - Example: `AHCI:0000:00:1f.2 Port:1` (Motherboard SATA header for rear boot caddies).
+  - Example: `AHCI:0000:00:1f.2 Port:1` (an observed AHCI controller and ATA port). The controller panel shows ports only when the kernel reports them; otherwise the port is unavailable. An ATA port does not, by itself, identify a physical chassis bay.
 * **PCIe NVMe Slots**: `NVMe:<PCI_BDF> NS:<NUM>`
   - Example: `NVMe:0000:01:00.0 NS:1` (U.2 / M.2 PCIe carrier slot).
 
@@ -84,3 +84,4 @@ MultiReport Studio continuously monitors expander WWNs on the SCSI bus:
   - In email reports, the shelf renders as a clean `[STANDBY SHELF]` row noting that the unit is powered off.
 * **When Powered Back On**:
   - The shelf is re-detected on the bus and immediately unfolds back into its full interactive grid across the Dashboard and Case Builder.
+  - If a shelf has a saved WWN, its enclosure identifier must be visible before the grid is restored. A live drive serial alone does not prove which shelf contains it; unavailable enclosure identifiers require further verification.

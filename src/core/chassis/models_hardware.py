@@ -92,6 +92,7 @@ class DiscoveredDrive(BaseModel):
     command_timeouts: int = 0
     canonical_address: str = ""                # e.g. "Enc:0x5003048001dc1a3f Slot:0"
     controller_index: int = 0
+    controller_pci_bdf: str = ""               # Current observed PCI address, not a persistent identity
     enclosure_id: str = ""
     enclosure_wwn: str = ""
     sg_node: str = ""                          # Carried directly for 0-latency blinking!

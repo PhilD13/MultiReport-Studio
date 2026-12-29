@@ -127,6 +127,20 @@ def render_case_builder_view(
 
     vendor_options = ["All Vendors"] + ChassisCatalog.get_vendors()
 
+    def render_controller_details(ctrl: ControllerDevice, snapshot: HardwareTopologySnapshot):
+        if ctrl.tool != "ahci":
+            channels = ", ".join(f"Enc {e}" for e in sorted(ctrl.enclosure_ids)) if ctrl.enclosure_ids else "Direct Breakout / Onboard"
+            ui.label(f"Channels: {channels}").classes("text-[10px] text-slate-500 font-mono mt-1")
+            return
+        if ctrl.pci_bdf:
+            ui.label(f"Controller: {ctrl.pci_bdf}").classes("text-[10px] text-slate-500 font-mono mt-1")
+        drives = [d for d in snapshot.drives if ctrl.pci_bdf and d.controller_pci_bdf == ctrl.pci_bdf]
+        if not drives:
+            ui.label("Port details unavailable; refresh hardware.").classes("text-[10px] text-slate-500")
+        for drive in drives:
+            text = f"Hardware address: {drive.canonical_address}" if drive.canonical_address else f"Port unavailable: {drive.device_path or drive.name}"
+            ui.label(text).classes("text-[10px] text-slate-500 font-mono")
+
     with ui.column().classes("w-full gap-4"):
 
         # =========================================================
@@ -452,8 +466,7 @@ def render_case_builder_view(
                                         ui.label(ctrl.name).classes("font-bold text-xs text-slate-800")
                                         ui.badge(stat_badge, color=badge_col).props("text-color=white text-[10px]")
 
-                                    enc_str = ", ".join(f"Enc {e}" for e in sorted(ctrl.enclosure_ids)) if ctrl.enclosure_ids else "Direct Breakout / Onboard"
-                                    ui.label(f"Channels: {enc_str}").classes("text-[10px] text-slate-500 font-mono mt-1")
+                                    render_controller_details(ctrl, snapshot)
 
                 if unmapped_shelves_state:
                     for shelf_info in unmapped_shelves_state:
@@ -894,8 +907,7 @@ def render_case_builder_view(
                                     with ui.row().classes("justify-between items-center w-full"):
                                         ui.label(f"{ctrl.name}").classes("font-bold text-xs text-slate-800")
                                         ui.badge(stat_txt, color=badge_c).props("text-color=white text-[10px]")
-                                    enc_str = ", ".join(f"Enc {e}" for e in sorted(ctrl.enclosure_ids)) if ctrl.enclosure_ids else "Direct Breakout / Onboard"
-                                    ui.label(f"Channels: {enc_str}").classes("text-[10px] text-slate-500 font-mono mt-1")
+                                    render_controller_details(ctrl, snapshot)
                         else:
                             ui.label("No discrete SAS/RAID controllers enumerated (Onboard SATA / NVMe only).").classes("text-xs text-slate-500 italic")
 
@@ -924,7 +936,7 @@ def render_case_builder_view(
                             on_change=lambda e: modal_selected_preset.update(id=e.value)
                         ).classes("w-full bg-white").props("dense outlined text-xs")
 
-                with ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2 flex-wrap gap-2"):
+                with discovery_modal_body, ui.row().classes("justify-between items-center w-full border-t pt-3 mt-2 flex-wrap gap-2"):
                     ui.button("Continue Without Changing Layout", on_click=close_auto_dialog).props("flat dense text-xs")
 
                     with ui.row().classes("gap-2 items-center"):

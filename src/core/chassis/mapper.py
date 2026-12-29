@@ -144,17 +144,14 @@ class TopologyMapper:
 
             if comp.is_external:
                 comp_wwn = normalize_wwn(comp.enclosure_wwn)
-
-                # Ground-Truth Check: Are any drives in this shelf actively spinning on the bus?
-                has_live_drives = any(
-                    s.serial and normalize_serial(s.serial) in live_by_serial
-                    for s in comp.slots
-                )
-
-                if has_live_drives:
-                    is_shelf_offline = False
-                elif comp_wwn:
-                    is_shelf_offline = (comp_wwn not in active_enclosure_wwns)
+                if len(comp_wwn) >= 12 and any(ch != "0" for ch in comp_wwn):
+                    is_shelf_offline = (
+                        comp_wwn not in active_enclosure_wwns
+                        and not any(
+                            (normalize_wwn(d.enclosure_wwn) or enclosure_wwn_from_address(d.canonical_address)) == comp_wwn
+                            for d in snapshot.drives
+                        )
+                    )
                 else:
                     is_shelf_offline = not any(d.compartment_id == comp.id for d in snapshot.drives)
 

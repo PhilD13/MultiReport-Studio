@@ -29,6 +29,7 @@ from src.core.chassis.models import (
     IlluminationMode,
 )
 from src.core.chassis.locator import ChassisLocator, normalize_serial, serials_match
+from src.core.chassis.models_hardware import normalize_wwn
 from src.hal.base import DiskTelemetry, PoolTelemetry
 
 logger = logging.getLogger("multireport.chassis.engine")
@@ -317,22 +318,20 @@ class ChassisEngine:
 
         # Query live sysfs enclosure WWNs and IDs (<0.5ms)
         active_enclosure_wwns: Set[str] = set()
-        active_enclosure_ids: Set[str] = set()
         enc_root = Path("/sys/class/enclosure")
         if enc_root.exists():
             for enc_dir in enc_root.iterdir():
                 if enc_dir.is_dir():
-                    active_enclosure_ids.add(enc_dir.name)
-                    wwn_file = enc_dir / "id"
-                    if wwn_file.exists():
+                    for wwn_file in (enc_dir / "id", enc_dir / "device" / "sas_address"):
+                        if not wwn_file.exists():
+                            continue
                         try:
-                            w_val = wwn_file.read_text().strip().upper()
-                            if w_val and w_val != "0X0000000000000000":
-                                active_enclosure_wwns.add(w_val)
-                                clean_wwn = re.sub(r'^0X', '', w_val)
-                                active_enclosure_wwns.add(clean_wwn)
-                        except Exception:
-                            pass
+                            wwn = normalize_wwn(wwn_file.read_text())
+                        except OSError as e:
+                            logger.warning("Cannot read enclosure identifier %s: %s", wwn_file, e)
+                            continue
+                        if len(wwn) >= 12 and any(ch != "0" for ch in wwn):
+                            active_enclosure_wwns.add(wwn)
 
         for comp in self.config.compartments:
             grp_key = comp.topology_group_id or comp.id
@@ -341,14 +340,22 @@ class ChassisEngine:
 
             # Audit external expansion shelf power state in real time
             if comp.is_external:
-                comp_wwn = (comp.enclosure_wwn or "").strip().upper()
-                clean_comp_wwn = re.sub(r'^0X', '', comp_wwn)
+                comp_wwn = normalize_wwn(comp.enclosure_wwn)
                 is_online = False
 
-                if comp_wwn and (comp_wwn in active_enclosure_wwns or clean_comp_wwn in active_enclosure_wwns):
-                    is_online = True
-                elif any(s.serial and normalize_serial(s.serial) in disk_by_serial for s in comp.slots):
-                    is_online = True
+                if len(comp_wwn) >= 12 and any(ch != "0" for ch in comp_wwn):
+                    is_online = comp_wwn in active_enclosure_wwns
+                else:
+                    other_serials = {
+                        normalize_serial(slot.serial)
+                        for other in self.config.compartments if other is not comp
+                        for slot in other.slots if slot.serial
+                    }
+                    is_online = any(
+                        s.serial and normalize_serial(s.serial) in disk_by_serial
+                        and normalize_serial(s.serial) not in other_serials
+                        for s in comp.slots
+                    )
 
                 comp.is_powered_on = is_online
 

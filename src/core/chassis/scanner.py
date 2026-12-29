@@ -829,21 +829,26 @@ class HardwareScanner:
                     satadom_idx += 1
 
                 else:
-                    ata_port_num = -1
+                    pci_addresses = re.findall(
+                        r'/([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])(?=/)',
+                        real_path_str,
+                    )
+                    sata_bdf = pci_addresses[-1] if pci_addresses else ""
+                    if not sata_bdf or not (Path("/sys/bus/pci/drivers/ahci") / sata_bdf).exists():
+                        sata_bdf = ""
+                    ata_port_num: Optional[int] = None
                     ata_m = re.search(r'/ata(\d+)/', real_path_str)
                     if ata_m:
                         port_no_file = Path(f"/sys/class/ata_port/ata{ata_m.group(1)}/port_no")
                         if port_no_file.exists():
                             try:
-                                ata_port_num = int(port_no_file.read_text().strip())
-                            except Exception:
-                                pass
+                                parsed_port = int(port_no_file.read_text().strip())
+                                if parsed_port >= 0:
+                                    ata_port_num = parsed_port
+                            except (OSError, ValueError) as e:
+                                logger.warning("Cannot read ATA port for %s: %s", dev_name, e)
 
-                    if ata_port_num < 0:
-                        tgt_m = re.search(r'target(\d+):', real_path_str)
-                        ata_port_num = int(tgt_m.group(1)) if tgt_m else rear_boot_idx
-
-                    canonical_addr = f"AHCI:{pci_bdf} Port:{ata_port_num}"
+                    canonical_addr = f"AHCI:{sata_bdf} Port:{ata_port_num}" if sata_bdf and ata_port_num is not None else ""
                     onboard_drives.append(
                         DiscoveredDrive(
                             name=dev_name,
@@ -851,11 +856,12 @@ class HardwareScanner:
                             serial=serial,
                             model=model,
                             canonical_address=canonical_addr,
-                            slot_raw=ata_port_num,
+                            controller_pci_bdf=sata_bdf,
+                            slot_raw=ata_port_num if ata_port_num is not None else -1,
                             slot_normalized=rear_boot_idx,
-                            bay_label=f"Rear Boot-{rear_boot_idx} (SATA)",
-                            compartment_id="rear",
-                            compartment_name="Rear Boot Sleds (Motherboard SATA)",
+                            bay_label=f"ATA Port {ata_port_num}" if ata_port_num is not None else "SATA port unavailable",
+                            compartment_id="sata_unassigned",
+                            compartment_name="Direct SATA (physical bay unknown)",
                             is_internal=False,
                             slot_type=SlotType.HOTSWAP_BAY,
                             has_led=True,
@@ -895,17 +901,18 @@ class HardwareScanner:
                 if d_sn:
                     existing_serials.add(d_sn)
 
-        # Enumerate Motherboard AHCI SATA Controller if onboard SATA drives are present
-        onboard_sata_cnt = sum(1 for d in onboard_drives if d.compartment_id == "rear")
-        if onboard_sata_cnt > 0 and not any(c.tool == "ahci" for c in controller_devices):
+        sata_controller_bdfs = sorted({d.controller_pci_bdf for d in onboard_drives if d.controller_pci_bdf})
+        for bdf in sata_controller_bdfs:
+            if any(c.tool == "ahci" and c.pci_bdf == bdf for c in controller_devices):
+                continue
+            onboard_sata_cnt = sum(1 for d in onboard_drives if d.controller_pci_bdf == bdf)
             controller_devices.append(
                 ControllerDevice(
                     tool="ahci",
-                    index=0,
-                    name="Intel/AMD SATA Controller [AHCI]",
+                    pci_bdf=bdf,
+                    name="SATA Controller [AHCI]",
                     is_active=True,
                     drive_count=onboard_sata_cnt,
-                    enclosure_ids=["Motherboard SATA (Rear Boot)"],
                 )
             )
 
