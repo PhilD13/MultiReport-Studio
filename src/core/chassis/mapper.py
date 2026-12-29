@@ -811,11 +811,11 @@ class TopologyMapper:
 
         cls.populate_chassis_from_snapshot(cfg, snapshot, disks)
         cls._propose_sata_rear_bays(cfg, snapshot, disks)
-        cls._record_missing_addresses(cfg, snapshot)
+        cls.record_missing_addresses(cfg, snapshot)
         return cfg, rec_msg
 
     @classmethod
-    def _record_missing_addresses(cls, chassis: ChassisConfig, snapshot: HardwareTopologySnapshot) -> None:
+    def record_missing_addresses(cls, chassis: ChassisConfig, snapshot: HardwareTopologySnapshot) -> None:
         """Custom presets may name a drive without its address; record where that drive is now."""
         slots = [slot for comp in chassis.compartments for slot in comp.slots if slot.serial]
         serials = [normalize_serial(slot.serial) for slot in slots]

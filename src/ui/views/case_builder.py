@@ -1069,6 +1069,7 @@ def render_case_builder_view(
                                 if snapshot_state["snapshot"]:
                                     disks = cached_telemetry["disks"]
                                     TopologyMapper.populate_chassis_from_snapshot(target_cfg, snapshot_state["snapshot"], disks)
+                                    TopologyMapper.record_missing_addresses(target_cfg, snapshot_state["snapshot"])
 
                                 chassis_engine.config = target_cfg
                                 chassis_engine.save_config()
