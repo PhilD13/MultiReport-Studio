@@ -208,6 +208,11 @@ class TopologyMapper:
                     if serial_matches and serial_matches[0].canonical_address
                     and addresses_match(serial_matches[0].canonical_address, drive.canonical_address)
                 ]
+                location_unverified = bool(
+                    exp_sn and len(serial_matches) == 1
+                    and (not bay or not identified_enclosure_bay(serial_matches[0].canonical_address))
+                )
+                conflicting_occupant = bool(live_in_this_address and occupant_serial != exp_sn)
                 if (
                     len(address_matches) > 1 or len(serial_matches) > 1
                     or len(serial_address_matches) > 1
@@ -215,12 +220,8 @@ class TopologyMapper:
                     or (bay and saved_bay_counts.get(bay, 0) > 1)
                     or (occupant_serial and len(live_by_serial.get(occupant_serial, [])) > 1)
                     or (live_in_this_address and not occupant_serial)
-                    or (address_matches and not bay)
-                    or (
-                        serial_matches and (
-                            not bay or not identified_enclosure_bay(serial_matches[0].canonical_address)
-                        )
-                    )
+                    or (address_matches and not bay and not location_unverified)
+                    or (location_unverified and conflicting_occupant)
                 ):
                     summary.has_drift = True
                     summary.unresolved_count += 1
@@ -233,7 +234,21 @@ class TopologyMapper:
                         detected_serial=occupant_serial,
                         address=slot_addr,
                         detected_address=serial_matches[0].canonical_address if len(serial_matches) == 1 else "",
-                        details=f"Slot {slot.slot_id} ({slot_addr or 'No address'}) has ambiguous drive or bay identity; physical verification is needed."
+                        details=f"{comp.name} / {slot.slot_id} ({slot_addr or 'No address'}) has ambiguous drive or bay identity; physical verification is needed."
+                    ))
+                    continue
+
+                if location_unverified:
+                    summary.location_unverified_count += 1
+                    summary.reports.append(SlotDriftReport(
+                        compartment_id=comp.id,
+                        compartment_name=comp.name,
+                        slot_id=slot.slot_id,
+                        drift_type=DriftType.LOCATION_UNVERIFIED,
+                        expected_serial=exp_sn,
+                        address=slot_addr,
+                        detected_address=serial_matches[0].canonical_address,
+                        details=f"{comp.name} / {slot.slot_id}: assigned drive is present; its physical location cannot be verified automatically."
                     ))
                     continue
 
@@ -384,7 +399,10 @@ class TopologyMapper:
             if comp.enclosure_wwn:
                 saved_wwns.add(normalize_wwn(comp.enclosure_wwn))
             if len(saved_wwns) != 1:
-                warnings.append(f"{comp.name}: enclosure identity is unavailable or ambiguous.")
+                if saved_wwns:
+                    warnings.append(f"{comp.name}: enclosure identity is ambiguous. Use the bay editor to review assignments.")
+                else:
+                    warnings.append(f"{comp.name}: automatic corrections are unavailable without an enclosure identity. Use the bay editor to assign drives manually.")
                 continue
             wwn = next(iter(saved_wwns))
             drives = [

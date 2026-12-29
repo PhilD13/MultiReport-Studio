@@ -71,7 +71,7 @@ Bay labels describe the physical layout. Hardware addresses are observations and
 
 Use **Review Bay Assignments** in the layout builder to inspect proposed corrections before saving. Proposals require an identifiable enclosure and unambiguous numbered slots; assignments without enough evidence remain unchanged and can be edited manually. Check the physical labels and addresses before approving a proposal.
 
-The drift audit reports ambiguous or duplicate drive and bay identities as **Unresolved**, rather than assuming a controller address still identifies the same bay. This can include drives on AHCI, direct HBA, NVMe, or unidentified controller-local addresses; verify their physical locations manually.
+The drift audit reports ambiguous or duplicate identities as **Unresolved**, rather than assuming a controller address still identifies the same bay. When a uniquely assigned drive is present but its physical bay cannot be verified automatically (for example, motherboard NVMe or direct SATA), it reports the limitation as information rather than a hardware drift alarm. Such an observation cannot detect an unreported physical swap. Use **Edit Bay Assignments** to adjust the saved mapping and save the layout after physically checking it.
 
 When detected external drives lack an enclosure WWN, the review may offer a controller-local group for a saved shelf whose WWN is visible. Select it only after physically verifying the shelf, drives, and slots. Review the proposed changes, then save or cancel; the selection applies only to the current scan. Controller and enclosure numbers can change and are not saved as the shelf's identity. A later scan may require verification again, and the detected group may still be listed as a possible unassociated shelf.
 

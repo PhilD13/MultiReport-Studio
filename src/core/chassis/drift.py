@@ -28,6 +28,7 @@ class DriftType(str, Enum):
     MISSING = "MISSING"                    # The drive expected at this address is missing/pulled
     NEW_UNASSIGNED = "NEW_UNASSIGNED"      # A drive is detected in a previously unassigned address
     UNRESOLVED = "UNRESOLVED"              # Current and saved locations cannot be reliably compared
+    LOCATION_UNVERIFIED = "LOCATION_UNVERIFIED"  # Drive is present; its physical bay cannot be verified
     STANDBY_SHELF = "STANDBY_SHELF"        # External shelf is powered off (audit skipped)
 
 
@@ -57,6 +58,7 @@ class ChassisDriftSummary:
     standby_shelves_count: int = 0
     standby_shelves: List[str] = field(default_factory=list)
     reports: List[SlotDriftReport] = field(default_factory=list)
+    location_unverified_count: int = 0
 
 
 def normalize_address(addr: str) -> str:

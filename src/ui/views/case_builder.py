@@ -249,6 +249,8 @@ def render_case_builder_view(
                             s = drift_state["summary"]
                             if s.has_drift:
                                 ui.notify(f"Hardware review needed ({s.moved_count} moved, {s.replaced_count} replaced, {s.missing_count} missing, {s.new_count} new, {s.unresolved_count} unresolved).", type="warning")
+                            elif s.location_unverified_count:
+                                ui.notify(f"{s.location_unverified_count} assigned drive(s) detected; physical bay locations cannot be verified automatically.", type="info")
                             elif s.standby_shelves_count > 0:
                                 ui.notify(f"Hardware aligned (Note: {s.standby_shelves_count} external shelf/shelves in standby).", type="info")
                             else:
@@ -271,6 +273,7 @@ def render_case_builder_view(
                         disks = cached_telemetry["disks"]
                         pools = cached_telemetry["pools"]
                         chassis_engine.enrich_with_telemetry(disks, pools)
+                        refresh_drift_after_layout_change()
                         render_calibration_cluster.refresh()
                         render_editor.refresh()
                         ui.notify("Discarded unsaved changes and reloaded layout from disk.", type="info")
@@ -282,6 +285,7 @@ def render_case_builder_view(
                     def save_layout():
                         ok = chassis_engine.save_config()
                         if ok:
+                            refresh_drift_after_layout_change()
                             ui.notify(f"Chassis layout saved to {chassis_engine.config_path.name}!", type="positive")
                         else:
                             ui.notify("Failed to save chassis layout! Check file permissions.", type="negative")
@@ -686,6 +690,20 @@ def render_case_builder_view(
         # =========================================================
         drift_banner_container = ui.column().classes("w-full")
 
+        def refresh_drift_after_layout_change():
+            if drift_state["summary"] is None:
+                return
+            snapshot = snapshot_state["snapshot"]
+            if snapshot and snapshot_state["fresh"] and not is_scanning["active"]:
+                drift_state["summary"] = TopologyMapper.audit_drift(chassis_engine.config, snapshot)
+            else:
+                drift_state["summary"] = None
+            refresh_view(render_drift_banner)
+
+        def go_to_bay_editor():
+            ui.run_javascript(f'document.getElementById("c{editor_container.id}")?.scrollIntoView({{behavior: "smooth", block: "start"}})')
+            ui.notify("Edit the Drive selections below, then choose Save Chassis Layout. Unassign a drive before moving it to another bay.", type="info")
+
         def review_corrections():
             if is_scanning["active"] or not snapshot_state["fresh"]:
                 ui.notify("A successful current hardware scan is required before reviewing bay assignments.", type="warning")
@@ -781,6 +799,11 @@ def render_case_builder_view(
                             ui.notify("Reviewed bay corrections saved.", type="positive")
 
                         with ui.row().classes("justify-end w-full"):
+                            def edit_assignments():
+                                dialog.close()
+                                go_to_bay_editor()
+
+                            ui.button("Edit Bay Assignments", on_click=edit_assignments).props("flat color=primary")
                             ui.button("Cancel", on_click=dialog.close).props("flat")
                             if changes:
                                 ui.button("Save Reviewed Corrections", on_click=save_reviewed).props("color=primary")
@@ -794,7 +817,7 @@ def render_case_builder_view(
             if not summary:
                 return
 
-            if not summary.has_drift and summary.standby_shelves_count == 0:
+            if not summary.has_drift and summary.standby_shelves_count == 0 and summary.location_unverified_count == 0:
                 return
 
             with drift_banner_container:
@@ -810,8 +833,16 @@ def render_case_builder_view(
 
                         with ui.column().classes("gap-1 mt-1"):
                             for r in summary.reports:
-                                if r.drift_type != DriftType.STANDBY_SHELF:
+                                if r.drift_type not in (DriftType.STANDBY_SHELF, DriftType.LOCATION_UNVERIFIED):
                                     ui.label(f"• {r.details}").classes("text-xs font-mono text-amber-900")
+
+                if summary.location_unverified_count:
+                    with ui.card().classes("w-full p-3 bg-blue-50 border border-blue-200 rounded shadow-2xs mt-2"):
+                        ui.label(f"{summary.location_unverified_count} assigned drive(s) detected; physical bay locations cannot be verified automatically. Saved assignments are unchanged.").classes("text-xs font-semibold text-blue-900")
+                        for report in summary.reports:
+                            if report.drift_type == DriftType.LOCATION_UNVERIFIED:
+                                ui.label(f"• {report.details}").classes("text-xs text-blue-900")
+                        ui.button("Edit Bay Assignments", icon="edit", on_click=go_to_bay_editor).props("dense flat color=blue-9 text-xs")
 
                 if summary.standby_shelves_count > 0:
                     with ui.card().classes("w-full p-3 bg-blue-50 border border-blue-200 rounded shadow-2xs mt-2"):

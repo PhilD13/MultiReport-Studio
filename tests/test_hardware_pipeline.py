@@ -640,7 +640,7 @@ class TestChassisLayoutRegression(unittest.TestCase):
         self.assertFalse(addresses_match("Enc:ctrl0_enc1 Slot:0", "Enc:ctrl0_enc10 Slot:0"))
         self.assertFalse(addresses_match("Enc:host1_ctrl0_enc1 Slot:0", "Enc:host2_ctrl0_enc1 Slot:0"))
 
-    def test_controller_address_change_is_unresolved_not_proof_of_movement(self):
+    def test_controller_address_change_does_not_prove_movement(self):
         config = ChassisConfig(compartments=[Compartment(
             id="front", name="Front",
             slots=[BaySlot(slot_id="Slot 00", serial="A", address="HBA:01:00.0 Target:0")],
@@ -650,8 +650,9 @@ class TestChassisLayoutRegression(unittest.TestCase):
         ])
         summary = TopologyMapper.audit_drift(config, snapshot)
         self.assertEqual(summary.moved_count, 0)
-        self.assertEqual(summary.unresolved_count, 1)
-        self.assertEqual(summary.reports[0].drift_type, DriftType.UNRESOLVED)
+        self.assertFalse(summary.has_drift)
+        self.assertEqual(summary.location_unverified_count, 1)
+        self.assertEqual(summary.reports[0].drift_type, DriftType.LOCATION_UNVERIFIED)
 
     def test_reused_controller_address_does_not_prove_bay_identity(self):
         address = "Enc:ctrl0_enc1 Slot:0"
@@ -668,7 +669,50 @@ class TestChassisLayoutRegression(unittest.TestCase):
                 self.assertEqual(summary.aligned_count, 0)
                 self.assertEqual(summary.replaced_count, 0)
                 self.assertEqual(summary.new_count, 0)
-                self.assertEqual(summary.unresolved_count, 1)
+                self.assertEqual(summary.unresolved_count, int(expected != observed))
+                self.assertEqual(summary.location_unverified_count, int(expected == observed))
+
+    def test_motherboard_nvme_drives_are_present_without_claiming_physical_bays(self):
+        config = ChassisConfig(compartments=[Compartment(
+            id="internal", name="Internal", is_internal=True, slots=[
+                BaySlot(slot_id="Slot 00", serial="NVME_A"),
+                BaySlot(slot_id="Slot 01", serial="NVME_B"),
+            ],
+        )])
+        before = config.model_dump_json()
+        snapshot = HardwareTopologySnapshot(drives=[
+            DiscoveredDrive(serial="NVME_A", drive_type="NVME", interface_type="NVME",
+                            is_internal=True, compartment_id="boot", canonical_address="NVMe:0000:01:00.0 NS:1"),
+            DiscoveredDrive(serial="NVME_B", drive_type="NVME", interface_type="NVME",
+                            is_internal=True, compartment_id="boot", canonical_address="NVMe:0000:02:00.0 NS:1"),
+        ])
+
+        summary = TopologyMapper.audit_drift(config, snapshot)
+
+        self.assertFalse(summary.has_drift)
+        self.assertEqual(summary.unresolved_count, 0)
+        self.assertEqual(summary.location_unverified_count, 2)
+        self.assertEqual(summary.aligned_count, 0)
+        self.assertEqual(config.model_dump_json(), before)
+
+    def test_conflicting_controller_observation_still_requires_review(self):
+        config = ChassisConfig(compartments=[Compartment(
+            id="internal", name="Internal", is_internal=True, slots=[
+                BaySlot(slot_id="Slot 00", serial="A", address="NVMe:0000:01:00.0 NS:1"),
+            ],
+        )])
+        snapshot = HardwareTopologySnapshot(drives=[
+            DiscoveredDrive(serial="A", canonical_address="NVMe:0000:02:00.0 NS:1"),
+            DiscoveredDrive(serial="B", canonical_address="NVMe:0000:01:00.0 NS:1"),
+        ])
+
+        summary = TopologyMapper.audit_drift(config, snapshot)
+
+        self.assertTrue(summary.has_drift)
+        self.assertEqual(summary.unresolved_count, 1)
+        self.assertEqual(summary.location_unverified_count, 0)
+        self.assertEqual(summary.moved_count, 0)
+        self.assertEqual(summary.replaced_count, 0)
 
     def test_detected_drive_without_serial_requires_review(self):
         address = "Enc:0x5000000000000001 Slot:0"
