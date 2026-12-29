@@ -248,7 +248,7 @@ def render_case_builder_view(
                         if drift_state["summary"]:
                             s = drift_state["summary"]
                             if s.has_drift:
-                                ui.notify(f"Hardware review needed ({s.moved_count} moved, {s.replaced_count} replaced, {s.unresolved_count} unresolved).", type="warning")
+                                ui.notify(f"Hardware review needed ({s.moved_count} moved, {s.replaced_count} replaced, {s.missing_count} missing, {s.new_count} new, {s.unresolved_count} unresolved).", type="warning")
                             elif s.standby_shelves_count > 0:
                                 ui.notify(f"Hardware aligned (Note: {s.standby_shelves_count} external shelf/shelves in standby).", type="info")
                             else:
@@ -803,8 +803,8 @@ def render_case_builder_view(
                         with ui.row().classes("justify-between items-center w-full flex-wrap gap-2"):
                             with ui.row().classes("items-center gap-2 text-amber-900 font-bold"):
                                 ui.icon("warning", size="1.6rem").classes("text-amber-600")
-                                ui.label("Physical Hardware Drift Detected").classes("text-base")
-                                ui.badge(f"{summary.moved_count} Moved | {summary.replaced_count} Replaced | {summary.unresolved_count} Unresolved", color="amber-9").props("text-color=white text-xs")
+                                ui.label("Physical Hardware Review Needed").classes("text-base")
+                                ui.badge(f"{summary.moved_count} Moved | {summary.replaced_count} Replaced | {summary.missing_count} Missing | {summary.new_count} New | {summary.unresolved_count} Unresolved", color="amber-9").props("text-color=white text-xs")
 
                             ui.button("Review Proposed Corrections", icon="fact_check", on_click=review_corrections).props("dense color=amber-9 text-xs")
 

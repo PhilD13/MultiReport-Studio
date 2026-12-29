@@ -653,6 +653,85 @@ class TestChassisLayoutRegression(unittest.TestCase):
         self.assertEqual(summary.unresolved_count, 1)
         self.assertEqual(summary.reports[0].drift_type, DriftType.UNRESOLVED)
 
+    def test_reused_controller_address_does_not_prove_bay_identity(self):
+        address = "Enc:ctrl0_enc1 Slot:0"
+        for expected, observed in (("A", "A"), ("A", "B"), ("", "B")):
+            with self.subTest(expected=expected, observed=observed):
+                config = ChassisConfig(compartments=[Compartment(
+                    id="front", name="Front",
+                    slots=[BaySlot(slot_id="Slot 00", serial=expected, address=address)],
+                )])
+                snapshot = HardwareTopologySnapshot(drives=[
+                    DiscoveredDrive(serial=observed, canonical_address=address),
+                ])
+                summary = TopologyMapper.audit_drift(config, snapshot)
+                self.assertEqual(summary.aligned_count, 0)
+                self.assertEqual(summary.replaced_count, 0)
+                self.assertEqual(summary.new_count, 0)
+                self.assertEqual(summary.unresolved_count, 1)
+
+    def test_detected_drive_without_serial_requires_review(self):
+        address = "Enc:0x5000000000000001 Slot:0"
+        for expected in ("A", ""):
+            with self.subTest(expected=expected):
+                config = ChassisConfig(compartments=[Compartment(
+                    id="front", name="Front",
+                    slots=[BaySlot(slot_id="Slot 00", serial=expected, address=address)],
+                )])
+                snapshot = HardwareTopologySnapshot(drives=[DiscoveredDrive(canonical_address=address)])
+                summary = TopologyMapper.audit_drift(config, snapshot)
+                self.assertEqual(summary.aligned_count, 0)
+                self.assertEqual(summary.missing_count, 0)
+                self.assertEqual(summary.unresolved_count, 1)
+
+    def test_duplicate_live_addresses_do_not_prove_occupancy(self):
+        address = "Enc:0x5000000000000001 Slot:0"
+        config = ChassisConfig(compartments=[Compartment(
+            id="front", name="Front", slots=[BaySlot(slot_id="Slot 00", serial="A", address=address)],
+        )])
+        snapshot = HardwareTopologySnapshot(drives=[
+            DiscoveredDrive(serial="A", canonical_address=address),
+            DiscoveredDrive(serial="B", canonical_address=address),
+        ])
+        for drives in (snapshot.drives, list(reversed(snapshot.drives))):
+            summary = TopologyMapper.audit_drift(config, snapshot.model_copy(update={"drives": drives}))
+            self.assertEqual(summary.aligned_count, 0)
+            self.assertEqual(summary.replaced_count, 0)
+            self.assertEqual(summary.unresolved_count, 1)
+
+        moved = snapshot.model_copy(deep=True)
+        moved.drives[0].canonical_address = "Enc:0x5000000000000002 Slot:1"
+        moved.drives[1].canonical_address = "Enc:0x5000000000000002 Slot:1"
+        summary = TopologyMapper.audit_drift(config, moved)
+        self.assertEqual(summary.moved_count, 0)
+        self.assertEqual(summary.unresolved_count, 1)
+
+    def test_duplicate_live_serials_do_not_prove_drive_location(self):
+        address = "Enc:0x5000000000000001 Slot:0"
+        config = ChassisConfig(compartments=[Compartment(
+            id="front", name="Front", slots=[BaySlot(slot_id="Slot 00", serial="A", address=address)],
+        )])
+        snapshot = HardwareTopologySnapshot(drives=[
+            DiscoveredDrive(serial="A", canonical_address=address),
+            DiscoveredDrive(serial="A", canonical_address="Enc:0x5000000000000002 Slot:0"),
+        ])
+        for drives in (snapshot.drives, list(reversed(snapshot.drives))):
+            summary = TopologyMapper.audit_drift(config, snapshot.model_copy(update={"drives": drives}))
+            self.assertEqual(summary.aligned_count, 0)
+            self.assertEqual(summary.moved_count, 0)
+            self.assertEqual(summary.unresolved_count, 1)
+
+    def test_duplicate_saved_bays_do_not_both_appear_aligned(self):
+        address = "Enc:0x5000000000000001 Slot:0"
+        config = ChassisConfig(compartments=[
+            Compartment(id="front", name="Front", slots=[BaySlot(slot_id="Slot 00", serial="A", address=address)]),
+            Compartment(id="rear", name="Rear", slots=[BaySlot(slot_id="Slot 00", serial="A", address=address)]),
+        ])
+        snapshot = HardwareTopologySnapshot(drives=[DiscoveredDrive(serial="A", canonical_address=address)])
+        summary = TopologyMapper.audit_drift(config, snapshot)
+        self.assertEqual(summary.aligned_count, 0)
+        self.assertEqual(summary.unresolved_count, 2)
+
     def test_population_does_not_guess_between_enclosures_or_missing_slot_addresses(self):
         config = ChassisConfig(compartments=[
             Compartment(id="front", name="Front", slots=[BaySlot(slot_id="Slot 00"), BaySlot(slot_id="Slot 01")]),

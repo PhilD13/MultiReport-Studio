@@ -51,6 +51,14 @@ def enclosure_wwn_from_address(address: str) -> str:
     return normalize_wwn(match.group(1)) if match else ""
 
 
+def identified_enclosure_bay(address: str) -> Optional[Tuple[str, int]]:
+    wwn = enclosure_wwn_from_address(address)
+    slot = re.search(r'\bSLOT:(\d+)\b', normalize_address(address))
+    if wwn and any(ch != "0" for ch in wwn) and slot:
+        return wwn, int(slot.group(1))
+    return None
+
+
 def addresses_match(addr1: str, addr2: str) -> bool:
     """
     Determines whether two hardware addresses point to the exact same electrical location.
@@ -125,37 +133,45 @@ class TopologyMapper:
         """Audits every saved bay against live hardware snapshot using canonical physical addresses."""
         summary = ChassisDriftSummary()
 
-        live_by_address: Dict[str, DiscoveredDrive] = {}
-        live_by_serial: Dict[str, DiscoveredDrive] = {}
+        live_by_serial: Dict[str, List[DiscoveredDrive]] = {}
 
         for d in snapshot.drives:
-            if d.canonical_address:
-                live_by_address[normalize_address(d.canonical_address)] = d
             if d.serial:
                 clean_sn = normalize_serial(d.serial)
                 if clean_sn:
-                    live_by_serial[clean_sn] = d
+                    live_by_serial.setdefault(clean_sn, []).append(d)
 
         active_enclosure_wwns = {normalize_wwn(enc.wwn) for enc in snapshot.enclosures if enc.wwn}
-        has_discrete_hba = any(c.tool in ("sas2ircu", "sas3ircu", "storcli") for c in snapshot.controllers)
-        is_onboard_system = (not has_discrete_hba and not snapshot.enclosures)
 
-        for comp in saved_config.compartments:
-            is_shelf_offline = False
-
+        def shelf_is_offline(comp: Compartment) -> bool:
             if comp.is_external:
                 comp_wwn = normalize_wwn(comp.enclosure_wwn)
                 if len(comp_wwn) >= 12 and any(ch != "0" for ch in comp_wwn):
-                    is_shelf_offline = (
+                    return (
                         comp_wwn not in active_enclosure_wwns
                         and not any(
                             (normalize_wwn(d.enclosure_wwn) or enclosure_wwn_from_address(d.canonical_address)) == comp_wwn
                             for d in snapshot.drives
                         )
                     )
-                else:
-                    is_shelf_offline = not any(d.compartment_id == comp.id for d in snapshot.drives)
+                return not any(d.compartment_id == comp.id for d in snapshot.drives)
+            return False
 
+        offline_states = [shelf_is_offline(comp) for comp in saved_config.compartments]
+        saved_serial_counts: Dict[str, int] = {}
+        saved_bay_counts: Dict[Tuple[str, int], int] = {}
+        for comp, offline in zip(saved_config.compartments, offline_states):
+            if offline:
+                continue
+            for slot in comp.slots:
+                serial = normalize_serial(slot.serial)
+                if serial:
+                    saved_serial_counts[serial] = saved_serial_counts.get(serial, 0) + 1
+                bay = identified_enclosure_bay(slot.address)
+                if bay:
+                    saved_bay_counts[bay] = saved_bay_counts.get(bay, 0) + 1
+
+        for comp, is_shelf_offline in zip(saved_config.compartments, offline_states):
             comp.is_powered_on = not is_shelf_offline
 
             if is_shelf_offline:
@@ -179,47 +195,57 @@ class TopologyMapper:
                 slot_addr = slot.address.strip()
                 dev_tag = f"(/dev/{slot.device_path.replace('/dev/', '')})" if slot.device_path else ""
 
-                live_in_this_address: Optional[DiscoveredDrive] = live_by_address.get(normalize_address(slot_addr))
-                if not live_in_this_address and slot_addr:
-                    for l_addr, l_drive in live_by_address.items():
-                        if addresses_match(slot_addr, l_addr):
-                            live_in_this_address = l_drive
-                            break
+                address_matches = [
+                    drive for drive in snapshot.drives
+                    if slot_addr and addresses_match(slot_addr, drive.canonical_address)
+                ]
+                serial_matches = live_by_serial.get(exp_sn, []) if exp_sn else []
+                live_in_this_address = address_matches[0] if len(address_matches) == 1 else None
+                occupant_serial = normalize_serial(live_in_this_address.serial) if live_in_this_address else ""
+                bay = identified_enclosure_bay(slot_addr)
+                serial_address_matches = [
+                    drive for drive in snapshot.drives
+                    if serial_matches and serial_matches[0].canonical_address
+                    and addresses_match(serial_matches[0].canonical_address, drive.canonical_address)
+                ]
+                if (
+                    len(address_matches) > 1 or len(serial_matches) > 1
+                    or len(serial_address_matches) > 1
+                    or (exp_sn and saved_serial_counts.get(exp_sn, 0) > 1)
+                    or (bay and saved_bay_counts.get(bay, 0) > 1)
+                    or (occupant_serial and len(live_by_serial.get(occupant_serial, [])) > 1)
+                    or (live_in_this_address and not occupant_serial)
+                    or (address_matches and not bay)
+                    or (
+                        serial_matches and (
+                            not bay or not identified_enclosure_bay(serial_matches[0].canonical_address)
+                        )
+                    )
+                ):
+                    summary.has_drift = True
+                    summary.unresolved_count += 1
+                    summary.reports.append(SlotDriftReport(
+                        compartment_id=comp.id,
+                        compartment_name=comp.name,
+                        slot_id=slot.slot_id,
+                        drift_type=DriftType.UNRESOLVED,
+                        expected_serial=exp_sn,
+                        detected_serial=occupant_serial,
+                        address=slot_addr,
+                        detected_address=serial_matches[0].canonical_address if len(serial_matches) == 1 else "",
+                        details=f"Slot {slot.slot_id} ({slot_addr or 'No address'}) has ambiguous drive or bay identity; physical verification is needed."
+                    ))
+                    continue
 
                 # Case 1: Slot was saved with a drive serial
                 if exp_sn:
-                    live_location_of_drive = live_by_serial.get(exp_sn)
+                    live_location_of_drive = serial_matches[0] if serial_matches else None
                     if live_location_of_drive:
-                        if slot_addr:
-                            is_same_address = addresses_match(live_location_of_drive.canonical_address, slot_addr)
-                        else:
-                            # If slot has no address stamped yet, check if it resides in the same compartment
-                            # or if the machine is an onboard/laptop system where the drive is present and accounted for
-                            is_same_address = (
-                                live_location_of_drive.compartment_id == comp.id
-                                or (is_onboard_system and not any(s.serial == exp_sn for c in saved_config.compartments for s in c.slots if s != slot))
-                            )
+                        is_same_address = addresses_match(live_location_of_drive.canonical_address, slot_addr)
 
                         if is_same_address:
                             summary.aligned_count += 1
                         else:
-                            if not (
-                                enclosure_wwn_from_address(slot_addr)
-                                and enclosure_wwn_from_address(live_location_of_drive.canonical_address)
-                            ):
-                                summary.has_drift = True
-                                summary.unresolved_count += 1
-                                summary.reports.append(SlotDriftReport(
-                                    compartment_id=comp.id,
-                                    compartment_name=comp.name,
-                                    slot_id=slot.slot_id,
-                                    drift_type=DriftType.UNRESOLVED,
-                                    expected_serial=exp_sn,
-                                    address=slot_addr,
-                                    detected_address=live_location_of_drive.canonical_address,
-                                    details=f"Drive S/N: {exp_sn} has a different hardware address; its physical bay needs review."
-                                ))
-                                continue
                             summary.has_drift = True
                             summary.moved_count += 1
                             curr_addr = live_location_of_drive.canonical_address or live_location_of_drive.bay_label
