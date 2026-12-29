@@ -71,6 +71,8 @@ Bay labels describe the physical layout. Hardware addresses are observations and
 
 Use **Review Bay Assignments** in the layout builder to inspect proposed corrections before saving. Proposals require an identifiable enclosure and unambiguous numbered slots; assignments without enough evidence remain unchanged and can be edited manually. Check the physical labels and addresses before approving a proposal.
 
+When detected external drives lack an enclosure WWN, the review may offer a controller-local group for a saved shelf whose WWN is visible. Select it only after physically verifying the shelf, drives, and slots. Review the proposed changes, then save or cancel; the selection applies only to the current scan. Controller and enclosure numbers can change and are not saved as the shelf's identity. A later scan may require verification again, and the detected group may still be listed as a possible unassociated shelf.
+
 ---
 
 ## 5. Standby Expansion Shelf Lifecycle

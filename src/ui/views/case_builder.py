@@ -30,7 +30,7 @@ from src.core.chassis.models_hardware import (
     normalize_wwn,
 )
 from src.core.chassis.actuator import HardwareActuator
-from src.core.chassis.mapper import TopologyMapper, addresses_match, get_hw_slot_from_slot
+from src.core.chassis.mapper import TopologyMapper, addresses_match, enclosure_wwn_from_address, get_hw_slot_from_slot
 from src.core.chassis.scanner import HardwareScanner
 from src.core.chassis.models import (
     ChassisConfig,
@@ -106,7 +106,7 @@ def render_case_builder_view(
     cached_snapshot = StateCacheManager.load_topology()
     cached_disks, cached_pools, _ = StateCacheManager.load_telemetry()
 
-    snapshot_state: Dict[str, Any] = {"snapshot": cached_snapshot}
+    snapshot_state: Dict[str, Any] = {"snapshot": cached_snapshot, "fresh": False}
     drift_state: Dict[str, Any] = {"summary": None}
     unmapped_shelves_state: List[Dict[str, Any]] = []
 
@@ -161,6 +161,7 @@ def render_case_builder_view(
                             return
                         auto_btn.props("loading")
                         is_scanning["active"] = True
+                        snapshot_state["fresh"] = False
                         refresh_view(render_controllers_strip)
 
                         rec_cfg = None
@@ -177,6 +178,7 @@ def render_case_builder_view(
                             StateCacheManager.save_telemetry(disks, pools)
 
                             rec_cfg, rec_msg = TopologyMapper.auto_detect_layout(snapshot, disks, pools)
+                            snapshot_state["fresh"] = True
                         except Exception as e:
                             logger.exception("Auto-detect failed")
                             ui.notify(f"Auto-detect failed: {e}", type="negative")
@@ -208,6 +210,7 @@ def render_case_builder_view(
                             return
                         drift_btn.props("loading")
                         is_scanning["active"] = True
+                        snapshot_state["fresh"] = False
                         refresh_view(render_controllers_strip)
 
                         try:
@@ -224,6 +227,7 @@ def render_case_builder_view(
 
                             summary = TopologyMapper.audit_drift(chassis_engine.config, snapshot)
                             drift_state["summary"] = summary
+                            snapshot_state["fresh"] = True
                         except Exception as e:
                             logger.exception("Hardware drift check failed")
                             ui.notify(f"Hardware drift check failed: {e}", type="negative")
@@ -480,6 +484,9 @@ def render_case_builder_view(
                                         dev_list = ", ".join(f"{d.bay_label} (S/N: {d.serial})" for d in shelf_info["drives"][:4])
                                         bp_tag = f"Backplane: {shelf_info['model']} • " if shelf_info.get("model") else ""
                                         ui.label(f"{bp_tag}Found {d_count} populated drive(s): {dev_list}").classes("text-xs text-purple-800")
+                                        possible = shelf_info.get("possible_saved_shelves", [])
+                                        if possible:
+                                            ui.label(f"Drives are also assigned in: {', '.join(possible)}. Verify whether this is an existing shelf.").classes("text-xs text-amber-900")
 
                                 def prompt_add_shelf(s=shelf_info):
                                     shelf_modal_state["info"] = s
@@ -490,8 +497,10 @@ def render_case_builder_view(
                                     on_modal_orient_changed(modal_orient_select.value)
                                     add_shelf_dialog.open()
 
+                                if possible:
+                                    ui.button("Review Existing Shelf", icon="fact_check", on_click=lambda: review_corrections()).props("dense flat color=amber-9 text-xs")
                                 ui.button(
-                                    f"+ Add as Expansion Shelf ({shelf_info['est_capacity']} Bays, {shelf_info['rows']}x{shelf_info['cols']})",
+                                    f"+ Add as New Expansion Shelf ({shelf_info['est_capacity']} Bays, {shelf_info['rows']}x{shelf_info['cols']})",
                                     icon="add_circle",
                                     on_click=lambda _, s=shelf_info: prompt_add_shelf(s),
                                 ).props("dense color=purple-8 text-xs")
@@ -678,29 +687,86 @@ def render_case_builder_view(
         drift_banner_container = ui.column().classes("w-full")
 
         def review_corrections():
+            if is_scanning["active"] or not snapshot_state["fresh"]:
+                ui.notify("A successful current hardware scan is required before reviewing bay assignments.", type="warning")
+                return
             snapshot = snapshot_state["snapshot"]
             if not snapshot:
                 ui.notify("Scan the hardware before reviewing bay assignments.", type="warning")
                 return
             baseline = chassis_engine.config.model_dump_json()
-            proposed, changes, warnings = TopologyMapper.propose_drift_resolution(chassis_engine.config, snapshot)
+            groups = TopologyMapper.unidentified_shelf_groups(snapshot)
+            group_keys = list(groups)
+            selected_groups: Dict[str, str] = {}
             with ui.dialog() as dialog, ui.card().classes("w-[760px] max-w-full p-5 gap-3"):
                 ui.label("Review Proposed Bay Corrections").classes("text-lg font-bold")
                 ui.label("No changes are saved until you approve them. Uncertain assignments remain unchanged.").classes("text-xs text-slate-600")
-                with ui.column().classes("w-full max-h-96 overflow-auto gap-1"):
-                    if not changes:
-                        ui.label("No corrections can be proposed from the available evidence.").classes("text-sm")
-                    for compartment, bay, old, new, old_address, new_address in changes:
-                        ui.label(f"{compartment} / {bay}: {old or 'Empty'} → {new or 'Empty'}").classes("text-xs font-mono")
-                        if old_address != new_address:
-                            ui.label(f"{old_address or 'No address'} → {new_address or 'No address'}").classes("text-xs font-mono text-slate-500")
-                    for warning in warnings:
-                        ui.label(warning).classes("text-xs text-amber-800")
-                with ui.row().classes("justify-end w-full"):
-                    ui.button("Cancel", on_click=dialog.close).props("flat")
-                    if changes:
+                linkable_shelves = []
+                for compartment in chassis_engine.config.compartments:
+                    wwn = normalize_wwn(compartment.enclosure_wwn)
+                    if not compartment.is_external or not wwn:
+                        continue
+                    if sum(1 for c in chassis_engine.config.compartments if c.id == compartment.id) != 1:
+                        continue
+                    matching_enclosures = [e for e in snapshot.enclosures if e.is_powered_on and normalize_wwn(e.wwn) == wwn]
+                    matching_drives = [
+                        d for d in snapshot.drives
+                        if (normalize_wwn(d.enclosure_wwn) or enclosure_wwn_from_address(d.canonical_address)) == wwn
+                    ]
+                    if len(matching_enclosures) == 1 and not matching_drives:
+                        linkable_shelves.append(compartment)
+
+                if linkable_shelves and groups:
+                    ui.label("Optional: associate a detected group with a saved shelf only after physically verifying its drives and slots. This association is for this scan only.").classes("text-xs text-amber-900")
+                    for index, key in enumerate(group_keys):
+                        drives = groups[key]
+                        details = ", ".join(f"slot {d.slot_raw}: {d.serial}" for d in sorted(drives, key=lambda drive: drive.slot_raw))
+                        ui.label(f"Group {index + 1} — {drives[0].compartment_name}, controller {key[1]}, enclosure {key[2]}: {details}").classes("text-xs font-mono")
+                    options = {"": "Do not associate"} | {
+                        str(index): f"Group {index + 1}: {groups[key][0].compartment_name} (controller {key[1]}, enclosure {key[2]})"
+                        for index, key in enumerate(group_keys)
+                    }
+
+                    def select_group(event, comp_id: str):
+                        selected_groups[comp_id] = event.value or ""
+                        render_proposal()
+
+                    for compartment in linkable_shelves:
+                        selected_groups[compartment.id] = ""
+                        ui.select(
+                            options=options, value="", label=f"Verified group for {compartment.name} ({compartment.enclosure_wwn})",
+                            on_change=lambda event, comp_id=compartment.id: select_group(event, comp_id),
+                        ).classes("w-full").props("dense outlined")
+
+                proposal_body = ui.column().classes("w-full max-h-96 overflow-auto gap-1")
+
+                def render_proposal():
+                    proposal_body.clear()
+                    selected_at_review = dict(selected_groups)
+                    links = {
+                        comp_id: group_keys[int(index)]
+                        for comp_id, index in selected_at_review.items() if index
+                    }
+                    proposed, changes, warnings = TopologyMapper.propose_drift_resolution(
+                        chassis_engine.config, snapshot, manual_shelf_groups=links
+                    )
+                    with proposal_body:
+                        if not changes:
+                            ui.label("No corrections can be proposed from the available evidence.").classes("text-sm")
+                        for compartment, bay, old, new, old_address, new_address in changes:
+                            ui.label(f"{compartment} / {bay}: {old or 'Empty'} → {new or 'Empty'}").classes("text-xs font-mono")
+                            if old_address != new_address:
+                                ui.label(f"{old_address or 'No address'} → {new_address or 'No address'}").classes("text-xs font-mono text-slate-500")
+                        for warning in warnings:
+                            ui.label(warning).classes("text-xs text-amber-800")
                         def save_reviewed():
-                            if snapshot_state["snapshot"] is not snapshot or chassis_engine.config.model_dump_json() != baseline:
+                            if (
+                                snapshot_state["snapshot"] is not snapshot
+                                or not snapshot_state["fresh"]
+                                or is_scanning["active"]
+                                or chassis_engine.config.model_dump_json() != baseline
+                                or selected_groups != selected_at_review
+                            ):
                                 ui.notify("The layout or hardware snapshot changed. Review the corrections again.", type="warning")
                                 dialog.close()
                                 return
@@ -714,7 +780,11 @@ def render_case_builder_view(
                             refresh_view(render_editor)
                             ui.notify("Reviewed bay corrections saved.", type="positive")
 
-                        ui.button("Save Reviewed Corrections", on_click=save_reviewed).props("color=primary")
+                        with ui.row().classes("justify-end w-full"):
+                            ui.button("Cancel", on_click=dialog.close).props("flat")
+                            if changes:
+                                ui.button("Save Reviewed Corrections", on_click=save_reviewed).props("color=primary")
+                render_proposal()
             dialog.open()
 
         @ui.refreshable
@@ -1431,6 +1501,13 @@ def render_case_builder_view(
                 if sn_clean:
                     disk_options[sn_clean] = f"S/N: {sn_clean} — /dev/{d.name} ({d.model}) [{d.pool or 'No Pool'}]"
 
+            snapshot = snapshot_state["snapshot"]
+            if snapshot:
+                for d in snapshot.drives:
+                    sn_clean = normalize_serial(d.serial)
+                    if sn_clean and sn_clean not in disk_options:
+                        disk_options[sn_clean] = f"S/N: {sn_clean} — {d.canonical_address or 'location unavailable'} [Discovered]"
+
             for comp in cfg.compartments:
                 for s in comp.slots:
                     if s.serial:
@@ -1658,6 +1735,7 @@ def render_case_builder_view(
                                         # Drive Assignment with Canonical Address Pre-Stamping
                                         def assign_drive(selected_serial: str, target_slot: BaySlot = slot):
                                             clean = normalize_serial(selected_serial)
+                                            bay_address = target_slot.address if enclosure_wwn_from_address(target_slot.address) else ""
                                             if clean and any(
                                                 other is not target_slot and normalize_serial(other.serial) == clean
                                                 for compartment in chassis_engine.config.compartments
@@ -1666,6 +1744,16 @@ def render_case_builder_view(
                                                 ui.notify("This drive is already assigned to another bay. Unassign it there first.", type="warning")
                                                 refresh_view(render_editor)
                                                 return
+                                            if clean != normalize_serial(target_slot.serial):
+                                                target_slot.device_path = ""
+                                                target_slot.model = ""
+                                                target_slot.capacity = ""
+                                                target_slot.pool = ""
+                                                target_slot.temp = None
+                                                target_slot.led_color = "grey"
+                                                target_slot.address = bay_address
+                                                target_slot.is_mounted = False
+                                                target_slot.mount_point = ""
                                             target_slot.serial = clean
                                             if clean:
                                                 d = next((x for x in disks if serials_match(x.serial, clean)), None)
@@ -1681,21 +1769,30 @@ def render_case_builder_view(
                                                 # Pre-stamp canonical hardware address and slot type from live snapshot
                                                 snapshot = snapshot_state.get("snapshot")
                                                 if snapshot:
-                                                    snap_d = next((x for x in snapshot.drives if serials_match(x.serial, clean)), None)
-                                                    if snap_d:
-                                                        target_slot.address = snap_d.canonical_address or target_slot.address
+                                                    matches = [x for x in snapshot.drives if normalize_serial(x.serial) == clean]
+                                                    if len(matches) == 1:
+                                                        snap_d = matches[0]
+                                                        if not d:
+                                                            target_slot.device_path = snap_d.device_path
+                                                            target_slot.model = snap_d.model
+                                                            target_slot.capacity = snap_d.capacity_human
+                                                            target_slot.temp = snap_d.temperature_c
+                                                        if not bay_address:
+                                                            target_slot.address = snap_d.canonical_address or target_slot.address
                                                         target_slot.slot_type = snap_d.slot_type or target_slot.slot_type
                                                         target_slot.has_led = snap_d.has_led
                                                         target_slot.illumination_mode = snap_d.illumination_mode
                                                         if snap_d.location_guide:
                                                             target_slot.location_guide = snap_d.location_guide
+                                                    elif len(matches) > 1:
+                                                        ui.notify("Multiple detected drives share this serial; verify the bay address manually.", type="warning")
                                             else:
                                                 target_slot.device_path = ""
                                                 target_slot.model = ""
                                                 target_slot.capacity = ""
                                                 target_slot.pool = ""
                                                 target_slot.temp = None
-                                                target_slot.address = ""
+                                                target_slot.address = bay_address
                                                 target_slot.is_mounted = False
                                                 target_slot.mount_point = ""
 
@@ -1748,6 +1845,7 @@ def render_case_builder_view(
                 ui.notify("A hardware scan is already running.", type="info")
                 return
             is_scanning["active"] = True
+            snapshot_state["fresh"] = False
             refresh_view(render_controllers_strip)
             refresh_view(render_editor)
 
@@ -1764,6 +1862,7 @@ def render_case_builder_view(
                 chassis_engine.enrich_with_telemetry(disks, pools)
                 unmapped_shelves_state.clear()
                 unmapped_shelves_state.extend(TopologyMapper.detect_unmapped_shelves(chassis_engine.config, snapshot))
+                snapshot_state["fresh"] = True
             except Exception as e:
                 logger.exception("Hardware refresh failed")
                 ui.notify(f"Hardware refresh failed: {e}", type="negative")

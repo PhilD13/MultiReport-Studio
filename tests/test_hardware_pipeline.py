@@ -724,6 +724,115 @@ class TestChassisLayoutRegression(unittest.TestCase):
         self.assertEqual(changes, [])
         self.assertTrue(any("Front" in warning for warning in warnings))
 
+    def test_jbod_group_requires_explicit_reviewed_link_and_does_not_change_saved_layout(self):
+        wwn = "0x5000000000000002"
+        slots = [
+            BaySlot(slot_id=f"Slot {index:02d}", serial=serial,
+                    address=f"Enc:{wwn} Slot:{index % 2}")
+            for index, serial in enumerate(("A", "B", "A", "B"))
+        ]
+        shelf = Compartment(id="saved-shelf", name="External shelf", is_external=True,
+                            enclosure_wwn=wwn, rows=2, cols=2, slots=slots)
+        config = ChassisConfig(compartments=[shelf])
+        before = config.model_dump_json()
+        group = ("shelf_ctrl0_enc2", 0, "2")
+        snapshot = HardwareTopologySnapshot(
+            controllers=[
+                ControllerDevice(tool="sas2ircu", index=0, enclosure_ids=["2"]),
+                ControllerDevice(tool="sas3ircu", index=0, is_active=False),
+            ],
+            enclosures=[EnclosureDevice(enclosure_id="19:0:2:0", wwn=wwn, is_external=True)],
+            drives=[
+                DiscoveredDrive(serial=serial, compartment_id=group[0], controller_index=0,
+                                enclosure_id="2", is_external=True, slot_raw=index,
+                                canonical_address=f"Enc:ctrl0_enc2 Slot:{index}")
+                for index, serial in enumerate(("A", "B"))
+            ],
+        )
+
+        proposed, changes, warnings = TopologyMapper.propose_drift_resolution(config, snapshot)
+        self.assertEqual(changes, [])
+        self.assertTrue(warnings)
+        self.assertEqual(proposed.model_dump_json(), before)
+        detected = TopologyMapper.detect_unmapped_shelves(config, snapshot)
+        self.assertEqual(len(detected), 1)
+        self.assertEqual(detected[0]["possible_saved_shelves"], ["External shelf"])
+
+        renumbered = snapshot.model_copy(deep=True)
+        renumbered.controllers[0].index = 7
+        for drive in renumbered.drives:
+            drive.controller_index = 7
+            drive.compartment_id = "shelf_ctrl7_enc2"
+            drive.canonical_address = f"Enc:ctrl7_enc2 Slot:{drive.slot_raw}"
+        proposed, changes, _ = TopologyMapper.propose_drift_resolution(config, renumbered)
+        self.assertEqual(changes, [])
+        self.assertEqual(proposed.model_dump_json(), before)
+        proposed, changes, warnings = TopologyMapper.propose_drift_resolution(
+            config, renumbered, manual_shelf_groups={"saved-shelf": ("shelf_ctrl7_enc2", 7, "2")}
+        )
+        self.assertEqual([slot.serial for slot in proposed.compartments[0].slots], ["A", "B", "", ""])
+        self.assertTrue(changes)
+        self.assertEqual(warnings, [])
+
+        other_shelf = Compartment(id="other-shelf", name="Other shelf", is_external=True,
+                                  enclosure_wwn="0x5000000000000003",
+                                  slots=[BaySlot(slot_id="Slot 00")])
+        multi_config = ChassisConfig(compartments=[shelf.model_copy(deep=True), other_shelf])
+        multi_snapshot = snapshot.model_copy(deep=True)
+        multi_snapshot.enclosures.append(EnclosureDevice(enclosure_id="20:0:2:0", wwn=other_shelf.enclosure_wwn))
+        proposed, changes, warnings = TopologyMapper.propose_drift_resolution(
+            multi_config, multi_snapshot, manual_shelf_groups={"saved-shelf": group, "other-shelf": group}
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(proposed.model_dump_json(), multi_config.model_dump_json())
+        self.assertEqual(len(warnings), 2)
+
+        proposed, changes, warnings = TopologyMapper.propose_drift_resolution(
+            config, snapshot, manual_shelf_groups={"saved-shelf": group}
+        )
+        self.assertEqual(config.model_dump_json(), before)
+        self.assertEqual([slot.serial for slot in proposed.compartments[0].slots], ["A", "B", "", ""])
+        self.assertEqual(
+            [slot.address for slot in proposed.compartments[0].slots],
+            [f"Enc:{wwn} Slot:{index}" for index in range(4)],
+        )
+        self.assertEqual(proposed.compartments[0].enclosure_wwn, wwn)
+        self.assertEqual([slot.slot_id for slot in proposed.compartments[0].slots], [slot.slot_id for slot in slots])
+        self.assertEqual(len(changes), 2)
+        self.assertEqual(warnings, [])
+
+        _, repeat_changes, repeat_warnings = TopologyMapper.propose_drift_resolution(
+            proposed, snapshot, manual_shelf_groups={"saved-shelf": group}
+        )
+        self.assertEqual(repeat_changes, [])
+        self.assertEqual(repeat_warnings, [])
+
+        offline = snapshot.model_copy(deep=True)
+        offline.enclosures.clear()
+        proposed, changes, warnings = TopologyMapper.propose_drift_resolution(
+            config, offline, manual_shelf_groups={"saved-shelf": group}
+        )
+        self.assertEqual(changes, [])
+        self.assertTrue(warnings)
+        self.assertEqual(proposed.model_dump_json(), before)
+
+    def test_jbod_link_rejects_ambiguous_controller_namespaces(self):
+        group = ("shelf_ctrl0_enc2", 0, "2")
+        snapshot = HardwareTopologySnapshot(
+            controllers=[
+                ControllerDevice(tool="sas2ircu", index=0, enclosure_ids=["2"]),
+                ControllerDevice(tool="sas3ircu", index=0, enclosure_ids=["2"]),
+            ],
+            drives=[DiscoveredDrive(serial="A", compartment_id=group[0], controller_index=0,
+                                    enclosure_id="2", is_external=True, slot_raw=0,
+                                    canonical_address="Enc:ctrl0_enc2 Slot:0")],
+        )
+        self.assertNotIn(group, TopologyMapper.unidentified_shelf_groups(snapshot))
+
+        snapshot.controllers[1].enclosure_ids = []
+        snapshot.controllers[1].is_active = True
+        self.assertNotIn(group, TopologyMapper.unidentified_shelf_groups(snapshot))
+
 
 if __name__ == "__main__":
     unittest.main()

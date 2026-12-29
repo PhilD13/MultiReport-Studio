@@ -36,6 +36,7 @@ from src.core.chassis.catalog import ChassisCatalog
 from src.hal.base import DiskTelemetry, PoolTelemetry
 
 logger = logging.getLogger("multireport.chassis.mapper")
+ShelfGroupKey = Tuple[str, int, str]
 
 
 def normalize_address(addr: str) -> str:
@@ -294,13 +295,57 @@ class TopologyMapper:
         return summary
 
     @classmethod
+    def unidentified_shelf_groups(
+        cls, snapshot: HardwareTopologySnapshot
+    ) -> Dict[ShelfGroupKey, List[DiscoveredDrive]]:
+        """Return unambiguous controller-local groups that have no enclosure WWN."""
+        grouped: Dict[ShelfGroupKey, List[DiscoveredDrive]] = {}
+        for drive in snapshot.drives:
+            if drive.is_external and drive.enclosure_id:
+                key = (drive.compartment_id, drive.controller_index, drive.enclosure_id)
+                grouped.setdefault(key, []).append(drive)
+
+        result: Dict[ShelfGroupKey, List[DiscoveredDrive]] = {}
+        for key, drives in grouped.items():
+            _, index, enclosure = key
+            controllers = [
+                controller for controller in snapshot.controllers
+                if controller.tool in ("sas2ircu", "sas3ircu", "storcli")
+                and controller.index == index
+                and (enclosure in controller.enclosure_ids or (controller.is_active and not controller.enclosure_ids))
+            ]
+            if len(controllers) != 1 or enclosure not in controllers[0].enclosure_ids:
+                continue
+            raw_slots: Set[int] = set()
+            for drive in drives:
+                expected = f"ENC:CTRL{index}_ENC{enclosure} SLOT:{drive.slot_raw}"
+                if (
+                    drive.enclosure_wwn or not normalize_serial(drive.serial)
+                    or drive.slot_raw < 0 or drive.slot_raw in raw_slots
+                    or normalize_address(drive.canonical_address) != expected
+                ):
+                    break
+                raw_slots.add(drive.slot_raw)
+            else:
+                result[key] = drives
+        return result
+
+    @classmethod
     def propose_drift_resolution(
-        cls, saved_config: ChassisConfig, snapshot: HardwareTopologySnapshot
+        cls,
+        saved_config: ChassisConfig,
+        snapshot: HardwareTopologySnapshot,
+        manual_shelf_groups: Optional[Dict[str, ShelfGroupKey]] = None,
     ) -> Tuple[ChassisConfig, List[Tuple[str, str, str, str, str, str]], List[str]]:
-        """Build a reviewable proposal only for bays with an identifiable SES enclosure."""
+        """Build a reviewable proposal; manual group associations apply only to this snapshot."""
         proposed = saved_config.model_copy(deep=True)
         changes: List[Tuple[str, str, str, str, str, str]] = []
         warnings: List[str] = []
+        links = manual_shelf_groups or {}
+        groups = cls.unidentified_shelf_groups(snapshot) if links else {}
+        unknown_links = set(links) - {comp.id for comp in proposed.compartments}
+        for comp_id in sorted(unknown_links):
+            warnings.append(f"{comp_id}: the selected compartment is no longer available.")
         serial_counts: Dict[str, int] = {}
         for drive in snapshot.drives:
             serial = normalize_serial(drive.serial)
@@ -320,6 +365,23 @@ class TopologyMapper:
                 d for d in snapshot.drives
                 if (normalize_wwn(d.enclosure_wwn) if d.enclosure_wwn else enclosure_wwn_from_address(d.canonical_address)) == wwn
             ]
+            if comp.id in links:
+                selected = links[comp.id]
+                matching_enclosures = [
+                    enc for enc in snapshot.enclosures
+                    if enc.is_powered_on and normalize_wwn(enc.wwn) == wwn
+                ]
+                if (
+                    not comp.is_external
+                    or len([c for c in proposed.compartments if c.id == comp.id]) != 1
+                    or list(links.values()).count(selected) != 1
+                    or len(matching_enclosures) != 1
+                    or len(wwn) < 12 or not any(ch != "0" for ch in wwn)
+                    or selected not in groups or drives
+                ):
+                    warnings.append(f"{comp.name}: the selected group or enclosure identity is unavailable or ambiguous.")
+                    continue
+                drives = groups[selected]
             if not drives:
                 if not comp.is_external or any(d.is_external for d in snapshot.drives):
                     warnings.append(f"{comp.name}: no drives with a matching enclosure identity were found.")
@@ -363,10 +425,14 @@ class TopologyMapper:
                         old_serial = normalize_serial(slot.serial)
                         if drive:
                             new_serial = normalize_serial(drive.serial)
-                            if old_serial != new_serial or not addresses_match(slot.address, drive.canonical_address):
-                                changes.append((comp.name, slot.slot_id, old_serial, new_serial, slot.address, drive.canonical_address))
+                            new_address = (
+                                f"Enc:0x{wwn.lower()} Slot:{number}"
+                                if comp.id in links else drive.canonical_address
+                            )
+                            if old_serial != new_serial or not addresses_match(slot.address, new_address):
+                                changes.append((comp.name, slot.slot_id, old_serial, new_serial, slot.address, new_address))
                                 slot.serial = new_serial
-                                slot.address = drive.canonical_address
+                                slot.address = new_address
                                 slot.model = drive.model
                                 slot.device_path = drive.device_path
                                 slot.capacity = drive.capacity_human
@@ -427,6 +493,11 @@ class TopologyMapper:
         for comp_id, drives in unmapped_by_id.items():
             ctrl_idx = drives[0].controller_index if drives else 0
             shelf_name = drives[0].compartment_name if drives else f"External JBOD (Controller {ctrl_idx})"
+            group_serials = {normalize_serial(d.serial) for d in drives if d.serial}
+            possible_saved_shelves = [
+                comp.name for comp in saved_config.compartments if comp.is_external
+                and any(normalize_serial(slot.serial) in group_serials for slot in comp.slots if slot.serial)
+            ]
 
             enc_dev = next((e for e in snapshot.enclosures if e.enclosure_id == drives[0].enclosure_id), None)
             detected_cap = enc_dev.components_count if enc_dev and enc_dev.components_count > 0 else 0
@@ -476,6 +547,7 @@ class TopologyMapper:
                 "wwn": drives[0].enclosure_wwn,
                 "sg_node": drives[0].sg_node,
                 "model": enc_dev.model if enc_dev else "",
+                "possible_saved_shelves": possible_saved_shelves,
             })
 
         return results
