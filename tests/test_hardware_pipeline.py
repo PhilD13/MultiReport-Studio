@@ -476,6 +476,71 @@ class TestTopologyAndChassisReconciliation(unittest.TestCase):
 
 
 class TestChassisLayoutRegression(unittest.TestCase):
+    def test_auto_recommendation_retains_empty_internal_sleds(self):
+        preset = ChassisCatalog.get_preset_by_id("supermicro_cse829_12_4_2")
+        self.assertIsNotNone(preset)
+        assert preset is not None
+        snapshot = HardwareTopologySnapshot(
+            controllers=[
+                ControllerDevice(tool="sas3ircu", index=0, is_active=True),
+                ControllerDevice(tool="sas3ircu", index=1, is_active=True),
+            ],
+            enclosures=[
+                EnclosureDevice(
+                    enclosure_id="14:0:9:0", host_num=14, model="REXP-1220U-RP",
+                    wwn="0x5000000000000001", components_count=12,
+                ),
+                EnclosureDevice(
+                    enclosure_id="1:0:16:0", host_num=1, model="SAS3x28",
+                    wwn="0x5000000000000002", components_count=12, is_external=True,
+                ),
+            ],
+            drives=[
+                DiscoveredDrive(
+                    serial=f"QNAP{number:02}", compartment_id="front", slot_raw=number,
+                    enclosure_id="14:0:9:0", enclosure_wwn="0x5000000000000001",
+                    canonical_address=f"Enc:0x5000000000000001 Slot:{number}",
+                )
+                for number in range(8)
+            ] + [
+                DiscoveredDrive(
+                    serial=f"FRONT{number:02}", compartment_id="shelf_host1",
+                    is_external=True, controller_index=1, slot_raw=number,
+                    enclosure_id="1:0:16:0", enclosure_wwn="0x5000000000000002",
+                    canonical_address=f"Enc:0x5000000000000002 Slot:{number}",
+                )
+                for number in range(12)
+            ] + [
+                DiscoveredDrive(
+                    serial=f"SLED{number:02}", compartment_id="top", is_internal=True,
+                    slot_raw=number + 4, slot_normalized=number, slot_type=SlotType.INTERNAL_SLED,
+                    canonical_address=f"HBA:0000:01:00.0 Target:{number}",
+                )
+                for number in range(4)
+            ] + [
+                DiscoveredDrive(
+                    serial=f"BOOT{port}", compartment_id="sata_unassigned",
+                    canonical_address=f"AHCI:0000:00:1f.2 Port:{port}",
+                )
+                for port in (1, 3)
+            ],
+        )
+        with (
+            patch.object(ChassisCatalog, "list_presets", return_value=[]),
+            patch.object(ChassisCatalog, "get_preset_by_id", return_value=preset.model_copy(deep=True)),
+        ):
+            result, _ = TopologyMapper.auto_detect_layout(snapshot, [], [])
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        internal = next(comp for comp in result.compartments if comp.id == "top")
+        self.assertEqual(len(internal.slots), 4)
+        rear = next(comp for comp in result.compartments if comp.id == "rear")
+        self.assertEqual(len(rear.slots), 2)
+        self.assertFalse(any(slot.serial for slot in internal.slots + rear.slots))
+        assigned = [slot.serial for comp in result.compartments for slot in comp.slots if slot.serial]
+        self.assertEqual(len(assigned), len(set(assigned)))
+
     def test_manufacturer_presets_keep_physical_display_order(self):
         examples = (
             ("supermicro_sc847_36bay", ["Slot 05", "Slot 11", "Slot 17", "Slot 23"]),

@@ -728,7 +728,6 @@ class TopologyMapper:
 
         # Populate Head Unit with Pre-stamped Addresses
         cls.populate_chassis_from_snapshot(cfg, snapshot, disks)
-        cfg.compartments = [c for c in cfg.compartments if not (c.is_internal and c.occupied_count == 0)]
 
         # Append Expansion Shelves if Detected
         unmapped = cls.detect_unmapped_shelves(cfg, snapshot)
