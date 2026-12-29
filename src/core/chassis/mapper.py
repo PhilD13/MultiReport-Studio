@@ -59,6 +59,18 @@ def identified_enclosure_bay(address: str) -> Optional[Tuple[str, int]]:
     return None
 
 
+def physical_port_controller(address: str) -> Optional[Tuple[str, str]]:
+    """(kind, PCI address) when an address names a SATA port, direct SAS phy or NVMe position."""
+    match = re.fullmatch(
+        r'(?:(AHCI):(\S+) PORT|(HBA):(\S+) PHY|(NVME):(\S+) NS):\d+', normalize_address(address)
+    )
+    if not match:
+        return None
+    kind, bdf = [group for group in match.groups() if group]
+    # Fallback names such as "ctrl0" are not PCI addresses and can change between boots.
+    return (kind, bdf) if re.fullmatch(r'(?:[0-9A-F]{4}:)?[0-9A-F]{2}:[0-9A-F]{2}\.[0-9A-F]', bdf) else None
+
+
 def addresses_match(addr1: str, addr2: str) -> bool:
     """
     Determines whether two hardware addresses point to the exact same electrical location.
@@ -160,6 +172,7 @@ class TopologyMapper:
         offline_states = [shelf_is_offline(comp) for comp in saved_config.compartments]
         saved_serial_counts: Dict[str, int] = {}
         saved_bay_counts: Dict[Tuple[str, int], int] = {}
+        saved_port_counts: Dict[str, int] = {}
         for comp, offline in zip(saved_config.compartments, offline_states):
             if offline:
                 continue
@@ -170,6 +183,9 @@ class TopologyMapper:
                 bay = identified_enclosure_bay(slot.address)
                 if bay:
                     saved_bay_counts[bay] = saved_bay_counts.get(bay, 0) + 1
+                if physical_port_controller(slot.address):
+                    port = normalize_address(slot.address)
+                    saved_port_counts[port] = saved_port_counts.get(port, 0) + 1
 
         for comp, is_shelf_offline in zip(saved_config.compartments, offline_states):
             comp.is_powered_on = not is_shelf_offline
@@ -208,9 +224,17 @@ class TopologyMapper:
                     if serial_matches and serial_matches[0].canonical_address
                     and addresses_match(serial_matches[0].canonical_address, drive.canonical_address)
                 ]
+                port = physical_port_controller(slot_addr)
+                live_address = serial_matches[0].canonical_address if len(serial_matches) == 1 else ""
+                live_port = physical_port_controller(live_address)
+                # A changed PCI address alone may just be bus renumbering, unless it is another saved bay.
+                comparable_ports = bool(
+                    port and live_port
+                    and (port == live_port or normalize_address(live_address) in saved_port_counts)
+                )
+                comparable_bays = bool(bay and identified_enclosure_bay(live_address))
                 location_unverified = bool(
-                    exp_sn and len(serial_matches) == 1
-                    and (not bay or not identified_enclosure_bay(serial_matches[0].canonical_address))
+                    exp_sn and len(serial_matches) == 1 and not (comparable_bays or comparable_ports)
                 )
                 conflicting_occupant = bool(live_in_this_address and occupant_serial != exp_sn)
                 if (
@@ -218,9 +242,10 @@ class TopologyMapper:
                     or len(serial_address_matches) > 1
                     or (exp_sn and saved_serial_counts.get(exp_sn, 0) > 1)
                     or (bay and saved_bay_counts.get(bay, 0) > 1)
+                    or (port and saved_port_counts.get(normalize_address(slot_addr), 0) > 1)
                     or (occupant_serial and len(live_by_serial.get(occupant_serial, [])) > 1)
                     or (live_in_this_address and not occupant_serial)
-                    or (address_matches and not bay and not location_unverified)
+                    or (address_matches and not bay and not port and not location_unverified)
                     or (location_unverified and conflicting_occupant)
                 ):
                     summary.has_drift = True
@@ -786,7 +811,19 @@ class TopologyMapper:
 
         cls.populate_chassis_from_snapshot(cfg, snapshot, disks)
         cls._propose_sata_rear_bays(cfg, snapshot, disks)
+        cls._record_missing_addresses(cfg, snapshot)
         return cfg, rec_msg
+
+    @classmethod
+    def _record_missing_addresses(cls, chassis: ChassisConfig, snapshot: HardwareTopologySnapshot) -> None:
+        """Custom presets may name a drive without its address; record where that drive is now."""
+        slots = [slot for comp in chassis.compartments for slot in comp.slots if slot.serial]
+        serials = [normalize_serial(slot.serial) for slot in slots]
+        for slot, serial in zip(slots, serials):
+            matches = [d for d in snapshot.drives if normalize_serial(d.serial) == serial]
+            if not slot.address and serials.count(serial) == 1 and len(matches) == 1:
+                slot.address = matches[0].canonical_address
+                slot.device_path = matches[0].device_path or slot.device_path
 
     @classmethod
     def _propose_sata_rear_bays(

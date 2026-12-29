@@ -957,6 +957,47 @@ class TestChassisLayoutRegression(unittest.TestCase):
         self.assertEqual(summary.aligned_count, 0)
         self.assertEqual(config.model_dump_json(), before)
 
+    def test_saved_port_addresses_verify_direct_attached_bays(self):
+        ports = ["HBA:02:00.0 PHY:4", "AHCI:0000:00:1f.2 Port:1", "NVMe:0000:00:1b.0 NS:1"]
+        config = ChassisConfig(compartments=[Compartment(id="top", name="Sleds", slots=[
+            BaySlot(slot_id=f"Slot {n:02d}", serial=f"S{n}", address=address) for n, address in enumerate(ports)
+        ] + [BaySlot(slot_id="Slot 03")])])
+
+        def audit(addresses):
+            return TopologyMapper.audit_drift(config, HardwareTopologySnapshot(drives=[
+                DiscoveredDrive(serial=f"S{n}", canonical_address=address) for n, address in enumerate(addresses)
+            ]))
+
+        summary = audit(ports)
+        self.assertFalse(summary.has_drift)
+        self.assertEqual((summary.aligned_count, summary.location_unverified_count), (4, 0))
+
+        swapped = audit([ports[1], ports[0], ports[2]])
+        self.assertEqual((swapped.moved_count, swapped.replaced_count), (2, 2))
+
+        recabled = audit(["HBA:02:00.0 PHY:6", *ports[1:]])
+        self.assertEqual(recabled.moved_count, 1)
+
+        renumbered = audit(["HBA:03:00.0 PHY:4", *ports[1:]])
+        self.assertFalse(renumbered.has_drift)
+        self.assertEqual(renumbered.location_unverified_count, 1)
+
+    def test_recommended_custom_preset_records_where_its_drives_are(self):
+        preset = ChassisConfig(is_custom=True, compartments=[Compartment(id="c", name="Internal", slots=[
+            BaySlot(slot_id=f"Slot {n:02d}", serial=f"NVME{n}") for n in range(2)
+        ])])
+        snapshot = HardwareTopologySnapshot(drives=[
+            DiscoveredDrive(serial=f"NVME{n}", compartment_id="boot", slot_type=SlotType.M2_NVME,
+                            canonical_address=f"NVMe:0000:00:1{n}.0 NS:1")
+            for n in range(2)
+        ])
+        with patch.object(ChassisCatalog, "list_presets", return_value=[preset]):
+            layout, _ = TopologyMapper.auto_detect_layout(snapshot, [], [])
+
+        assert layout is not None
+        summary = TopologyMapper.audit_drift(layout, snapshot)
+        self.assertEqual((summary.aligned_count, summary.location_unverified_count), (2, 0))
+
     def test_conflicting_controller_observation_still_requires_review(self):
         config = ChassisConfig(compartments=[Compartment(
             id="internal", name="Internal", is_internal=True, slots=[
