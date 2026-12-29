@@ -93,6 +93,8 @@ class DiscoveredDrive(BaseModel):
     canonical_address: str = ""                # e.g. "Enc:0x5003048001dc1a3f Slot:0"
     controller_index: int = 0
     controller_pci_bdf: str = ""               # Current observed PCI address, not a persistent identity
+    scsi_address: str = ""                     # Current Linux host:channel:target:lun
+    sas_address: str = ""                      # Current address reported by the controller
     enclosure_id: str = ""
     enclosure_wwn: str = ""
     sg_node: str = ""                          # Carried directly for 0-latency blinking!

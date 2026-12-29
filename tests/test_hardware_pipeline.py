@@ -271,6 +271,61 @@ class TestAhciTopologyScan(unittest.TestCase):
         self.assertEqual(controllers["0000:03:00.0"].drive_count, 2)
 
 
+class TestLsiTopologyScan(unittest.TestCase):
+    def test_device_paths_are_matched_by_unique_serial_not_controller_index(self):
+        display = """
+Device is a Hard disk
+  Enclosure # : 1
+  Slot # : 4
+  SAS Address : 1234567-8-9000-0000
+  Model Number : TEST DISK
+  Serial No : UNIQUE
+Device is a Hard disk
+  Enclosure # : 1
+  Slot # : 5
+  Model Number : TEST DISK
+  Serial No : DUPLICATE
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            sysfs = root / "sys"
+            block = sysfs / "block"
+            block.mkdir(parents=True)
+            for name, host, target in (("sda", 14, 0), ("sdb", 14, 1), ("sdc", 15, 0)):
+                device = sysfs / f"devices/pci0000:00/0000:02:00.0/host{host}/target{host}:0:{target}/{host}:0:{target}:0"
+                device.mkdir(parents=True)
+                (block / name).mkdir()
+                (block / name / "device").symlink_to(device)
+
+            def local_path(path):
+                path = str(path)
+                return root / path.lstrip("/") if path.startswith("/sys/") else Path(path)
+
+            def find_tool(name):
+                return "/usr/bin/sas3ircu" if name == "sas3ircu" else None
+
+            with (
+                patch("src.core.chassis.scanner.Path", side_effect=local_path),
+                patch.object(HardwareScanner, "build_lsscsi_enclosure_map", return_value={}),
+                patch.object(HardwareScanner, "find_tool", side_effect=find_tool),
+                patch.object(HardwareScanner, "get_controller_indexes", return_value=[0]),
+                patch.object(HardwareScanner, "resolve_block_serial", side_effect=lambda name: {
+                    "sda": "DUPLICATE", "sdb": "UNIQUE", "sdc": "DUPLICATE",
+                }[name]),
+                patch("src.core.chassis.scanner.subprocess.run") as run,
+            ):
+                run.return_value.stdout = display
+                snapshot = HardwareScanner.scan_sync()
+
+        drives = {drive.serial: drive for drive in snapshot.drives}
+        self.assertEqual(drives["UNIQUE"].device_path, "/dev/sdb")
+        self.assertEqual(drives["UNIQUE"].scsi_address, "14:0:1:0")
+        self.assertEqual(drives["UNIQUE"].sas_address, "1234567-8-9000-0000")
+        self.assertEqual(drives["UNIQUE"].canonical_address, "HBA:ctrl0 SAS:1234567-8-9000-0000")
+        self.assertEqual(drives["DUPLICATE"].device_path, "")
+        self.assertEqual(drives["DUPLICATE"].canonical_address, "")
+
+
 class TestTopologyAndChassisReconciliation(unittest.TestCase):
     """Verifies multi-controller HBA detection, expansion shelves, and drift auditing."""
 

@@ -190,27 +190,6 @@ class HardwareScanner:
         block_dir = Path("/sys/block")
         primary_ahci_bdf = cls.detect_primary_ahci_pci_bdf()
 
-        # Map block devices to SCSI H:B:T:L and PCI BDF
-        dev_hbtl_map: Dict[str, Tuple[str, str, int]] = {}  # { "host:target": (dev_name, pci_bdf, host_num) }
-        if block_dir.exists():
-            for b_entry in block_dir.iterdir():
-                dev_name = b_entry.name
-                if not (dev_name.startswith("sd") or dev_name.startswith("nvme")):
-                    continue
-                if re.search(r'(p\d+$|\d+$)', dev_name) and dev_name.startswith("sd"):
-                    continue
-                sys_dev = b_entry / "device"
-                if sys_dev.exists():
-                    try:
-                        resolved = str(sys_dev.resolve())
-                        m = re.search(r'/([0-9]+):([0-9]+):([0-9]+):([0-9]+)', resolved)
-                        pci_m = re.search(r'/([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])/', resolved)
-                        pci_bdf = pci_m.group(1) if pci_m else ""
-                        if m:
-                            dev_hbtl_map[f"{m.group(1)}:{m.group(3)}"] = (dev_name, pci_bdf, int(m.group(1)))
-                    except Exception:
-                        pass
-
         # -------------------------------------------------------------
         # 1. SCAN SYSFS SCSI ENCLOSURES (/sys/class/enclosure/)
         # -------------------------------------------------------------
@@ -575,6 +554,7 @@ class HardwareScanner:
                     block_content = blocks[i + 1] if (i + 1) < len(blocks) else ""
                     enc_m = re.search(r'Enclosure\s*#\s*:\s*(\d+)', block_content)
                     slot_m = re.search(r'Slot\s*#\s*:\s*(\d+)', block_content)
+                    sas_m = re.search(r'^\s*SAS Address\s*:\s*(\S+)', block_content, re.MULTILINE)
                     model_m = re.search(r'Model Number\s*:\s*(.*)', block_content)
                     serial_m = re.search(r'Serial (?:No|Number)\s*:\s*(.*)', block_content)
 
@@ -636,12 +616,13 @@ class HardwareScanner:
 
                             elif is_internal_tray:
                                 internal_idx = (raw_slot - 4) if raw_slot >= 4 else raw_slot
+                                observed_sas = sas_m.group(1) if sas_m else ""
                                 slot_obj = DiscoveredDrive(
                                     name="",
                                     device_path="",
                                     serial=serial,
                                     model=model,
-                                    canonical_address=f"HBA:{ctrl_bdf} Target:{internal_idx}",
+                                    canonical_address=f"HBA:{ctrl_bdf} SAS:{observed_sas}" if observed_sas else "",
                                     controller_index=ctrl_idx,
                                     enclosure_id="internal",
                                     enclosure_wwn=exp_wwn_str,
@@ -739,12 +720,15 @@ class HardwareScanner:
                                 location_guide=f"External JBOD Enclosure {enc} on Controller {ctrl_idx}",
                             )
 
+                        slot_obj.sas_address = sas_m.group(1) if sas_m else ""
                         lsi_drives.append(slot_obj)
 
         # -------------------------------------------------------------
         # 3. SCAN MOTHERBOARD DIRECT DRIVES (AHCI SATA, SATADOM, NVMe)
         # -------------------------------------------------------------
         onboard_drives: List[DiscoveredDrive] = []
+        block_names_by_serial: Dict[str, List[str]] = {}
+        block_scsi_addresses: Dict[str, str] = {}
         if block_dir.exists():
             satadom_idx = 0
             m2_idx = 0
@@ -761,7 +745,13 @@ class HardwareScanner:
 
                 sys_dev = dev_entry / "device"
                 real_path_str = str(sys_dev.resolve()) if sys_dev.exists() else ""
+                scsi_m = re.search(r'/(\d+:\d+:\d+:\d+)(?:/|$)', real_path_str)
+                if scsi_m:
+                    block_scsi_addresses[dev_name] = scsi_m.group(1)
                 serial = cls.resolve_block_serial(dev_name)
+                clean_serial = normalize_serial(serial)
+                if clean_serial:
+                    block_names_by_serial.setdefault(clean_serial, []).append(dev_name)
 
                 model = ""
                 if sys_dev.exists():
@@ -876,19 +866,24 @@ class HardwareScanner:
         master_drives: List[DiscoveredDrive] = list(ses_drives)
         existing_serials = {d.serial.upper() for d in master_drives if d.serial}
 
-        # Enrich LSI drives with device_path if resolved via dev_hbtl_map
+        lsi_serial_counts: Dict[str, int] = {}
+        for drive in lsi_drives:
+            serial = normalize_serial(drive.serial)
+            if serial:
+                lsi_serial_counts[serial] = lsi_serial_counts.get(serial, 0) + 1
+
         for d in lsi_drives:
-            d_sn = d.serial.upper() if d.serial else ""
+            d_sn = normalize_serial(d.serial)
             if d_sn and d_sn in existing_serials:
                 continue
 
-            for key, (b_name, _, h_idx) in dev_hbtl_map.items():
-                if h_idx == d.controller_index and not d.device_path:
-                    bsn = cls.resolve_block_serial(b_name)
-                    if bsn and bsn.upper() == d_sn:
-                        d.name = b_name
-                        d.device_path = f"/dev/{b_name}"
-                        break
+            matching_names = block_names_by_serial.get(d_sn, [])
+            if not d.device_path and len(matching_names) == 1 and lsi_serial_counts.get(d_sn) == 1:
+                d.name = matching_names[0]
+                d.device_path = f"/dev/{d.name}"
+                d.scsi_address = block_scsi_addresses.get(d.name, "")
+            elif len(matching_names) > 1 or lsi_serial_counts.get(d_sn, 0) > 1:
+                logger.warning("Cannot resolve an LSI drive's device path: its serial is ambiguous.")
 
             master_drives.append(d)
             if d_sn:
