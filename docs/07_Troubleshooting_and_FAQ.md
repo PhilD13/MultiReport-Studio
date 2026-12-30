@@ -72,10 +72,10 @@
 ---
 
 ### Q9: How do I start, stop, or restart the application from the command line?
-* You normally do not need to. The container restarts automatically unless you stop or remove it.
+* You normally do not need to. The container restarts automatically on server boot unless you stop or remove it.
 * In the installation folder, open the menu:
   ```bash
   ./deploy.sh menu
   ```
-* Or run a command directly: `./deploy.sh` (start or update), `./deploy.sh restart`, `./deploy.sh stop`, `./deploy.sh start`, `./deploy.sh down` (remove the container; configuration and reports are kept), or `./deploy.sh logs`.
+* Or run a command directly: `./deploy.sh restart`, `./deploy.sh up -d`, `./deploy.sh stop`, `./deploy.sh start`, `./deploy.sh down` (remove the container; configuration and reports are kept), `./deploy.sh pause`, `./deploy.sh unpause`, or `./deploy.sh logs`.
 * If `sudo` is needed for Docker, the launcher uses it if already cached or passwordless, and otherwise asks for your password.

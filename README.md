@@ -147,9 +147,9 @@ Launch the stack using the smart deployment manager:
 ```
 *`deploy.sh` runs as the invoking user, audits your host network, avoids port collisions, writes `.env`, generates `OPEN_WEB_UI.html` (clickable over SMB/NFS shares), and brings up the container via Docker Compose.*
 
-The container restarts automatically (`restart: unless-stopped`), so after the
-initial install you do not need the command line or have to remember to start it.
-It stays off only if you stop or remove it yourself.
+The container restarts automatically on server boot (`restart: unless-stopped`),
+so after the initial install you do not need the command line or have to remember
+to start it. It stays off only if you stop or remove it yourself.
 
 When access to the default local Docker daemon is denied, the launcher uses `sudo`
 for Docker commands. It uses cached or passwordless `sudo` without asking, and
@@ -238,12 +238,13 @@ The same tasks are also available as direct commands:
 
 | Command | What it does |
 |---|---|
-| `./deploy.sh` or `./deploy.sh up` | Start or update the application, building the image if needed |
+| `./deploy.sh` or `./deploy.sh up -d` | Start the application, building the image if needed |
 | `./deploy.sh restart` | Recreate the container, building the image if needed |
 | `./deploy.sh build` | Build the image and start the application (source checkout) |
 | `./deploy.sh up --build -d` | Run Docker Compose with `--build` directly |
 | `./deploy.sh stop` / `./deploy.sh start` | Stop the container, then start it again |
 | `./deploy.sh down` | Stop and remove the container; configuration and reports are kept |
+| `./deploy.sh pause` / `./deploy.sh unpause` | Suspend the running container, then resume it |
 | `./deploy.sh logs` | Show container logs |
 | `./deploy.sh status` | Show the container state and web address |
 | `./deploy.sh test` | Run the unit tests |
