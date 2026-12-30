@@ -147,13 +147,22 @@ Launch the stack using the smart deployment manager:
 ```
 *`deploy.sh` runs as the invoking user, audits your host network, avoids port collisions, writes `.env`, generates `OPEN_WEB_UI.html` (clickable over SMB/NFS shares), and brings up the container via Docker Compose.*
 
-When access to the default local Docker daemon is denied, the launcher asks before
-using `sudo` for Docker commands. It also asks before installing host packages or
-starting a stopped Docker service. In non-interactive sessions, it reports when
-elevation is needed instead of prompting. Custom Docker contexts and endpoints are
-never silently switched to a different daemon. On TrueNAS, use its supported Docker
+The container restarts automatically (`restart: unless-stopped`), so after the
+initial install you do not need the command line or have to remember to start it.
+It stays off only if you stop or remove it yourself.
+
+When access to the default local Docker daemon is denied, the launcher uses `sudo`
+for Docker commands. It uses cached or passwordless `sudo` without asking, and
+otherwise prompts for your password. If the Docker service is stopped and `systemctl`
+is available, the launcher tries to start it, using `sudo` if needed. It asks before
+installing host packages. In non-interactive sessions, it never prompts and reports
+an error if it cannot continue. Custom Docker contexts and endpoints are never
+silently switched to a different daemon. On TrueNAS, use its supported Docker
 installation rather than installing host packages through the launcher. Docker group
 membership is not required if sudo is available.
+
+For start, stop, restart and other commands, or the menu (`./deploy.sh menu`), see
+[Launching the Management Menu](#launching-the-management-menu).
 
 Alternatively, use standard Docker Compose:
 ```bash
@@ -221,10 +230,24 @@ sudo docker compose exec multireport-studio python3 -m unittest discover tests
 ```
 
 ### Launching the Management Menu
-To open the interactive terminal management dashboard:
+To open the interactive terminal management dashboard, run this in the installation folder:
 ```bash
 ./deploy.sh menu
 ```
+The same tasks are also available as direct commands:
+
+| Command | What it does |
+|---|---|
+| `./deploy.sh` or `./deploy.sh up` | Start or update the application, building the image if needed |
+| `./deploy.sh restart` | Recreate the container, building the image if needed |
+| `./deploy.sh build` | Build the image and start the application (source checkout) |
+| `./deploy.sh up --build -d` | Run Docker Compose with `--build` directly |
+| `./deploy.sh stop` / `./deploy.sh start` | Stop the container, then start it again |
+| `./deploy.sh down` | Stop and remove the container; configuration and reports are kept |
+| `./deploy.sh logs` | Show container logs |
+| `./deploy.sh status` | Show the container state and web address |
+| `./deploy.sh test` | Run the unit tests |
+
 The **Dependencies** status reports whether the image is up to date, the Dockerfile
 or requirements changed, the image is missing, or the local build hash is unavailable.
 Choose **Start / Update Application** to rebuild automatically when needed.

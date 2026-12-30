@@ -63,8 +63,19 @@
 ---
 
 ### Q8: How do I run the automated unit test suite inside the container?
-* On your TrueNAS host CLI, run:
+* On your TrueNAS host CLI, in the installation folder, run:
   ```bash
-  sudo docker compose exec multireport-gui python3 -m unittest discover tests
+  ./deploy.sh test
   ```
-* This executes all 26 automated unit tests against the container's Python 3.12 environment in $\approx 0.02$ seconds.
+* This runs the automated unit tests against the container's Python 3.12 environment.
+
+---
+
+### Q9: How do I start, stop, or restart the application from the command line?
+* You normally do not need to. The container restarts automatically unless you stop or remove it.
+* In the installation folder, open the menu:
+  ```bash
+  ./deploy.sh menu
+  ```
+* Or run a command directly: `./deploy.sh` (start or update), `./deploy.sh restart`, `./deploy.sh stop`, `./deploy.sh start`, `./deploy.sh down` (remove the container; configuration and reports are kept), or `./deploy.sh logs`.
+* If `sudo` is needed for Docker, the launcher uses it if already cached or passwordless, and otherwise asks for your password.
