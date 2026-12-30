@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,19 @@ class TestDeploymentPrivileges(unittest.TestCase):
         prefix = patch.object(deploy, "_DOCKER_CMD_PREFIX", None)
         prefix.start()
         self.addCleanup(prefix.stop)
+
+        # Keep the developer's own Docker settings and terminal out of these tests.
+        config_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(config_dir.cleanup)
+        self.docker_config = Path(config_dir.name)
+        environment = patch.dict("os.environ", {"DOCKER_CONFIG": config_dir.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ("DOCKER_CONTEXT", "DOCKER_HOST"):
+            os.environ.pop(name, None)
+        terminal = patch("deploy.sys.stdin.isatty", return_value=True)
+        terminal.start()
+        self.addCleanup(terminal.stop)
 
     def test_available_docker_runs_without_elevation(self):
         with (
@@ -102,16 +116,37 @@ class TestDeploymentPrivileges(unittest.TestCase):
         ])
         self.assertEqual(command.call_args.args[0], ["sudo", "docker", "compose", "up", "-d"])
 
-    @unittest.expectedFailure
     def test_permission_denied_does_not_switch_custom_docker_context(self):
-        with (
-            patch.dict("os.environ", {"DOCKER_CONTEXT": "another-daemon"}),
-            patch("deploy.subprocess.run", side_effect=[result(1), result()]),
-            patch("deploy.shutil.which", return_value="/usr/bin/sudo"),
-        ):
-            self.assertNotEqual(deploy.resolve_docker_command_prefix(), ["sudo", "docker"])
+        cases = [
+            ({"DOCKER_CONTEXT": "another-daemon"}, None),
+            ({"DOCKER_HOST": "ssh://user@nas"}, None),
+            ({}, {"currentContext": "rootless"}),
+        ]
+        for environment, config in cases:
+            (self.docker_config / "config.json").write_text(json.dumps(config or {}))
+            with (
+                self.subTest(environment=environment, config=config),
+                patch.dict("os.environ", environment),
+                patch("deploy.subprocess.run", return_value=result(1)) as run,
+                patch("deploy.subprocess.call") as prompt,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit):
+                    deploy.resolve_docker_command_prefix()
+                run.assert_called_once()
+                prompt.assert_not_called()
 
-    @unittest.expectedFailure
+    def test_default_context_and_socket_may_still_use_sudo(self):
+        for environment in ({"DOCKER_CONTEXT": "default"}, {"DOCKER_HOST": "unix:///var/run/docker.sock"}):
+            with (
+                self.subTest(environment=environment),
+                patch.object(deploy, "_DOCKER_CMD_PREFIX", None),
+                patch.dict("os.environ", environment),
+                patch("deploy.subprocess.run", side_effect=[result(1), result()]),
+                patch("deploy.shutil.which", return_value="/usr/bin/sudo"),
+            ):
+                self.assertEqual(deploy.resolve_docker_command_prefix(), ["sudo", "docker"])
+
     def test_noninteractive_permission_denial_does_not_prompt_for_sudo(self):
         with (
             patch("deploy.sys.stdin.isatty", return_value=False),
@@ -230,11 +265,17 @@ class TestDeploymentBuildStatus(unittest.TestCase):
                 self.assertEqual(deploy.check_image_exists(), expected)
             query.assert_called_once_with(["compose", "images", "-q", deploy.SERVICE_NAME])
 
-    @unittest.expectedFailure
     def test_image_inspection_error_is_not_treated_as_missing(self):
         with patch("deploy.check_output_docker", side_effect=RuntimeError("permission denied")):
             with self.assertRaisesRegex(RuntimeError, "permission denied"):
                 deploy.check_image_exists()
+
+    def test_smart_launch_stops_when_image_cannot_be_checked(self):
+        error = subprocess.CalledProcessError(1, ["docker"])
+        with tempfile.TemporaryDirectory() as tmp, mocked_launch(Path(tmp), True, "abcdef", 0) as mocks:
+            mocks["check_image_exists"].side_effect = error
+            self.assertEqual(deploy.execute_smart_launch(), 1)
+            mocks["run_docker_command"].assert_not_called()
 
     def test_smart_launch_rebuilds_when_needed_and_saves_only_on_success(self):
         cases = [

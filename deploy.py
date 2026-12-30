@@ -26,6 +26,7 @@ Usage:
 """
 
 import os
+import json
 import re
 import sys
 import gzip
@@ -365,6 +366,22 @@ def self_heal_permissions() -> None:
 _DOCKER_CMD_PREFIX: Optional[List[str]] = None
 
 
+def custom_docker_target() -> Optional[str]:
+    """Names the non-default Docker context or endpoint in use, if any."""
+    context = os.environ.get("DOCKER_CONTEXT")
+    if not context or context == "default":
+        host = os.environ.get("DOCKER_HOST")
+        if host:
+            return None if host == "unix:///var/run/docker.sock" else "DOCKER_HOST"
+        if not context:
+            try:
+                config_dir = Path(os.environ.get("DOCKER_CONFIG") or Path.home() / ".docker")
+                context = json.loads((config_dir / "config.json").read_text(encoding="utf-8")).get("currentContext")
+            except (OSError, ValueError, AttributeError, RuntimeError):
+                return None
+    return f"Docker context '{context}'" if context and context != "default" else None
+
+
 def resolve_docker_command_prefix() -> List[str]:
     """
     Determines whether Docker can be executed rootlessly or requires sudo.
@@ -390,6 +407,13 @@ def resolve_docker_command_prefix() -> List[str]:
     except FileNotFoundError:
         pass
 
+    # sudo would drop these settings and act on a different daemon.
+    target = custom_docker_target()
+    if target:
+        print(f"\033[1;31m[ERROR] Cannot reach the Docker daemon selected by {target}.\033[0m")
+        print("Check that it is running and that your user can access it. sudo was not used.")
+        sys.exit(1)
+
     # 2. Test cached / passwordless sudo
     if shutil.which("sudo"):
         try:
@@ -406,6 +430,10 @@ def resolve_docker_command_prefix() -> List[str]:
             pass
 
         # 3. Prompt user for elevation
+        if not sys.stdin.isatty():
+            print("\033[1;31m[ERROR] Docker access requires sudo, and this session cannot prompt for a password.\033[0m")
+            print("Run the launcher from a terminal, or with sudo.")
+            sys.exit(1)
         print("\033[1;33m[!] Docker daemon access requires elevated privileges.\033[0m")
         print("\033[1;36m[*] Requesting sudo authentication...\033[0m")
         ret = subprocess.call(["sudo", "-v"])
@@ -739,7 +767,7 @@ def check_docker() -> None:
             print("[*] Docker daemon is stopped. Attempting 'systemctl start docker'...")
             sys_cmd = ["systemctl", "start", "docker"]
             if os.geteuid() != 0 and shutil.which("sudo"):
-                sys_cmd = ["sudo"] + sys_cmd
+                sys_cmd = (["sudo"] if sys.stdin.isatty() else ["sudo", "-n"]) + sys_cmd
             subprocess.call(sys_cmd)
 
         try:
@@ -790,12 +818,11 @@ def save_build_hash(current_hash: str) -> None:
 
 
 def check_image_exists() -> bool:
-    """Checks whether the Docker image for our service has already been built."""
-    try:
-        out = check_output_docker(["compose", "images", "-q", SERVICE_NAME])
-        return bool(out)
-    except Exception:
-        return False
+    """
+    Checks whether the Docker image for our service has already been built.
+    Raises if Docker cannot be queried, so a failure is never read as "missing".
+    """
+    return bool(check_output_docker(["compose", "images", "-q", SERVICE_NAME]))
 
 
 def detect_network_mode() -> str:
@@ -1009,7 +1036,12 @@ def execute_smart_launch(force_build: bool = False, force_recreate: bool = False
     # Dependency staleness check
     current_hash = calculate_dependency_hash()
     stored_hash = get_stored_build_hash()
-    image_exists = check_image_exists()
+    try:
+        image_exists = check_image_exists()
+    except (subprocess.CalledProcessError, OSError):
+        print("[ERROR] Could not check for the container image, so nothing was built or started.")
+        print("Run 'docker compose images' in this folder to see Docker's error.")
+        return 1
 
     # If src/ does not exist, run in Appliance Mode (no local override mount)
     has_local_src = (BASE_DIR / "src").exists()
@@ -1147,10 +1179,15 @@ def run_interactive_menu() -> None:
         status_str = get_container_status_string()
         current_hash = calculate_dependency_hash()
         stored_hash = get_stored_build_hash()
-        image_exists = check_image_exists()
+        try:
+            image_exists = check_image_exists()
+        except (subprocess.CalledProcessError, OSError):
+            image_exists = None
         target_uid, target_gid = get_target_ownership()
 
-        if not image_exists:
+        if image_exists is None:
+            img_status = "\033[91m✗ Could not check (run 'docker compose images')\033[0m"
+        elif not image_exists:
             img_status = "\033[93m⚠️  Image Missing (Build/Pull Required)\033[0m"
         elif (BASE_DIR / "src").exists() and current_hash != stored_hash:
             img_status = f"\033[93m⚠️  Dependencies Modified (Rebuild recommended)\033[0m"
