@@ -281,7 +281,7 @@ def render_reports_view(config_mgr: ConfigManager) -> Callable[[], None]:
                             value=view_state["active_relative_path"],
                             label="Select Historical Report or Diagnostic Run",
                             on_change=lambda e: select_report(e.value)
-                        ).classes("flex-1 min-w-[320px]").props("dense outlined text-xs")
+                        ).classes("report-select flex-1 min-w-[320px]").props("dense outlined text-xs")
 
                         ui.badge(f"{len(items)} Items Available", color="slate").props("text-color=white text-xs")
                     else:
@@ -337,9 +337,9 @@ def render_reports_view(config_mgr: ConfigManager) -> Callable[[], None]:
 
             # Render HTML report inside responsive full-width iframe
             with display_container:
-                ui.element("iframe").props(
+                ui.element("iframe").classes("report-frame").props(
                     f'id="report-frame" src="/api/reports/{rel_path}" '
-                    'style="width: 100%; height: 82vh; min-height: 820px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; box-shadow: 0 4px 12px rgba(0,0,0,0.04);"'
+                    'style="width: 100%; border: 1px solid #cbd5e1; border-radius: 8px; background: white; box-shadow: 0 4px 12px rgba(0,0,0,0.04);"'
                 )
 
         def refresh_report_list() -> List[Dict[str, Any]]:

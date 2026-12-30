@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{{ snapshot.meta.email_subject }}</title>
+<style>
+@media only screen and (max-width: 480px) {
+  body { padding: 4px !important; }
+  .mr-pad { padding: 12px 10px !important; }
+  .mr-head { display: block !important; width: auto !important; }
+  .mr-badge { text-align: left !important; padding-top: 10px; }
+}
+</style>
 </head>
 <body style="margin: 0; padding: 15px; background-color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #0f172a;">
 
@@ -11,10 +19,10 @@
 
   <!-- HEADER BANNER -->
   <tr>
-  <td style="background-color: #0f172a; padding: 20px; color: #ffffff;">
+  <td class="mr-pad" style="background-color: #0f172a; padding: 20px; color: #ffffff;">
   <table style="width: 100%; border-collapse: collapse;">
   <tr>
-  <td>
+  <td class="mr-head">
   <h1 style="margin: 0; font-size: 20px; font-weight: bold; color: #38bdf8;">{{ snapshot.meta.hostname }} — Storage Status Report</h1>
   <div style="font-size: 13px; font-weight: 600; color: #e2e8f0; margin-top: 4px;">{{ snapshot.meta.app_name }} {{ snapshot.meta.app_version }} &bull; dtd:{{ snapshot.meta.dtd_date }}</div>
   <div style="font-size: 11px; color: #94a3b8; margin-top: 4px;">{{ snapshot.meta.os_name }} &bull; {{ snapshot.meta.os_release }} &bull; Uptime: {{ snapshot.meta.uptime }} &bull; Generated: {{ snapshot.meta.report_timestamp }}</div>
@@ -22,7 +30,7 @@
   <div style="font-size: 11px; color: #38bdf8; font-weight: 600; margin-top: 4px;">SMART Test Execution Time: {{ snapshot.meta.test_execution_time }}</div>
   <div style="font-size: 11px; color: #38bdf8; font-weight: 600; margin-top: 4px;">Report Generation Time: {{ snapshot.meta.report_generation_time }}</div>
   </td>
-  <td style="text-align: right; vertical-align: top;">
+  <td class="mr-head mr-badge" style="text-align: right; vertical-align: top;">
   {% if snapshot.meta.highest_alert.value == 'CRIT' %}
   <span style="display: inline-block; background-color: #dc2626; color: #ffffff; padding: 6px 14px; border-radius: 4px; font-weight: bold; font-size: 12px; letter-spacing: 0.5px;">CRITICAL ALERT</span>
   {% elif snapshot.meta.highest_alert.value == 'WARN' %}
@@ -38,7 +46,7 @@
 
   <!-- MAIN BODY CONTENT -->
   <tr>
-  <td style="padding: 20px;">
+  <td class="mr-pad" style="padding: 20px;">
 
   <!-- 1. ZFS POOLS SECTION -->
   {% if snapshot.pools %}

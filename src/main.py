@@ -173,7 +173,7 @@ def main_page():
     render_header(config_mgr)
 
     with ui.tabs().classes(
-        "w-full bg-slate-800 text-white shadow-sm flex-wrap border-b border-slate-700"
+        "main-tabs w-full bg-slate-800 text-white shadow-sm flex-wrap border-b border-slate-700"
     ) as tabs:
         tab_dashboard = ui.tab("dashboard", label="Dashboard", icon="dashboard")
         tab_diagnostics = ui.tab("diagnostics", label="Diagnostics & Thermals", icon="monitor_heart")
@@ -185,7 +185,7 @@ def main_page():
 
     refresh_reports_view: Optional[Callable[[], None]] = None
     with ui.tab_panels(tabs, value=initial_tab).classes(
-        "w-full p-4 md:p-6 bg-slate-100 min-h-[calc(100vh-120px)]"
+        "main-panels w-full p-4 md:p-6 bg-slate-100 min-h-[calc(100vh-120px)]"
     ) as panels:
         with ui.tab_panel(tab_dashboard).classes("gap-4"):
             render_dashboard_view(config_mgr, hal, chassis_engine)
