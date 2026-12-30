@@ -347,10 +347,10 @@ def render_custom_drives_view(config_mgr: ConfigManager, hal: StorageHardwareBac
 
                         if pruned_count > 0:
                             config_mgr.save()
-                            ui.notify(f"Pruned {pruned_count} phantom/all-zero drive override entries from configuration!", type="positive")
+                            ui.notify(f"Pruned {pruned_count} phantom/all-zero drive override entries from configuration!", type="positive", persist=True)
                             render_cards()
                         else:
-                            ui.notify("Configuration is clean. Zero phantom overrides found.", type="info")
+                            ui.notify("Configuration is clean. Zero phantom overrides found.", type="info", persist=True)
 
                     ui.button("Prune Phantom Overrides", icon="cleaning_services", on_click=prune_phantom_overrides).props("dense flat color=amber-9 text-xs").tooltip(
                         "Cleans up accidental offsets on drives that have 0 raw defects or are below warning thresholds"

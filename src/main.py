@@ -87,6 +87,7 @@ from src.process.telemetry import TelemetryEngine
 from src.core.chassis import ChassisEngine
 from src.utils.system_info import SystemInfoCollector
 
+from src.ui import notices
 from src.ui.layout import setup_theme, render_header
 from src.ui.views.dashboard import render_dashboard_view
 from src.ui.views.diagnostics_wizard import render_diagnostics_view
@@ -94,6 +95,8 @@ from src.ui.views.drive_trends import render_drive_trends_view
 from src.ui.views.reports_viewer import render_reports_view
 from src.ui.views.terminal_console import render_terminal_view
 from src.ui.views.config_hub import render_config_hub_view
+
+notices.install()
 
 config_mgr = ConfigManager()
 config = config_mgr.config

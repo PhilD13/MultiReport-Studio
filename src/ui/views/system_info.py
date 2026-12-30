@@ -541,7 +541,7 @@ def render_system_info_view(
                                     )
                                     state["last_backup_status"] = "Download requested. Verify it was saved securely."
                                     status_label.set_text(state["last_backup_status"])
-                                    ui.notify(state["last_backup_status"], type="info")
+                                    ui.notify(state["last_backup_status"], type="info", persist=True)
                                 else:
                                     state["last_backup_status"] = f"Failed: {msg}"
                                     status_label.set_text(f"Failed: {msg}")

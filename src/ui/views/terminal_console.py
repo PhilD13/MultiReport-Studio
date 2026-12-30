@@ -36,6 +36,7 @@ def render_terminal_view(scheduler: AutomatedScheduler):
                         ui.notify(
                             f"Native report completed! {scheduler.last_run_status}",
                             type="positive" if succeeded else "negative",
+                            persist=True,
                         )
                     except Exception as e:
                         import traceback

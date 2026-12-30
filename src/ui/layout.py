@@ -7,6 +7,7 @@ Displays dynamic server hostname branding and simulator status badge.
 import socket
 from nicegui import ui
 from src.config.manager import ConfigManager
+from src.ui.notices import render_bell
 
 
 def setup_theme():
@@ -42,6 +43,8 @@ def render_header(config_mgr: ConfigManager):
             # Ambient Simulator Notification
             if is_sim:
                 ui.badge("⚠️ SIMULATOR ACTIVE", color="amber-9").props("text-color=white text-xs font-bold")
+
+            render_bell()
 
             # Explicit Save Application Settings Button
             def save_app_settings():

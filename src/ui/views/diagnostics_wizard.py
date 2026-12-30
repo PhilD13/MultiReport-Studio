@@ -885,12 +885,13 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                                     mb_size = round(kb_size / 1024, 2)
                                                     ui.notify(
                                                         f"Auto-detected {len(all_lbas)} failing sectors! Cluster range: {start_lba} to {start_lba + count} ({mb_size} MB)",
-                                                        type="positive"
+                                                        type="positive",
+                                                        persist=True,
                                                     )
                                                 else:
-                                                    ui.notify(f"Auto-detected failing sector LBA {all_lbas[0]}!", type="positive")
+                                                    ui.notify(f"Auto-detected failing sector LBA {all_lbas[0]}!", type="positive", persist=True)
                                             else:
-                                                ui.notify("No failing LBA found in dmesg or SMART logs; enter target LBA manually.", type="info")
+                                                ui.notify("No failing LBA found in dmesg or SMART logs; enter target LBA manually.", type="info", persist=True)
 
                                         btn_detect_lba = ui.button(
                                             "Auto-Detect Failing LBA Cluster",
@@ -1486,7 +1487,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                     try:
                         archive_path = await SystemDumpGenerator.create_dump(config_mgr, hal)
                         dump_btn.props(remove="loading")
-                        ui.notify(f"Support bundle generated: {archive_path.name}", type="positive")
+                        ui.notify(f"Support bundle generated: {archive_path.name}", type="positive", persist=True)
                         ui.download(f"/api/reports/{archive_path.name}", filename=archive_path.name)
                     except Exception as e:
                         dump_btn.props(remove="loading")

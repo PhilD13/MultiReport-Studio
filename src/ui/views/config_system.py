@@ -362,7 +362,7 @@ def render_system_settings_view(config_mgr: ConfigManager):
                             return
                         dialog.close()
                         refresh_retention_controls()
-                        ui.notify(f"Report retention enabled; deleted {deleted} report(s).", type="positive")
+                        ui.notify(f"Report retention enabled; deleted {deleted} report(s).", type="positive", persist=True)
 
                     with ui.row().classes("w-full justify-end"):
                         ui.button("Cancel", on_click=dialog.close).props("flat")

@@ -250,11 +250,11 @@ def render_case_builder_view(
                             if s.has_drift:
                                 ui.notify(f"Hardware review needed ({s.moved_count} moved, {s.replaced_count} replaced, {s.missing_count} missing, {s.new_count} new, {s.unresolved_count} unresolved).", type="warning")
                             elif s.location_unverified_count:
-                                ui.notify(f"{s.location_unverified_count} assigned drive(s) detected; physical bay locations cannot be verified automatically.", type="info")
+                                ui.notify(f"{s.location_unverified_count} assigned drive(s) detected; physical bay locations cannot be verified automatically.", type="info", persist=True)
                             elif s.standby_shelves_count > 0:
-                                ui.notify(f"Hardware aligned (Note: {s.standby_shelves_count} external shelf/shelves in standby).", type="info")
+                                ui.notify(f"Hardware aligned (Note: {s.standby_shelves_count} external shelf/shelves in standby).", type="info", persist=True)
                             else:
-                                ui.notify("Physical hardware is perfectly aligned with saved layout.", type="positive")
+                                ui.notify("Physical hardware is perfectly aligned with saved layout.", type="positive", persist=True)
 
                     drift_btn = ui.button("Check Hardware Drift", icon="fact_check", on_click=run_drift_check).props("dense flat color=teal text-xs")
 

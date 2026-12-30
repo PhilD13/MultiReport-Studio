@@ -65,3 +65,9 @@ The application is organized into six primary navigation tabs across the top hea
 
 6. **Help & Docs**:
    - Built-in documentation reader with live search filtering rendering Markdown guides directly from `./docs`.
+
+### Pop-up notices
+
+Every pop-up has an **OK** button. Success notices close after 6 seconds and information notices after 10 seconds. Warnings, errors, and the results of checks you run (such as Check Hardware Drift or Send Test Email) stay until you select **OK**.
+
+The **bell** in the header lists the last 50 pop-ups shown in your browser, and its badge counts unread warnings and errors. Turn on **Keep all pop-ups until dismissed** at the top of that list to stop any of them closing on their own. Scheduled background jobs are not listed there; they report through email and the application logs.

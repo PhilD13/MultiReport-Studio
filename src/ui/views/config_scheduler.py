@@ -40,7 +40,7 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                         test_email_btn.props("loading")
                         success, msg = EmailNotifier.send_test_email(notif)
                         test_email_btn.props(remove="loading")
-                        ui.notify(msg, type="positive" if success else "negative")
+                        ui.notify(msg, type="positive" if success else "negative", persist=True)
 
                     test_email_btn = ui.button(
                         "Send Test Email",
@@ -157,7 +157,7 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                         on_long_failure=scheduler.notify_long_test_failure,
                     )
                     btn_run_plan.props(remove="loading")
-                    ui.notify("Test plan completed successfully!", type="positive")
+                    ui.notify("Test plan completed successfully!", type="positive", persist=True)
                     render_plan.refresh()
                     render_timeline.refresh()
                 except Exception as e:
@@ -330,6 +330,7 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                         "a safety margin, and confirmed runtime history where available. "
                         f"Reported: {known}.{unreported_text}",
                         type="positive",
+                        persist=True,
                     )
 
                 ui.button(
@@ -368,6 +369,7 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                         f"Report completed: {scheduler.last_run_status}"
                         if succeeded else f"Report failed: {scheduler.last_run_status}",
                         type="positive" if succeeded else "negative",
+                        persist=True,
                     )
 
                 run_sched_btn = ui.button(

@@ -185,7 +185,7 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
                         test_btn.props("loading")
                         success, msg = EmailNotifier.send_test_email(notif, host_name=sys_cfg.host_display_name)
                         test_btn.props(remove="loading")
-                        ui.notify(msg, type="positive" if success else "negative")
+                        ui.notify(msg, type="positive" if success else "negative", persist=True)
 
                     test_btn = ui.button("Send Test Email", icon="send", on_click=test_mail_action).props("dense flat color=secondary text-xs")
 
@@ -295,7 +295,7 @@ def render_server_setup(config_mgr: ConfigManager, chassis_engine: ChassisEngine
 
                             render_smtp_header.refresh()
                             render_auth_form.refresh()
-                            ui.notify(msg, type="positive")
+                            ui.notify(msg, type="positive", persist=True)
                         else:
                             ui.notify(msg, type="warning")
 
@@ -446,7 +446,7 @@ def render_quickstart_wizard(config_mgr: ConfigManager, chassis_engine: ChassisE
                     notif.smtp_server = data.get("outgoingserver", notif.smtp_server)
                     notif.smtp_port = int(data.get("port", notif.smtp_port))
                     config_mgr.save()
-                    ui.notify(msg, type="positive")
+                    ui.notify(msg, type="positive", persist=True)
                 else:
                     ui.notify(msg, type="warning")
 
