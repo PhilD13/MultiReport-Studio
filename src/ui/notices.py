@@ -2,8 +2,8 @@
 src/ui/notices.py
 One set of rules for every on-screen pop-up, plus the header's recent-notifications bell.
 
-install() routes ui.notify through notify(). Call notify(..., persist=True) for the
-result of a check the user asked for, so it stays until dismissed.
+install() routes ui.notify through notify(). Pass persist=True for the result of a
+check the user asked for: green results get longer on screen, others stay until dismissed.
 """
 
 from datetime import datetime
@@ -13,6 +13,7 @@ from nicegui import app, ui
 
 # Milliseconds before closing; types not listed (warnings, errors) stay until dismissed.
 AUTO_CLOSE_MS = {"positive": 6000, "info": 10000}
+GREEN_RESULT_MS = 10000
 HISTORY_LIMIT = 50
 
 KEEP_ALL_KEY = "notices_keep_all"
@@ -40,8 +41,13 @@ def _storage() -> Optional[MutableMapping[str, Any]]:
 def notify(message: Any, *, type: Optional[str] = None, persist: bool = False, **kwargs: Any) -> None:
     kind = type or "info"
     store = _storage()
-    keep = persist or bool(store and store.get(KEEP_ALL_KEY))
-    kwargs.setdefault("timeout", 0 if keep else AUTO_CLOSE_MS.get(kind, 0))
+    if store and store.get(KEEP_ALL_KEY):
+        timeout = 0
+    elif persist:
+        timeout = GREEN_RESULT_MS if kind == "positive" else 0
+    else:
+        timeout = AUTO_CLOSE_MS.get(kind, 0)
+    kwargs.setdefault("timeout", timeout)
     # Quasar's own close button is blue, which is hard to read on the coloured backgrounds.
     kwargs.setdefault("actions", [{"label": "OK", "color": "black" if kind == "warning" else "white"}])
 

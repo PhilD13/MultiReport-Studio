@@ -18,10 +18,15 @@ class NoticeRulesTest(unittest.TestCase):
             colour = "black" if kind == "warning" else "white"
             self.assertEqual(sent["actions"], [{"label": "OK", "color": colour}])
 
-    def test_check_results_and_keep_all_stay_until_dismissed(self):
-        self.assertEqual(self.send({}, type="positive", persist=True)["timeout"], 0)
-        self.assertEqual(self.send({notices.KEEP_ALL_KEY: True}, type="positive")["timeout"], 0)
+    def test_check_results_stay_unless_green(self):
+        self.assertEqual(self.send({}, type="positive", persist=True)["timeout"], 10000)
+        self.assertEqual(self.send({}, type="info", persist=True)["timeout"], 0)
         self.assertNotIn("persist", self.send({}, persist=True))
+
+    def test_keep_all_stays_until_dismissed(self):
+        store = {notices.KEEP_ALL_KEY: True}
+        self.assertEqual(self.send(store, type="positive")["timeout"], 0)
+        self.assertEqual(self.send(store, type="positive", persist=True)["timeout"], 0)
 
     def test_history_is_newest_first_capped_and_counts_problems(self):
         store = {}
