@@ -28,6 +28,7 @@ from src.core.chassis.models_hardware import (
     DiscoveredDrive,
     normalize_serial,
     normalize_wwn,
+    shelf_label,
 )
 from src.core.chassis.actuator import HardwareActuator
 from src.core.chassis.mapper import TopologyMapper, addresses_match, enclosure_wwn_from_address, get_hw_slot_from_slot
@@ -314,29 +315,29 @@ def render_case_builder_view(
 
             def on_modal_orient_changed(new_orient: str):
                 s_info = shelf_modal_state["info"]
-                ctrl_num = s_info["ctrl_idx"] if s_info else 0
+                wwn = s_info["wwn"] if s_info else ""
                 r_val = int(modal_rows_inp.value or 3)
                 c_val = int(modal_cols_inp.value or 4)
                 total_bays = r_val * c_val
 
                 if new_orient == "qnap_row_major":
                     if total_bays == 12:
-                        modal_name_inp.value = f"QNAP REXP-1220U-RP (Controller {ctrl_num})"
+                        modal_name_inp.value = shelf_label("QNAP REXP-1220U-RP", wwn)
                     elif total_bays == 8:
-                        modal_name_inp.value = f"QNAP TS-879U-RP (Controller {ctrl_num})"
+                        modal_name_inp.value = shelf_label("QNAP TS-879U-RP", wwn)
                     else:
-                        modal_name_inp.value = f"QNAP {total_bays}-Bay 2U (Controller {ctrl_num})"
+                        modal_name_inp.value = shelf_label(f"QNAP {total_bays}-Bay 2U", wwn)
                 elif new_orient == "supermicro_col_major":
                     if total_bays == 16:
-                        modal_name_inp.value = f"Supermicro SC836 16-Bay 3U (Controller {ctrl_num})"
+                        modal_name_inp.value = shelf_label("Supermicro SC836 16-Bay 3U", wwn)
                     elif total_bays == 24:
-                        modal_name_inp.value = f"Supermicro SC846 24-Bay 4U (Controller {ctrl_num})"
+                        modal_name_inp.value = shelf_label("Supermicro SC846 24-Bay 4U", wwn)
                     elif total_bays == 12:
-                        modal_name_inp.value = f"Supermicro SC826 12-Bay 2U (Controller {ctrl_num})"
+                        modal_name_inp.value = shelf_label("Supermicro SC826 12-Bay 2U", wwn)
                     else:
-                        modal_name_inp.value = f"Supermicro {total_bays}-Bay (Controller {ctrl_num})"
+                        modal_name_inp.value = shelf_label(f"Supermicro {total_bays}-Bay", wwn)
                 elif new_orient == "standard_row_major":
-                    modal_name_inp.value = f"Standard {total_bays}-Bay 2U (Controller {ctrl_num})"
+                    modal_name_inp.value = shelf_label(f"Standard {total_bays}-Bay 2U", wwn)
 
             modal_orient_select = ui.select(
                 options={

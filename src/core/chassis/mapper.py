@@ -19,6 +19,7 @@ from src.core.chassis.models_hardware import (
     DiscoveredDrive,
     normalize_serial,
     normalize_wwn,
+    shelf_label,
 )
 from src.core.chassis.models import (
     ChassisConfig,
@@ -561,7 +562,7 @@ class TopologyMapper:
         results = []
         for comp_id, drives in unmapped_by_id.items():
             ctrl_idx = drives[0].controller_index if drives else 0
-            shelf_name = drives[0].compartment_name if drives else f"External JBOD (Controller {ctrl_idx})"
+            shelf_name = drives[0].compartment_name if drives else "External JBOD"
             group_serials = {normalize_serial(d.serial) for d in drives if d.serial}
             possible_saved_shelves = [
                 comp.name for comp in saved_config.compartments if comp.is_external
@@ -573,35 +574,42 @@ class TopologyMapper:
 
             if "REXP" in shelf_name or "QNAP" in shelf_name or (enc_dev and "REXP" in enc_dev.model):
                 est_capacity = 12
-                display_title = f"QNAP REXP-1220U-RP (Controller {ctrl_idx})"
+                display_title = "QNAP REXP-1220U-RP"
                 rows, cols = 3, 4
                 layout_type = "qnap_row_major"
             elif detected_cap == 16 or "836" in shelf_name or (enc_dev and "836" in enc_dev.model):
                 est_capacity = 16
-                display_title = f"Supermicro SC836 16-Bay 3U (Controller {ctrl_idx})"
+                display_title = "Supermicro SC836 16-Bay 3U"
                 rows, cols = 4, 4
                 layout_type = "supermicro_col_major"
             elif detected_cap >= 24 or "846" in shelf_name or "847" in shelf_name:
                 est_capacity = 24
-                display_title = f"Supermicro SC846 24-Bay 4U (Controller {ctrl_idx})"
+                display_title = "Supermicro SC846 24-Bay 4U"
                 rows, cols = 6, 4
                 layout_type = "supermicro_col_major"
             elif detected_cap == 12 or "826" in shelf_name:
                 est_capacity = 12
-                display_title = f"Supermicro SC826 12-Bay 2U (Controller {ctrl_idx})"
+                display_title = "Supermicro SC826 12-Bay 2U"
                 rows, cols = 3, 4
                 layout_type = "supermicro_col_major"
             elif detected_cap > 0:
                 est_capacity = detected_cap
-                display_title = f"External JBOD (Controller {ctrl_idx})"
+                display_title = "External JBOD"
                 rows = 4 if est_capacity >= 24 else (3 if est_capacity >= 12 else 1)
                 cols = (est_capacity // rows) if rows > 1 else max(1, est_capacity)
                 layout_type = "standard_row_major"
             else:
                 est_capacity = 12
-                display_title = f"External JBOD (Controller {ctrl_idx})"
+                display_title = "External JBOD"
                 rows, cols = 3, 4
                 layout_type = "standard_row_major"
+
+            display_title = shelf_label(display_title, drives[0].enclosure_wwn)
+            taken = [c.name for c in saved_config.compartments] + [r["shelf_name"] for r in results]
+            base_title, copy_number = display_title, 2
+            while display_title in taken:
+                display_title = f"{base_title} #{copy_number}"
+                copy_number += 1
 
             results.append({
                 "comp_id": comp_id,

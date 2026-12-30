@@ -34,6 +34,12 @@ def normalize_wwn(wwn: Any) -> str:
     return clean
 
 
+def shelf_label(base_name: str, wwn: Any) -> str:
+    """Names a shelf by its enclosure WWN; Linux host and controller numbers can change."""
+    tail = normalize_wwn(wwn)[-4:]
+    return f"{base_name} (ID {tail})" if tail.strip("0") else base_name
+
+
 class EnclosureDevice(BaseModel):
     """Represents a physical SAS expander backplane, JBOD shelf, or SGPIO endpoint."""
     model_config = ConfigDict(protected_namespaces=())

@@ -31,6 +31,7 @@ from src.core.chassis.models_hardware import (
     DiscoveredDrive,
     normalize_serial,
     normalize_wwn,
+    shelf_label,
 )
 from src.core.chassis.models import SlotType, IlluminationMode
 
@@ -301,23 +302,23 @@ class HardwareScanner:
                     c_id = f"shelf_host{host_num}_{enc_id}"
                     is_ext = True
                     if "REXP" in model or "QNAP" in model:
-                        c_name = f"QNAP REXP-1220U-RP (Host {host_num})"
+                        c_name = "QNAP REXP-1220U-RP"
                         rows, cols = 3, 4
                         capacity = 12
                     elif components_cnt == 16 or "836" in model:
-                        c_name = f"Supermicro SC836 16-Bay (Host {host_num})"
+                        c_name = "Supermicro SC836 16-Bay"
                         rows, cols = 4, 4
                         capacity = 16
                     elif components_cnt >= 24 or "846" in model or "847" in model:
-                        c_name = f"Supermicro SC846 24-Bay (Host {host_num})"
+                        c_name = "Supermicro SC846 24-Bay"
                         rows, cols = 6, 4
                         capacity = 24
                     elif components_cnt == 12 or "826" in model:
-                        c_name = f"Supermicro SC826 12-Bay (Host {host_num})"
+                        c_name = "Supermicro SC826 12-Bay"
                         rows, cols = 3, 4
                         capacity = 12
                     else:
-                        c_name = f"External JBOD (Host {host_num} • {model or 'Expander'})"
+                        c_name = f"External JBOD ({model or 'Expander'})"
                         rows = 4 if components_cnt >= 24 else (3 if components_cnt >= 12 else 1)
                         cols = (components_cnt // rows) if rows > 1 else max(1, components_cnt)
                         capacity = components_cnt
@@ -734,15 +735,15 @@ class HardwareScanner:
                             shelf_id = f"shelf_ctrl{ctrl_idx}_enc{enc}"
 
                             if "REXP" in exp_model_str or "QNAP" in exp_model_str or "REXP" in stdout_text:
-                                shelf_name = f"QNAP REXP-1220U-RP (Controller {ctrl_idx})"
+                                shelf_name = "QNAP REXP-1220U-RP"
                             elif parsed_capacity == 16 or "836" in exp_model_str or "836" in stdout_text:
-                                shelf_name = f"Supermicro SC836 16-Bay (Controller {ctrl_idx})"
+                                shelf_name = "Supermicro SC836 16-Bay"
                             elif parsed_capacity >= 24 or "846" in exp_model_str or "847" in exp_model_str:
-                                shelf_name = f"Supermicro SC846 24-Bay (Controller {ctrl_idx})"
+                                shelf_name = "Supermicro SC846 24-Bay"
                             elif parsed_capacity == 12 or "826" in exp_model_str:
-                                shelf_name = f"Supermicro SC826 12-Bay (Controller {ctrl_idx})"
+                                shelf_name = "Supermicro SC826 12-Bay"
                             else:
-                                shelf_name = f"External JBOD (Controller {ctrl_idx})"
+                                shelf_name = "External JBOD"
 
                             slot_obj = DiscoveredDrive(
                                 name="",
@@ -762,7 +763,7 @@ class HardwareScanner:
                                 is_external=True,
                                 has_led=True,
                                 illumination_mode=IlluminationMode.OOB_SES,
-                                location_guide=f"External JBOD Enclosure {enc} on Controller {ctrl_idx}",
+                                location_guide=shelf_label(shelf_name, exp_wwn_str),
                             )
 
                         slot_obj.sas_address = sas_m.group(1) if sas_m else ""

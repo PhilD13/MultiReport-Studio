@@ -77,6 +77,8 @@ When detected external drives lack an enclosure WWN, the review may offer a cont
 
 ---
 
+A newly detected shelf is named with the last four characters of its enclosure WWN, for example `QNAP REXP-1220U-RP (ID 1A3F)`, so the name stays the same when Linux renumbers hosts or controllers. A shelf without a WWN gets no ID. Names already saved in a layout are not changed.
+
 ## 5. Standby Expansion Shelf Lifecycle
 
 External SAS JBOD shelves (e.g. QNAP REXP-1220U-RP, Supermicro SC836) are often powered down when backup archives or secondary pools are idle.

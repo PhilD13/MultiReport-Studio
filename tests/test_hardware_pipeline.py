@@ -449,6 +449,10 @@ class TestMixedExpanderBreakoutAndJbodScan(unittest.TestCase):
             with self.subTest(main_host_jbod_host_main_ctrl_jbod_ctrl=numbering):
                 snapshot, layout = self.scan_and_detect(*numbering)
                 compartments = {comp.id: comp for comp in layout.compartments}
+                self.assertEqual(
+                    [comp.name for comp in layout.compartments if comp.is_external],
+                    ["QNAP REXP-1220U-RP (ID 0001)"],
+                )
                 front = {slot.serial for slot in compartments["front"].slots}
                 self.assertEqual(front, {f"FRONT{n:02d}" for n in range(12)})
                 self.assertEqual(
