@@ -88,6 +88,7 @@ class PoolTelemetry(BaseModel):
     is_scan_active: bool = False
     scan_type: str = "NONE"
     scan_status_known: bool = False
+    scan_paused: bool = False
     vdevs: List[VdevNode] = []
 
 
@@ -108,6 +109,14 @@ class StorageHardwareBackend(ABC):
     ) -> Tuple[Dict[str, Dict[str, Any]], str]:
         """Returns normalized schedules and a status: available, unavailable, or not_applicable."""
         return {}, "not_applicable"
+
+    async def get_array_layout(self) -> Tuple[Dict[str, Tuple[str, str]], Dict[str, str]]:
+        """Returns disk name -> (array, vdev), and activity for arrays outside get_zpools()."""
+        return {}, {}
+
+    async def get_controller_id(self, disk_name: str) -> str:
+        """Identifies the controller a disk without an array hangs off."""
+        return disk_name
 
     @abstractmethod
     async def get_raw_smart(self, device_path: str) -> Dict[str, Any]:

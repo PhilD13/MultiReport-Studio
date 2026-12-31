@@ -21,6 +21,7 @@ from typing import List, Dict, Any, Optional, Tuple
 
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry, VdevNode
 from src.hal.smart_decoder import SmartJsonDecoder, normalize_serial
+from src.hal.array_layout import parse_mdstat, parse_zpool_layout
 
 logger = logging.getLogger("multireport.hal.live")
 
@@ -34,7 +35,9 @@ def _parse_zpool_scan_status(output: str) -> Dict[str, Dict[str, Any]]:
             states[current_pool] = {"is_scan_active": False, "scan_type": "NONE"}
         elif current_pool and stripped.startswith("scan:"):
             lowered = stripped.lower()
-            if "in progress" in lowered:
+            # A paused scrub will resume, so it still counts as active.
+            if "in progress" in lowered or "paused since" in lowered:
+                states[current_pool]["scan_paused"] = "paused since" in lowered
                 states[current_pool]["is_scan_active"] = True
                 states[current_pool]["scan_type"] = (
                     "RESILVER" if "resilver" in lowered else "SCRUB"
@@ -700,6 +703,7 @@ class HostSystemBackend(StorageHardwareBackend):
                     pool.is_scan_active = bool(state["is_scan_active"])
                     pool.scan_type = str(state["scan_type"])
                     pool.scan_status_known = True
+                    pool.scan_paused = bool(state.get("scan_paused", False))
                     scrub_timestamp = state.get("last_scrub_timestamp")
                     if scrub_timestamp is not None:
                         pool.last_scrub_timestamp = float(scrub_timestamp)
@@ -719,6 +723,31 @@ class HostSystemBackend(StorageHardwareBackend):
             logger.error(f"Error scraping zpools: {e}")
 
         return pools
+
+    async def get_array_layout(self) -> Tuple[Dict[str, Tuple[str, str]], Dict[str, str]]:
+        layout: Dict[str, Tuple[str, str]] = {}
+        activity: Dict[str, str] = {}
+        try:
+            layout, activity = parse_mdstat(Path("/proc/mdstat").read_text(encoding="utf-8"))
+        except OSError:
+            pass
+        zpool_bin = self._zpool_bin or self._find_binary("zpool")
+        if zpool_bin:
+            proc = await asyncio.create_subprocess_exec(
+                zpool_bin, "status", "-LP",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await proc.communicate()
+            if proc.returncode == 0:
+                # ZFS wins over mdadm: TrueNAS can put swap mirrors on pool disks.
+                layout.update(parse_zpool_layout(stdout.decode("utf-8", errors="replace")))
+        return layout, activity
+
+    async def get_controller_id(self, disk_name: str) -> str:
+        path = str(Path(f"/sys/block/{disk_name}/device").resolve())
+        addresses = re.findall(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]", path)
+        return f"pci:{addresses[-1]}" if addresses else disk_name
 
     async def get_scrub_schedules(
         self,

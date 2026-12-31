@@ -4,6 +4,8 @@ Automated S.M.A.R.T. self-test planner, 14-day rotation forecast,
 and Multi-Report execution scheduler with boot catch-up controls.
 """
 
+import logging
+from dataclasses import asdict
 from datetime import datetime
 from typing import Optional
 from nicegui import ui
@@ -14,6 +16,60 @@ from src.process.scheduler import AutomatedScheduler
 from src.utils.notifications import EmailNotifier
 from src.hal.base import StorageHardwareBackend
 from src.core.selftest import SelfTestCoordinator, SelfTestConfig, DailyTestPlan
+from src.core.selftest.preview import build_preview
+from src.core.selftest.queue import QueueSettings
+from src.core.selftest.tracker import TestHistoryTracker
+
+logger = logging.getLogger("multireport.ui.scheduler")
+
+
+def _render_queue_preview(hal: StorageHardwareBackend, selftest_config: SelfTestConfig) -> None:
+    columns = [
+        {"name": key, "label": label, "field": key, "align": "left"}
+        for key, label in (
+            ("serial", "Serial"), ("device", "Device"), ("pool", "Pool / Array"),
+            ("group", "Vdev / Controller"), ("last_passed", "Last Passed Long Test"),
+            ("status", "What the queue would do"),
+        )
+    ]
+    with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
+        with ui.row().classes("justify-between items-center w-full"):
+            with ui.column():
+                ui.label("New Long-Test Queue (Preview Only)").classes("font-bold text-base text-slate-800")
+                ui.label(
+                    "Shows what the new queue would do right now. It does not start or stop any test; "
+                    "the current scheduler above is still in control."
+                ).classes("text-xs text-slate-500")
+            button = ui.button("Run Preview", icon="visibility").props("dense color=primary")
+        results = ui.column().classes("w-full")
+
+        async def run_preview():
+            button.props("loading")
+            try:
+                disks = await hal.get_disks()
+                StateCacheManager.apply_drive_schedule_metadata(disks)
+                preview = await build_preview(
+                    hal,
+                    disks,
+                    TestHistoryTracker().data.get("drives", {}),
+                    QueueSettings(allowed_days=set(selftest_config.long_days_of_week)),
+                )
+                results.clear()
+                with results:
+                    for notice in preview.notices:
+                        ui.label(notice).classes("text-xs text-amber-700")
+                    ui.table(
+                        columns=columns,
+                        rows=[asdict(row) for row in preview.rows],
+                        row_key="serial",
+                    ).classes("w-full").props("dense flat wrap-cells")
+            except Exception as exc:
+                logger.exception("Queue preview failed.")
+                ui.notify(f"Preview failed: {exc}", type="negative")
+            finally:
+                button.props(remove="loading")
+
+        button.on_click(run_preview)
 
 
 def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedScheduler, hal: StorageHardwareBackend):
@@ -165,6 +221,8 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                     ui.notify(f"Execution error: {e}", type="negative")
 
             btn_run_plan.on_click(execute_today_plan)
+
+        _render_queue_preview(hal, selftest_config)
 
         # =========================================================
         # SECTION 2: 14-DAY ROTATION FORECAST TIMELINE

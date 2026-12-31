@@ -1,0 +1,187 @@
+"""Read-only preview of what the long-test queue would do with the real drives."""
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+from src.core.selftest import queue as q
+from src.core.selftest.coordinator import SelfTestCoordinator
+
+
+@dataclass
+class LogSummary:
+    last_passed: Optional[datetime] = None
+    last_failed: bool = False   # the newest finished long test failed
+    running: bool = False
+
+
+@dataclass
+class PreviewRow:
+    serial: str
+    device: str
+    pool: str
+    group: str
+    last_passed: str
+    status: str
+
+
+@dataclass
+class Preview:
+    rows: List[PreviewRow] = field(default_factory=list)
+    notices: List[str] = field(default_factory=list)
+
+
+def _value(entry: Dict[str, Any], key: str) -> Optional[int]:
+    item = entry.get(key)
+    value = item.get("value") if isinstance(item, dict) else None
+    return value if isinstance(value, int) else None
+
+
+def summarize_selftest_log(data: Dict[str, Any], now: datetime) -> LogSummary:
+    """Reads the ATA, SAS or NVMe self-test log from `smartctl -j -a` output."""
+    summary = LogSummary()
+    power_on = (data.get("power_on_time") or {}).get("hours")
+    long_tests = []  # newest first: (outcome, lifetime hours)
+
+    def outcome(code: Optional[int], failures: range) -> str:
+        if code == 0:
+            return "passed"
+        return "failed" if code in failures else "other"
+
+    ata = data.get("ata_smart_data", {}).get("self_test", {}).get("status", {})
+    if "in progress" in str(ata.get("string", "")).lower():
+        summary.running = True
+    for entry in data.get("ata_smart_self_test_log", {}).get("standard", {}).get("table", []):
+        if "extended" in str(entry.get("type", {}).get("string", "")).lower():
+            code = _value(entry, "status")
+            result = outcome(None if code is None else code >> 4, range(3, 9))
+            long_tests.append((result, entry.get("lifetime_hours")))
+
+    index = 0
+    while isinstance(entry := data.get(f"scsi_self_test_{index}"), dict):
+        code = _value(entry, "result")
+        if code == 15:
+            summary.running = True
+        elif "long" in str(entry.get("code", {}).get("string", "")).lower():
+            hours = (entry.get("power_on_time") or {}).get("hours")
+            long_tests.append((outcome(code, range(3, 8)), hours))
+        index += 1
+
+    nvme = data.get("nvme_self_test_log", {})
+    if _value(nvme, "current_self_test_operation"):
+        summary.running = True
+    for entry in nvme.get("table", []):
+        if _value(entry, "self_test_code") == 2:
+            result = outcome(_value(entry, "self_test_result"), range(5, 8))
+            long_tests.append((result, entry.get("power_on_hours")))
+
+    finished = [result for result, _ in long_tests if result != "other"]
+    summary.last_failed = bool(finished) and finished[0] == "failed"
+    for result, hours in long_tests:
+        if result == "passed" and isinstance(hours, int) and isinstance(power_on, int):
+            # ATA and SAS logs store the hour counter in 16 bits, so it wraps at 65536.
+            age = (power_on - hours) % 65536
+            if age <= power_on:
+                summary.last_passed = now - timedelta(hours=age)
+                break
+    return summary
+
+
+def _history_passed(history: Dict[str, Any], serial: str) -> Optional[datetime]:
+    record = history.get(serial, {})
+    if record.get("last_long_status") != "PASSED":
+        return None
+    try:
+        return datetime.strptime(record["last_long_test"], "%Y-%m-%d %H:%M:%S")
+    except (KeyError, ValueError):
+        return None
+
+
+def _array_status(
+    pool,
+    schedule: Optional[Dict[str, Any]],
+    schedules_available: bool,
+    now: datetime,
+) -> q.ArrayStatus:
+    if not pool.scan_status_known:
+        activity = q.UNKNOWN
+    elif pool.scan_paused:
+        activity = q.PAUSED
+    elif pool.is_scan_active:
+        activity = q.RESILVER if pool.scan_type == "RESILVER" else q.SCRUB
+    else:
+        activity = q.IDLE
+    status = q.ArrayStatus(activity=activity)
+    # boot-pool is scheduled outside the TrueNAS scrub task list.
+    status.schedule_known = schedules_available and (bool(schedule) or pool.name != "boot-pool")
+    if schedule and schedule.get("enabled", True):
+        status.next_scrub = SelfTestCoordinator._next_due_scrub_start(now, schedule, pool)
+        status.schedule_known = status.schedule_known and status.next_scrub is not None
+        try:
+            status.scrub_interval_days = max(7.0, float(schedule.get("threshold_days")))
+        except (TypeError, ValueError):
+            pass
+    return status
+
+
+async def build_preview(
+    hal,
+    disks: list,
+    history: Dict[str, Any],
+    settings: q.QueueSettings,
+    now: Optional[datetime] = None,
+) -> Preview:
+    """Plans with a throwaway queue: nothing is started, aborted or saved."""
+    now = now or datetime.now()
+    pools = await hal.get_zpools()
+    schedules, schedule_status = await hal.get_scrub_schedules(pools=pools)
+    layout, md_activity = await hal.get_array_layout()
+
+    arrays = {
+        pool.name: _array_status(pool, schedules.get(pool.name), schedule_status == "available", now)
+        for pool in pools
+    }
+    for name, activity in md_activity.items():
+        arrays[name] = q.ArrayStatus(activity=activity, schedule_known=False)
+
+    queue = q.SelfTestQueue(settings)
+    drives: List[q.QueueDrive] = []
+    info: Dict[str, PreviewRow] = {}
+    for disk in disks:
+        if disk.drive_type in ("RAM", "VIRTUAL"):
+            continue
+        array, group = layout.get(disk.name, (disk.pool or None, disk.pool or ""))
+        minutes = disk.smart_long_duration_min or max(1, disk.capacity_bytes / 1e12 * 115)
+        if not array:
+            group = await hal.get_controller_id(disk.name)
+        drive = q.QueueDrive(disk.serial, minutes / 60, pool=array, domain=group)
+        drives.append(drive)
+
+        log = LogSummary()
+        if not disk.is_standby:
+            log = summarize_selftest_log(await hal.get_raw_smart(disk.device_path), now)
+        passed = max(filter(None, (log.last_passed, _history_passed(history, disk.serial))), default=None)
+        if passed:
+            queue.state_for(disk.serial).last_passed = passed.isoformat()
+        if log.last_failed:
+            queue.hold(disk.serial, "The drive's log shows its last long test failed.")
+        if log.running:
+            queue.mark_started(drive, now, manual=True)
+        info[disk.serial] = PreviewRow(
+            disk.serial, disk.name, array or "—", group,
+            passed.strftime("%Y-%m-%d") if passed else "No record", "Test running now",
+        )
+
+    decision = queue.plan(drives, arrays, now)
+    starting = [item.serial for item in decision.start]
+    for serial in starting:
+        info[serial].status = "Would start now"
+    for serial, reason in decision.waiting.items():
+        info[serial].status = reason
+
+    running = [s for s, row in info.items() if row.status == "Test running now"]
+    waiting = sorted(decision.waiting, key=lambda s: decision.waiting[s] == "Tested recently.")
+    return Preview(
+        rows=[info[s] for s in running + starting + waiting],
+        notices=[f"{n.serial}: {n.message}" for n in decision.notices],
+    )
