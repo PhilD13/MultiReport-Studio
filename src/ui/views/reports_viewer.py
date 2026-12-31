@@ -14,7 +14,8 @@ from typing import List, Dict, Any, Optional, Callable
 from nicegui import ui, app
 
 from src.config.manager import ConfigManager
-from src.utils.report_files import ensure_report_subdirectory
+from src.ui.views.retention_controls import render_retention_controls
+from src.utils.report_files import delete_report_files, ensure_report_subdirectory
 
 logger = logging.getLogger("multireport.ui.reports")
 
@@ -140,14 +141,11 @@ def render_reports_view(config_mgr: ConfigManager) -> Callable[[], None]:
 
     def datetime_from_path(p: Path) -> str:
         """Extracts human-readable timestamp from filename or modification date."""
-        m = re.search(r'(\d{4}[-_]?\d{2}[-_]?\d{2}[-_]\d{2,6})', p.name)
+        m = re.search(r'(\d{4})[-_]?(\d{2})[-_]?(\d{2})[-_](\d{2,6})', p.name)
         if m:
-            clean = m.group(1).replace("-", " ").replace("_", " ")
-            parts = clean.split()
-            if len(parts) >= 2:
-                d_part, t_part = parts[0], parts[1]
-                t_fmt = f"{t_part[:2]}:{t_part[2:4]}:{t_part[4:6]}" if len(t_part) >= 6 else t_part
-                return f"{d_part} {t_fmt}"
+            year, month, day, t_part = m.groups()
+            t_fmt = f"{t_part[:2]}:{t_part[2:4]}:{t_part[4:6]}" if len(t_part) >= 6 else t_part
+            return f"{year}-{month}-{day} {t_fmt}"
         return str(p.name)
 
     def get_filtered_items() -> List[Dict[str, Any]]:
@@ -202,6 +200,87 @@ def render_reports_view(config_mgr: ConfigManager) -> Callable[[], None]:
                     ui.button("Refresh List", icon="refresh", on_click=refresh_reports_in_place).props(
                         "flat dense color=indigo text-xs"
                     ).tooltip("Re-scans reports directory and updates list reactively")
+
+                    def confirm_delete(items: List[Dict[str, Any]]) -> None:
+                        with ui.dialog() as dialog, ui.card().classes("w-[700px] max-w-full p-5 gap-3"):
+                            ui.label("Confirm Deletion").classes("text-lg font-bold")
+                            ui.label(
+                                f"Permanently delete the following {len(items)} file(s)? This cannot be undone."
+                            ).classes("text-sm")
+                            if any(item["category"] == "backups" for item in items):
+                                ui.label("This includes TrueNAS configuration backups.").classes(
+                                    "text-sm font-bold text-red-700"
+                                )
+                            with ui.scroll_area().classes("w-full h-64 border"):
+                                for item in items:
+                                    ui.label(item["rel_path"]).classes("text-xs font-mono")
+
+                            def delete() -> None:
+                                dialog.close()
+                                try:
+                                    deleted = delete_report_files(
+                                        base_report_dir, [item["rel_path"] for item in items]
+                                    )
+                                except (OSError, ValueError) as exc:
+                                    logger.warning("Could not delete reports: %s", exc)
+                                    ui.notify(f"Could not delete reports: {exc}", type="negative")
+                                else:
+                                    ui.notify(f"Deleted {deleted} file(s).", type="positive")
+                                refresh_report_list()
+
+                            with ui.row().classes("w-full justify-end"):
+                                ui.button("Cancel", on_click=dialog.close).props("flat")
+                                ui.button("Delete", on_click=delete).props("color=negative")
+                        dialog.open()
+
+                    def delete_selected() -> None:
+                        active = view_state["active_relative_path"]
+                        items = [item for item in get_filtered_items() if item["rel_path"] == active]
+                        if items:
+                            confirm_delete(items)
+                        else:
+                            ui.notify("No report selected to delete.", type="warning")
+
+                    def delete_several() -> None:
+                        items = get_filtered_items()
+                        if not items:
+                            ui.notify("No reports to delete.", type="warning")
+                            return
+                        with ui.dialog() as dialog, ui.card().classes("w-[700px] max-w-full p-5 gap-3"):
+                            ui.label("Select Reports to Delete").classes("text-lg font-bold")
+                            with ui.scroll_area().classes("w-full h-80 border"):
+                                boxes = [(ui.checkbox(item["label"]).props("dense").classes("text-xs"), item)
+                                         for item in items]
+
+                            def proceed() -> None:
+                                chosen = [item for box, item in boxes if box.value]
+                                if not chosen:
+                                    ui.notify("Tick at least one report.", type="warning")
+                                    return
+                                dialog.close()
+                                confirm_delete(chosen)
+
+                            with ui.row().classes("w-full justify-end"):
+                                ui.button("Cancel", on_click=dialog.close).props("flat")
+                                ui.button("Continue", on_click=proceed).props("color=primary")
+                        dialog.open()
+
+                    def clear_category() -> None:
+                        items = get_filtered_items()
+                        if items:
+                            confirm_delete(items)
+                        else:
+                            ui.notify("No reports to delete.", type="warning")
+
+                    ui.button("Delete", icon="delete", on_click=delete_selected).props(
+                        "flat dense color=negative text-xs"
+                    ).tooltip("Delete the report shown below")
+                    ui.button("Delete Several", icon="checklist", on_click=delete_several).props(
+                        "flat dense color=negative text-xs"
+                    )
+                    ui.button("Clear Category", icon="delete_sweep", on_click=clear_category).props(
+                        "flat dense color=negative text-xs"
+                    ).tooltip("Delete every item in the selected category")
 
         # -------------------------------------------------------------
         # 2. CATEGORY TABS & REPORT SELECTOR CARD (DIRECTLY UNDER HEADER)
@@ -289,6 +368,11 @@ def render_reports_view(config_mgr: ConfigManager) -> Callable[[], None]:
 
         render_dropdown_card()
 
+        with ui.expansion("Report Retention", icon="folder_zip").classes(
+            "w-full bg-white border border-slate-300 shadow-sm"
+        ):
+            refresh_retention = render_retention_controls(config_mgr, on_pruned=lambda: refresh_report_list())
+
         # -------------------------------------------------------------
         # 3. REPORT DISPLAY CANVAS (MOUNTED BELOW CONTROLS)
         # -------------------------------------------------------------
@@ -366,6 +450,7 @@ def render_reports_view(config_mgr: ConfigManager) -> Callable[[], None]:
             return items
 
         def refresh_reports_on_page_entry() -> None:
+            refresh_retention()
             refresh_report_list()
 
         refresh_report_list()

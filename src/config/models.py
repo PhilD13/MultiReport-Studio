@@ -157,6 +157,7 @@ class SmartSelftestConfig(BaseModel):
     long_drives_per_day: int = 1
     long_test_period: str = "Month"
     long_days_of_week: str = "1,2,3,4,5,6"
+    short_days_of_week: str = "1,2,3,4,5,6,7"
 
 
 class TLERConfig(BaseModel):

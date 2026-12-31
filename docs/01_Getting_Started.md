@@ -42,6 +42,12 @@ The application is organized into six primary navigation tabs across the top hea
    - Standalone archive browser for all historical HTML storage reports.
    - In-place reactive refresh button that loads newly compiled reports without full browser reloads.
    - Print to PDF and HTML download buttons.
+   - **Delete** removes the report being shown, **Delete Several** removes the ticked
+     items, and **Clear Category** removes everything in the selected category (with
+     **All Reports** selected, that includes diagnostics and archives). Each lists the
+     files and asks for confirmation first.
+   - **Report Retention** offers the same limit and pruning confirmation as
+     **Configuration → System & Diagnostics**.
    - New reports, diagnostic bundles, and report subdirectories use the owner and group of
      their parent reports directory. Set that directory's host UID and GID before generating
      reports; existing files and directories are not automatically repaired, although a

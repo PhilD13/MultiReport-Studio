@@ -154,6 +154,7 @@ class TestArchiveClassification(unittest.TestCase):
             with (
                 patch("src.ui.views.reports_viewer.ui", ui),
                 patch("src.ui.views.reports_viewer.app", app),
+                patch("src.ui.views.reports_viewer.render_retention_controls"),
             ):
                 refresh = render_reports_view(config_mgr)
                 titles = [call.args[0] for call in ui.button.call_args_list]

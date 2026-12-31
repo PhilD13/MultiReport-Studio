@@ -22,6 +22,8 @@ from src.core.selftest.tracker import TestHistoryTracker
 
 logger = logging.getLogger("multireport.ui.scheduler")
 
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
 
 def _render_queue_preview(hal: StorageHardwareBackend, selftest_config: SelfTestConfig) -> None:
     columns = [
@@ -133,7 +135,6 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
 
             @ui.refreshable
             async def render_plan():
-                plan_container.clear()
                 disks = await hal.get_disks()
                 pools = await hal.get_zpools()
                 StateCacheManager.apply_drive_schedule_metadata(disks)
@@ -168,6 +169,8 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                 )
                 current_plan["data"] = plan
 
+                # Cleared after the awaits so overlapping refreshes cannot duplicate the content.
+                plan_container.clear()
                 with plan_container:
                     with ui.row().classes(
                         "w-full gap-4 items-center bg-slate-50 p-3 rounded border border-slate-200 text-xs"
@@ -243,7 +246,6 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
 
             @ui.refreshable
             async def render_timeline():
-                timeline_container.clear()
                 disks = await hal.get_disks()
                 StateCacheManager.apply_drive_schedule_metadata(disks)
                 pools = await hal.get_zpools()
@@ -256,6 +258,7 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                     scrub_schedule_status=scrub_schedule_status,
                 )
 
+                timeline_container.clear()
                 with timeline_container:
                     with ui.grid().classes("w-full grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2"):
                         today_str = datetime.now().strftime("%Y-%m-%d")
@@ -397,6 +400,27 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                     on_click=determine_short_test_wait,
                 ).props("dense outline color=primary")
 
+            def set_test_day(field: str, day: int, enabled: bool):
+                days = getattr(selftest_config, field)
+                days[:] = sorted(set(days) | {day} if enabled else set(days) - {day})
+                setattr(st_cfg, field, ",".join(map(str, days)))
+                render_plan.refresh()
+                render_timeline.refresh()
+
+            ui.separator().classes("my-3")
+            for field, title in (("long_days_of_week", "Long Test Days"), ("short_days_of_week", "Short Test Days")):
+                with ui.row().classes("items-center gap-3"):
+                    ui.label(title).classes("text-xs font-semibold text-slate-500 w-28")
+                    for day, name in enumerate(WEEKDAYS, start=1):
+                        ui.checkbox(
+                            name,
+                            value=day in getattr(selftest_config, field),
+                            on_change=lambda e, field=field, day=day: set_test_day(field, day, e.value),
+                        ).props("dense")
+            ui.label(
+                "Automatic tests run only as part of a scheduled report, so a test day must also be a report day."
+            ).classes("text-xs text-slate-500 mt-1")
+
         # =========================================================
         # SECTION 4: MULTI-REPORT AUTOMATED SCHEDULE ENGINE
         # =========================================================
@@ -468,19 +492,13 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                 )
 
             ui.separator().classes("my-3")
-            ui.label("Weekly Authorized Days").classes("text-xs font-semibold text-slate-500 mb-1")
+            ui.label("Report Days (Weekly mode)").classes("text-xs font-semibold text-slate-500")
+            ui.label(
+                "Days the report runs. Test days are set separately under S.M.A.R.T. Self-Test Parameters."
+            ).classes("text-xs text-slate-500 mb-1")
 
-            days_map = [
-                ("1", "Mon"),
-                ("2", "Tue"),
-                ("3", "Wed"),
-                ("4", "Thu"),
-                ("5", "Fri"),
-                ("6", "Sat"),
-                ("7", "Sun"),
-            ]
             with ui.row().classes("gap-3"):
-                for num, name in days_map:
+                for num, name in ((str(i), day) for i, day in enumerate(WEEKDAYS, start=1)):
                     cb = ui.checkbox(name, value=num in sys_cfg.schedule_days).props("dense")
 
                     def toggle_day(val, d_num=num):

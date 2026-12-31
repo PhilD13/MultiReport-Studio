@@ -16,7 +16,9 @@ from src.core.reporting.retention import (
     prune_approved_reports,
 )
 from src.process.supervisor import DiagnosticDriveTask, TaskState, TaskSupervisor
-from src.utils.report_files import ensure_report_subdirectory, match_reports_owner, open_report_text
+from src.utils.report_files import (
+    delete_report_files, ensure_report_subdirectory, match_reports_owner, open_report_text,
+)
 from src.utils.system_dump import SystemDumpGenerator
 
 
@@ -131,6 +133,27 @@ class TestReportOutputIntegration(unittest.IsolatedAsyncioTestCase):
             with tarfile.open(archive, "r:gz") as bundle:
                 self.assertTrue(any(name.endswith("zpool_status_v.txt") for name in bundle.getnames()))
             self.assertFalse(staging.exists())
+
+
+class TestReportDeletion(unittest.TestCase):
+    def test_deletes_only_report_files_inside_the_reports_directory(self):
+        with TemporaryDirectory() as directory:
+            reports = Path(directory) / "reports"
+            (reports / "diagnostics").mkdir(parents=True)
+            report = reports / "diagnostics" / "diag_smart.html"
+            report.write_text("x")
+            outside = Path(directory) / "outside.html"
+            outside.write_text("x")
+            (reports / "link.html").symlink_to(outside)
+
+            for unsafe in ("../outside.html", "link.html"):
+                with self.assertRaises(ValueError):
+                    delete_report_files(reports, ["diagnostics/diag_smart.html", unsafe])
+            self.assertTrue(report.exists() and outside.exists())
+
+            deleted = delete_report_files(reports, ["diagnostics/diag_smart.html", "already_gone.html"])
+            self.assertEqual(deleted, 1)
+            self.assertFalse(report.exists())
 
 
 class TestReportRetention(unittest.TestCase):

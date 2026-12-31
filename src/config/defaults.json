@@ -139,7 +139,8 @@
     "long_testing_order": "Serial",
     "long_drives_per_day": 1,
     "long_test_period": "Month",
-    "long_days_of_week": "1,2,3,4,5,6"
+    "long_days_of_week": "1,2,3,4,5,6",
+    "short_days_of_week": "1,2,3,4,5,6,7"
   },
   "tler": {
     "auto_enforce_enabled": false,

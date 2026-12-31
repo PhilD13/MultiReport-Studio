@@ -3,7 +3,8 @@ import unittest
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
-from src.core.selftest import SelfTestCoordinator
+from src.config.models import SmartSelftestConfig
+from src.core.selftest import SelfTestConfig, SelfTestCoordinator
 from src.hal.base import PoolTelemetry
 from src.hal.live import HostSystemBackend, _parse_zpool_scan_status
 
@@ -175,6 +176,14 @@ class TestPoolScheduling(unittest.IsolatedAsyncioTestCase):
             patch("src.hal.live.Path.is_file", return_value=False),
         ):
             self.assertTrue(HostSystemBackend._is_truenas_host())
+
+    def test_test_days_are_read_from_settings(self):
+        model = SmartSelftestConfig(long_days_of_week="1,5", short_days_of_week="")
+
+        config = SelfTestConfig.from_model(model)
+
+        self.assertEqual(config.long_days_of_week, [1, 5])
+        self.assertEqual(config.short_days_of_week, [])
 
     def test_scrub_schedule_day_zero_maps_to_sunday(self):
         self.assertEqual(SelfTestCoordinator._parse_weekday("0"), 7)
