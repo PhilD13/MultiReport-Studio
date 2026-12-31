@@ -48,6 +48,31 @@ The application is organized into six primary navigation tabs across the top hea
      files and asks for confirmation first.
    - **Report Retention** offers the same limit and pruning confirmation as
      **Configuration → System & Diagnostics**.
+   - Under **Configuration → S.M.A.R.T. & MultiReport**, **Execute Plan Natively**
+     saves a storage report after the manual plan. **Email the report** is selected
+     by default; clear it to save without emailing. Explicitly requested email
+     bypasses the alarm-only filter, but email delivery must be enabled.
+   - Automatic test days are independent of report email days. A report is saved
+     after an automatic test plan, even when it is not an email day. A scheduled
+     report is also generated on report days when no tests are scheduled; it
+     explains why no tests were selected. The existing execution time and missed-run
+     catch-up setting apply to both.
+   - Existing installations whose schedule was disabled keep automatic testing
+     disabled after upgrading. Review the test days and confirm **Enable Automatic
+     Testing** before tests can start. Thereafter, disabling report frequency
+     disables scheduled report email, not automatic testing.
+   - Automatic short tests can be paused for 1–30 days (7 by default) and resume
+     automatically. The pause does not affect manual test plans or long tests.
+   - A Diagnostics run saves a report before starting and updates it during
+     and after monitoring. S.M.A.R.T. and NVMe results are correlated with
+     the prior drive log; command success alone is not a passed drive test.
+     Results remain **unverified** when the log or status is inconclusive,
+     including when no prior log entry is available for comparison.
+   - The long-test queue preview distinguishes unavailable SMART data, standby
+     drives, missing self-test logs, and passed tests whose date cannot be
+     estimated. It also checks ATA extended history when available, without
+     intentionally waking standby drives. Dates estimated from drive power-on
+     hours are approximate.
    - New reports, diagnostic bundles, and report subdirectories use the owner and group of
      their parent reports directory. Set that directory's host UID and GID before generating
      reports; existing files and directories are not automatically repaired, although a

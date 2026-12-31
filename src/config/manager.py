@@ -147,7 +147,11 @@ class ConfigManager:
                 user_data = base_data
 
         try:
-            new_keys_added = self._reconcile_dictionaries(user_data, base_data)
+            system = user_data.get("system")
+            migrated_test_schedule = isinstance(system, dict) and "automatic_tests_enabled" not in system
+            if migrated_test_schedule:
+                system["automatic_tests_enabled"] = system.get("schedule_mode", "Daily") != "Disabled"
+            new_keys_added = self._reconcile_dictionaries(user_data, base_data) or migrated_test_schedule
             user_data["version"] = base_data.get("version", "5.0.0")
 
             self.config = MasterConfig.model_validate(user_data)

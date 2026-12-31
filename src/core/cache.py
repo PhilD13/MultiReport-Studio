@@ -296,6 +296,7 @@ class StateCacheManager:
         timestamp: Optional[float] = None,
         status: str = "",
         report_file: str = "",
+        automatic_run_date: Optional[str] = None,
     ) -> bool:
         """Persists scheduler execution state to /config/user/cache/scheduler_state.json."""
         payload = _read_json_object(SCHEDULER_STATE_FILE)
@@ -305,6 +306,8 @@ class StateCacheManager:
             "last_run_status": status,
             "last_run_file": report_file,
         })
+        if automatic_run_date is not None:
+            payload["last_automatic_run_date"] = automatic_run_date
         ok = _atomic_write_json(SCHEDULER_STATE_FILE, payload)
         if ok:
             logger.debug(f"Persisted scheduler state (Date: {date_str}, Status: {status}) to disk.")

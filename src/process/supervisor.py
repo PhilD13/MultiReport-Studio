@@ -11,17 +11,21 @@ kernel dmesg timestamp-filtered error correlation, and permanent diagnostic repo
 import os
 import re
 import json
+import html
 import signal
 import shutil
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Callable, Dict, Any, List
 from collections import deque
 from dataclasses import dataclass, field
 
-from src.utils.report_files import ensure_report_subdirectory, open_report_text
+from src.core.selftest.coordinator import SelfTestCoordinator
+from src.core.selftest.models import DriveTestTarget
+from src.utils.report_files import ensure_report_subdirectory, write_report_text_atomic
 
 logger = logging.getLogger("multireport.process.supervisor")
 
@@ -35,11 +39,15 @@ class TaskState:
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     ABORTED = "ABORTED"
+    UNVERIFIED = "UNVERIFIED"
 
 
-def _resolve_diag_reports_dir() -> Path:
+def _resolve_diag_reports_dir(configured_dir: str = "") -> Path:
     """Resolves persistent diagnostics reports directory under /reports/diagnostics."""
-    if Path("/reports").exists() and os.access("/reports", os.W_OK):
+    if configured_dir:
+        from src.core.reporting.generator import _resolve_reports_dir
+        reports_dir = _resolve_reports_dir(configured_dir)
+    elif Path("/reports").exists() and os.access("/reports", os.W_OK):
         reports_dir = Path("/reports")
     else:
         reports_dir = PROJECT_ROOT / "reports"
@@ -75,6 +83,16 @@ class DiagnosticDriveTask:
     log_buffer: deque = field(default_factory=lambda: deque(maxlen=2000))
     dmesg_errors: List[str] = field(default_factory=list)
     report_path: Optional[Path] = None         # Path to generated HTML report in /reports/diagnostics/
+    report_output_directory: str = ""
+    is_simulated: bool = False
+    test_command_accepted: bool = False
+    selftest_target: Optional[DriveTestTarget] = None
+    selftest_coordinator: Optional[SelfTestCoordinator] = None
+    selftest_verified: bool = False
+    start_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    monitor_started: float = field(default_factory=time.monotonic)
+    abort_requested: bool = False
 
 
 class TaskSupervisor:
@@ -356,19 +374,32 @@ class TaskSupervisor:
         serial: str = "",
         model: str = "",
         capacity: str = "",
+        report_output_directory: str = "",
+        selftest_target: Optional[DriveTestTarget] = None,
+        selftest_coordinator: Optional[SelfTestCoordinator] = None,
     ) -> bool:
         """Executes a diagnostic task asynchronously with persistent file logging."""
         routine = self._determine_routine_type(task_name, cmd)
+        if device in self.active_tasks and self.active_tasks[device].state == TaskState.RUNNING:
+            self._emit_line(f"[ERROR] A diagnostic task is already running on /dev/{device}.")
+            return False
         start_time = datetime.now()
 
         task = DiagnosticDriveTask(
             device=device,
-            device_path=f"/dev/{device}" if device not in ("default", "system") else "",
+            device_path=(
+                selftest_target.device_path if selftest_target else
+                f"/dev/{device}" if device not in ("default", "system") else ""
+            ),
             task_name=task_name,
             routine_type=routine,
             serial=serial,
             model=model,
             capacity_human=capacity,
+            report_output_directory=report_output_directory,
+            is_simulated=is_simulated,
+            selftest_target=selftest_target,
+            selftest_coordinator=selftest_coordinator,
             cmd=cmd,
             state=TaskState.RUNNING,
             start_time=start_time,
@@ -398,6 +429,15 @@ class TaskSupervisor:
         self._emit_line(f"[*] Persistent Session Log: {task.log_file_path}", task=task)
         self._emit_line("============================================================", task=task)
 
+        report = self._archive_diagnostic_report(task)
+        if report is None:
+            task.state = TaskState.FAILED
+            task.exit_code = -1
+            task.end_time = datetime.now()
+            self._emit_line("[ERROR] Diagnostic report could not be saved; task not started.", task=task)
+            return False
+        task.report_path = report
+
         if is_simulated:
             asyncio.create_task(self._run_simulated_worker(task))
             return True
@@ -411,6 +451,8 @@ class TaskSupervisor:
         env: Optional[Dict[str, str]] = None,
         cwd: Optional[str] = "/app",
         is_simulated: bool = False,
+        report_output_directory: str = "",
+        selftest_coordinator: Optional[SelfTestCoordinator] = None,
     ) -> int:
         """
         Launches up to 8 concurrent diagnostic tasks in parallel.
@@ -431,106 +473,130 @@ class TaskSupervisor:
                 serial=param.get("serial", ""),
                 model=param.get("model", ""),
                 capacity=param.get("capacity", ""),
+                report_output_directory=report_output_directory,
+                selftest_target=param.get("selftest_target"),
+                selftest_coordinator=selftest_coordinator,
             )
             if ok:
                 started_count += 1
 
         return started_count
 
-    async def _poll_smart_self_test(self, task: DiagnosticDriveTask) -> None:
-        """
-        Actively monitors a drive's internal S.M.A.R.T. self-test routine until microcode completes.
-        Prevents premature exit and displays real-time progress percentages.
-        """
-        dev_path = task.device_path or f"/dev/{task.device}"
-        is_short = "short" in task.task_name.lower() or "short" in task.routine_type
-        poll_interval = 4 if is_short else 15
+    @staticmethod
+    def _selftest_type(task: DiagnosticDriveTask) -> Optional[str]:
+        try:
+            if task.routine_type == "smart_test":
+                value = task.cmd[task.cmd.index("-t") + 1].lower()
+                return value if value in ("short", "long") else None
+            if task.routine_type == "nvme_test":
+                value = task.cmd[task.cmd.index("-s") + 1]
+                return {"1": "short", "2": "long"}.get(value)
+        except (ValueError, IndexError):
+            pass
+        return None
 
-        self._emit_line(f"[*] Drive microcode accepted self-test command. Entering active progress monitor...", task=task)
-        task.current_progress = "Self-test in progress on drive microcode..."
-        task.progress_pct = 5.0
+    @staticmethod
+    def _latest_selftest_entry(signature: str) -> str:
+        if not signature:
+            return ""
+        try:
+            data = json.loads(signature)
+        except ValueError:
+            return signature.splitlines()[0]
+        if isinstance(data, list):
+            latest = next(
+                (entry for entry in data if isinstance(entry, dict)
+                 and ("Self test code" in entry or "self_test_code" in entry)),
+                None,
+            )
+            return json.dumps(latest, sort_keys=True) if latest is not None else ""
+        if isinstance(data, dict) and data:
+            key = min(data, key=lambda item: int(item.rsplit("_", 1)[1]))
+            return json.dumps(data[key], sort_keys=True)
+        return ""
 
+    async def _poll_smart_self_test(
+        self, task: DiagnosticDriveTask, test_type: str, baseline: str,
+    ) -> None:
+        coordinator = task.selftest_coordinator
+        target = task.selftest_target
+        if coordinator is None or target is None:
+            raise RuntimeError("Protocol-aware self-test monitoring is unavailable.")
+
+        baseline_entry = self._latest_selftest_entry(baseline)
         consecutive_errors = 0
+        short_seconds = (
+            target.smart_short_duration_min * 60
+            if target.smart_short_duration_min and target.smart_short_duration_min > 0
+            else coordinator.config.short_completion_delay_seconds
+        )
+        short_deadline = task.monitor_started + max(50, short_seconds + 60)
         while task.state == TaskState.RUNNING:
-            await asyncio.sleep(poll_interval)
-
-            if task.state == TaskState.ABORTED:
-                self._emit_line(f"[*] Aborting S.M.A.R.T. self-test on {dev_path} (smartctl -X)...", task=task)
-                proc_abort = await asyncio.create_subprocess_exec("smartctl", "-X", dev_path)
-                await proc_abort.wait()
-                break
-
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    "smartctl", "-j", "-c", dev_path,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE
-                )
-                stdout, _ = await proc.communicate()
-                out_json = json.loads(stdout.decode("utf-8", errors="replace"))
-
-                st_data = out_json.get("ata_smart_data", {}).get("self_test", {})
-                st_status = st_data.get("status", {})
-                status_str = st_status.get("string", "")
-                status_val = st_status.get("value", 0)
-
-                # Fallback to smartctl -l selftest if -c lacked json details
-                if not status_str:
-                    proc_l = await asyncio.create_subprocess_exec(
-                        "smartctl", "-l", "selftest", dev_path,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE
-                    )
-                    stdout_l, _ = await proc_l.communicate()
-                    text_l = stdout_l.decode("utf-8", errors="replace")
-
-                    m_rem = re.search(r'(\d+)%\s+of\s+test\s+remaining', text_l, re.IGNORECASE)
-                    if m_rem:
-                        rem_pct = int(m_rem.group(1))
-                        done_pct = max(5.0, 100.0 - rem_pct)
-                        task.progress_pct = done_pct
-                        task.current_progress = f"{done_pct:.0f}% done ({rem_pct}% remaining on microcode)"
-                        task.active_line = f"Self-test in progress: {done_pct:.0f}% done ({rem_pct}% remaining)"
+                await asyncio.wait_for(task.stop_event.wait(), timeout=4 if test_type == "short" else 15)
+                return
+            except asyncio.TimeoutError:
+                pass
+            async with task.start_lock:
+                if task.state != TaskState.RUNNING:
+                    return
+                try:
+                    state, message, progress, signature = await coordinator._read_test_state(target, test_type)
+                    consecutive_errors = 0
+                except (OSError, ValueError, RuntimeError) as exc:
+                    consecutive_errors += 1
+                    if consecutive_errors >= 5:
+                        raise RuntimeError(f"Self-test status query failed: {exc}") from exc
+                    continue
+                if state == "IN_PROGRESS":
+                    active_type = coordinator._infer_test_type(message)
+                    if active_type and active_type != test_type and not message.lower().startswith("waiting for"):
+                        task.state = TaskState.UNVERIFIED
+                        task.current_progress = f"A different self-test is running: {message}"
+                        self._emit_line(f"[!] {task.current_progress}", task=task)
+                        return
+                    old_progress = task.current_progress
+                    if progress is not None:
+                        task.progress_pct = progress
+                        task.current_progress = f"Running ({100 - progress:.0f}% Remaining)"
+                    else:
+                        task.current_progress = message
+                    if (task.current_progress != old_progress
+                            and self._archive_diagnostic_report(task) is None):
+                        self._emit_line("[ERROR] Could not update the in-progress diagnostic report.", task=task)
+                    if (not message.lower().startswith("waiting for")
+                            or test_type == "long" or time.monotonic() < short_deadline):
                         continue
-                    elif "in progress" not in text_l.lower():
-                        first_entry = ""
-                        for line in text_l.splitlines():
-                            if "# 1" in line:
-                                first_entry = line.strip()
-                                break
-                        self._emit_line(f"[*] Self-test finished: {first_entry or 'Completed'}", task=task)
-                        task.progress_pct = 100.0
-                        task.exit_code = 0 if "error" not in (first_entry or "").lower() else 1
-                        task.state = TaskState.COMPLETED if task.exit_code == 0 else TaskState.FAILED
-                        break
-
-                m_rem = re.search(r'(\d+)%', status_str)
-                if m_rem and "remaining" in status_str.lower():
-                    rem_pct = int(m_rem.group(1))
-                    done_pct = max(5.0, 100.0 - rem_pct)
-                    task.progress_pct = done_pct
-                    task.current_progress = f"{done_pct:.0f}% done ({rem_pct}% remaining)"
-                    task.active_line = f"Self-test in progress: {done_pct:.0f}% done ({rem_pct}% remaining)"
-                elif "completed" in status_str.lower() or status_val == 0:
-                    self._emit_line(f"[✓] S.M.A.R.T. self-test completed: {status_str}", task=task)
+                    state = "UNVERIFIED"
+                latest_entry = self._latest_selftest_entry(signature)
+                expected_type = (
+                    target.drive_type.upper() == "NVME"
+                    or coordinator._infer_test_type(message) == test_type
+                )
+                if (state in ("PASSED", "FAILED", "ABORTED") and baseline_entry
+                        and latest_entry and latest_entry != baseline_entry and expected_type):
+                    task.selftest_verified = True
+                    task.state = {
+                        "PASSED": TaskState.COMPLETED,
+                        "FAILED": TaskState.FAILED,
+                        "ABORTED": TaskState.ABORTED,
+                    }[state]
+                    task.current_progress = message
                     task.progress_pct = 100.0
-                    task.exit_code = 0
-                    task.state = TaskState.COMPLETED
-                    break
-                elif "failed" in status_str.lower() or "read failure" in status_str.lower():
-                    self._emit_line(f"[!] S.M.A.R.T. self-test FAILED: {status_str}", task=task)
-                    task.progress_pct = 100.0
-                    task.exit_code = 1
-                    task.state = TaskState.FAILED
-                    break
-
-            except Exception as e:
-                consecutive_errors += 1
-                if consecutive_errors > 4:
-                    self._emit_line(f"[*] Polling notice: {e}", task=task)
-                    task.progress_pct = 100.0
-                    task.state = TaskState.COMPLETED
-                    break
+                    self._emit_line(f"[*] Drive self-test {state.lower()}: {message}", task=task)
+                    return
+                if state in ("PASSED", "FAILED", "ABORTED") and baseline_entry == latest_entry:
+                    old_progress = task.current_progress
+                    task.current_progress = "Waiting for a new self-test result."
+                    if (task.current_progress != old_progress
+                            and self._archive_diagnostic_report(task) is None):
+                        self._emit_line("[ERROR] Could not update the in-progress diagnostic report.", task=task)
+                    if test_type == "long" or time.monotonic() < short_deadline:
+                        continue
+                task.state = TaskState.UNVERIFIED
+                task.current_progress = "Drive result could not be correlated with the pre-test log."
+                self._emit_line(f"[!] {task.current_progress} {message}", task=task)
+                return
 
     async def _run_real_subprocess_worker(
         self,
@@ -543,7 +609,34 @@ class TaskSupervisor:
             full_env.update(env)
         full_env["PYTHONUNBUFFERED"] = "1"
 
+        test_type = self._selftest_type(task)
+        baseline = ""
+        start_locked = False
         try:
+            if test_type:
+                await task.start_lock.acquire()
+                start_locked = True
+                if task.state != TaskState.RUNNING:
+                    return
+                if task.selftest_coordinator and task.selftest_target:
+                    state, message, _, baseline = await task.selftest_coordinator._read_test_state(
+                        task.selftest_target, test_type,
+                    )
+                    if task.abort_requested:
+                        task.state = TaskState.ABORTED
+                        task.current_progress = "Aborted before the drive test was started."
+                        return
+                    if state == "IN_PROGRESS" and not message.lower().startswith("waiting for"):
+                        raise RuntimeError(f"A drive self-test is already in progress: {message}")
+                    if not baseline:
+                        self._emit_line(
+                            "[!] No previous self-test log entry is available; the result may be unverified.",
+                            task=task,
+                        )
+                if task.abort_requested:
+                    task.state = TaskState.ABORTED
+                    task.current_progress = "Aborted before the drive test was started."
+                    return
             task.process = await asyncio.create_subprocess_exec(
                 *task.cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -601,27 +694,60 @@ class TaskSupervisor:
                             if any(k in current_line for k in ("% done", "Checking for bad blocks", "Pass", "bytes", "copied")):
                                 self._handle_in_place_update(current_line, disk_log, task=task)
 
-            try:
-                await asyncio.wait_for(task.process.wait(), timeout=10.0)
-            except asyncio.TimeoutError:
-                pass
+            await task.process.wait()
+            if task.process.returncode is None:
+                raise RuntimeError("Diagnostic command exited without a return code.")
+            task.exit_code = task.process.returncode
 
-            task.exit_code = task.process.returncode if task.process.returncode is not None else 0
+            smart_start = task.routine_type == "smart_test" and test_type is not None
+            start_output = "\n".join(task.log_buffer).lower()
+            smart_accepted = smart_start and (
+                task.exit_code == 0
+                or "testing has begun" in start_output
+                or "test has begun" in start_output
+            )
+            nvme_accepted = task.routine_type == "nvme_test" and test_type is not None and task.exit_code == 0
+            if smart_accepted or nvme_accepted:
+                task.test_command_accepted = True
+                task.current_progress = "Start command accepted; waiting for drive status."
+                if self._archive_diagnostic_report(task) is None:
+                    self._emit_line("[ERROR] Could not update the in-progress diagnostic report.", task=task)
+                task.process = None
+                task.pid = None
+                if start_locked:
+                    task.start_lock.release()
+                    start_locked = False
+                if test_type and task.selftest_coordinator and task.selftest_target:
+                    task.monitor_started = time.monotonic()
+                    await self._poll_smart_self_test(task, test_type, baseline)
 
-            # If task is a SMART self-test and initiation was successful, enter active progress monitor!
-            if task.routine_type == "smart_test" and task.exit_code == 0 and "-X" not in task.cmd:
-                await self._poll_smart_self_test(task)
-
-            if task.state != TaskState.ABORTED:
-                task.state = TaskState.COMPLETED if task.exit_code == 0 else TaskState.FAILED
-                task.progress_pct = 100.0
+            if task.state == TaskState.RUNNING:
+                if task.exit_code != 0 and not task.test_command_accepted:
+                    task.state = TaskState.FAILED
+                elif task.routine_type in ("smart_test", "nvme_test"):
+                    task.state = TaskState.UNVERIFIED
+                    task.progress_pct = 0.0
+                    task.current_progress = "Result unverified; the drive test may still be running."
+                    self._emit_line(
+                        "[!] Command completed, but the drive self-test result has not been independently verified.",
+                        task=task,
+                    )
+                else:
+                    task.state = TaskState.COMPLETED
+                if task.state != TaskState.UNVERIFIED:
+                    task.progress_pct = 100.0
 
         except Exception as e:
             logger.error(f"Execution error for task {task.task_name} on {task.device}: {e}")
             self._emit_line(f"[ERROR] Exception during execution: {e}", task=task)
-            task.state = TaskState.FAILED
+            task.state = TaskState.UNVERIFIED if task.test_command_accepted else TaskState.FAILED
+            if task.test_command_accepted:
+                task.current_progress = "Result unverified; the drive test may still be running."
+                task.progress_pct = 0.0
             task.exit_code = -1
         finally:
+            if start_locked:
+                task.start_lock.release()
             await self._finish_task_worker(task)
 
     async def _run_simulated_worker(self, task: DiagnosticDriveTask) -> None:
@@ -688,23 +814,57 @@ class TaskSupervisor:
 
         # Archive permanent diagnostic report
         report_file = self._archive_diagnostic_report(task)
-        task.report_path = report_file
+        if report_file is None:
+            self._emit_line("[ERROR] Could not update the diagnostic report after the task ended.", task=task)
+        else:
+            task.report_path = report_file
 
     def _archive_diagnostic_report(self, task: DiagnosticDriveTask) -> Optional[Path]:
         """Saves a permanent diagnostic report archive in /reports/diagnostics/ with descriptive naming."""
         try:
-            reports_dir = _resolve_diag_reports_dir()
-            ts = (task.start_time or datetime.now()).strftime("%Y%m%d_%H%M%S")
+            reports_dir = (
+                _resolve_diag_reports_dir(task.report_output_directory)
+                if task.report_output_directory else _resolve_diag_reports_dir()
+            )
+            ts = (task.start_time or datetime.now()).strftime("%Y%m%d_%H%M%S_%f")
             clean_routine = task.routine_type or "surface_sweep"
             clean_sn = re.sub(r'[^\w\-]', '', task.serial) if task.serial else "unknown"
 
             report_name = f"diag_{clean_routine}_{task.device}_{clean_sn}_{ts}.html"
-            report_path = reports_dir / report_name
+            report_path = task.report_path or reports_dir / report_name
 
-            status_color = "#16a34a" if task.state == TaskState.COMPLETED and not task.bad_blocks_found and not task.dmesg_errors else "#dc2626"
-            status_text = "VERIFIED CLEAN (0 Errors)" if task.state == TaskState.COMPLETED and not task.bad_blocks_found and not task.dmesg_errors else f"{task.state} (Exit Code: {task.exit_code})"
+            is_self_test = task.routine_type in ("smart_test", "nvme_test")
+            if task.is_simulated:
+                status_color = "#d97706"
+                status_text = f"SIMULATED — no hardware test was performed ({task.state})."
+            elif task.state == TaskState.RUNNING:
+                status_color = "#d97706"
+                status_text = (
+                    "Test command accepted; waiting for a verified result."
+                    if task.test_command_accepted else "Task submitted; command has not yet been verified."
+                )
+            elif is_self_test and task.state == TaskState.COMPLETED and task.selftest_verified:
+                status_color = "#16a34a"
+                status_text = "Drive self-test passed; a new matching result was found in the drive log."
+            elif is_self_test and task.state in (TaskState.FAILED, TaskState.ABORTED) and task.selftest_verified:
+                status_color = "#dc2626"
+                status_text = f"Drive self-test {task.state.lower()}; a new matching result was found in the drive log."
+            elif is_self_test and task.state in (TaskState.COMPLETED, TaskState.UNVERIFIED):
+                status_color = "#d97706"
+                status_text = "Command completed; drive self-test result is not independently verified and may still be running."
+            elif task.state == TaskState.COMPLETED and not task.bad_blocks_found and not task.dmesg_errors:
+                status_color = "#16a34a"
+                status_text = "VERIFIED CLEAN (0 Errors)"
+            else:
+                status_color = "#dc2626"
+                status_text = f"{task.state} (Exit Code: {task.exit_code})"
             bad_blocks_html = ", ".join(map(str, task.bad_blocks_found)) if task.bad_blocks_found else "None (0 Bad Blocks Detected)"
-            dmesg_html = "<br>".join(task.dmesg_errors) if task.dmesg_errors else "Zero kernel I/O or link degradation events recorded during test."
+            dmesg_html = (
+                "Kernel messages are collected when the task ends."
+                if task.state == TaskState.RUNNING else
+                "<br>".join(html.escape(line) for line in task.dmesg_errors) if task.dmesg_errors else
+                "Zero kernel I/O or link degradation events recorded during test."
+            )
 
             routine_display_names = {
                 "rw_triage": "In-Place Read-Write Triage (badblocks -nsv -f)",
@@ -718,39 +878,48 @@ class TaskSupervisor:
                 "nvme_test": "NVMe Controller Device Self-Test",
             }
             routine_label = routine_display_names.get(clean_routine, task.task_name)
+            duration_seconds = (
+                max(0.0, (datetime.now() - task.start_time).total_seconds())
+                if task.state == TaskState.RUNNING and task.start_time else task.duration_seconds
+            )
+            duration_label = (
+                "Elapsed when report saved" if task.state == TaskState.RUNNING else
+                "Monitored task duration" if is_self_test else "Total Test Duration"
+            )
 
             html_content = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Diagnostic Report — /dev/{task.device} ({routine_label})</title>
+  <title>Diagnostic Report — /dev/{html.escape(task.device)} ({html.escape(routine_label)})</title>
 </head>
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #f8fafc; padding: 25px; color: #0f172a; line-height: 1.5;">
   <div style="max-width: 860px; margin: 0 auto; background: white; padding: 28px; border: 1px solid #cbd5e1; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.05);">
     <div style="border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center;">
       <div>
         <h2 style="margin: 0; color: #0284c7; font-size: 20px;">MultiReport Studio — Drive Diagnostic Report</h2>
-        <div style="font-size: 12px; color: #64748b; margin-top: 4px;">Routine: <strong>{routine_label}</strong></div>
+        <div style="font-size: 12px; color: #64748b; margin-top: 4px;">Routine: <strong>{html.escape(routine_label)}</strong></div>
       </div>
       <span style="background: {status_color}; color: white; padding: 6px 14px; border-radius: 4px; font-weight: bold; font-size: 12px;">{task.state}</span>
     </div>
 
     <table style="width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 24px;">
-      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; width: 220px; color: #475569;">Target Device:</td><td style="padding: 6px 0; font-family: monospace; font-weight: bold; color: #0284c7;">/dev/{task.device} ({task.model or 'Unknown Model'})</td></tr>
-      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Serial Number:</td><td style="padding: 6px 0; font-family: monospace; color: #0f172a;">{task.serial or '—'}</td></tr>
-      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Capacity:</td><td style="padding: 6px 0; color: #0f172a;">{task.capacity_human or '—'}</td></tr>
-      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Diagnostic Routine:</td><td style="padding: 6px 0; font-weight: 600; color: #0f172a;">{routine_label}</td></tr>
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; width: 220px; color: #475569;">Target Device:</td><td style="padding: 6px 0; font-family: monospace; font-weight: bold; color: #0284c7;">/dev/{html.escape(task.device)} ({html.escape(task.model or 'Unknown Model')})</td></tr>
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Serial Number:</td><td style="padding: 6px 0; font-family: monospace; color: #0f172a;">{html.escape(task.serial or '—')}</td></tr>
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Capacity:</td><td style="padding: 6px 0; color: #0f172a;">{html.escape(task.capacity_human or '—')}</td></tr>
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Diagnostic Routine:</td><td style="padding: 6px 0; font-weight: 600; color: #0f172a;">{html.escape(routine_label)}</td></tr>
       <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Execution Result:</td><td style="padding: 6px 0; font-weight: bold; color: {status_color};">{status_text}</td></tr>
-      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Total Test Duration:</td><td style="padding: 6px 0; font-family: monospace; color: #0f172a;">{task.duration_seconds / 3600:.2f} hours ({task.duration_seconds:.1f} seconds)</td></tr>
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">{duration_label}:</td><td style="padding: 6px 0; font-family: monospace; color: #0f172a;">{duration_seconds / 3600:.2f} hours ({duration_seconds:.1f} seconds)</td></tr>
+      <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Progress:</td><td style="padding: 6px 0;">{html.escape(task.current_progress or 'Not available')}</td></tr>
       <tr style="border-bottom: 1px solid #f1f5f9;"><td style="padding: 6px 0; font-weight: bold; color: #475569;">Bad Blocks Detected:</td><td style="padding: 6px 0; font-weight: bold; color: {'#dc2626' if task.bad_blocks_found else '#16a34a'};">{bad_blocks_html}</td></tr>
-      <tr><td style="padding: 6px 0; font-weight: bold; color: #475569;">Command Executed:</td><td style="padding: 6px 0; font-family: monospace; font-size: 11px; color: #64748b;">{' '.join(task.cmd)}</td></tr>
+      <tr><td style="padding: 6px 0; font-weight: bold; color: #475569;">Command Executed:</td><td style="padding: 6px 0; font-family: monospace; font-size: 11px; color: #64748b;">{html.escape(' '.join(task.cmd))}</td></tr>
     </table>
 
     <h3 style="color: #334155; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; font-size: 14px; margin-top: 20px;">Kernel Hardware Telemetry (dmesg)</h3>
     <pre style="background: #0f172a; color: #38bdf8; padding: 12px; border-radius: 6px; font-size: 11px; overflow-x: auto; max-height: 180px;">{dmesg_html}</pre>
 
     <h3 style="color: #334155; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; font-size: 14px; margin-top: 24px;">Command Execution Session Log</h3>
-    <pre style="background: #0f172a; color: #4ade80; padding: 12px; border-radius: 6px; font-size: 11px; overflow-x: auto; max-height: 420px; font-family: monospace;">{chr(10).join(task.log_buffer)}</pre>
+    <pre style="background: #0f172a; color: #4ade80; padding: 12px; border-radius: 6px; font-size: 11px; overflow-x: auto; max-height: 420px; font-family: monospace;">{html.escape(chr(10).join(task.log_buffer))}</pre>
 
     <div style="text-align: center; font-size: 11px; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 12px; margin-top: 24px;">
       Generated by MultiReport Studio Native Diagnostic Appliance &bull; {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
@@ -758,8 +927,7 @@ class TaskSupervisor:
   </div>
 </body>
 </html>"""
-            with open_report_text(report_path, reports_dir.parent) as output:
-                output.write(html_content)
+            write_report_text_atomic(report_path, reports_dir.parent, html_content)
             logger.info(f"Archived diagnostic report to {report_path}")
             return report_path
         except Exception as e:
@@ -772,17 +940,35 @@ class TaskSupervisor:
         if not task or task.state != TaskState.RUNNING:
             return
 
-        self._emit_line(f"[!] ABORT SIGNAL: Terminating task on /dev/{device}...", task=task)
-        task.state = TaskState.ABORTED
-        task.active_line = ""
-
-        if task.routine_type == "smart_test":
-            dev_p = task.device_path or f"/dev/{device}"
-            try:
-                proc = await asyncio.create_subprocess_exec("smartctl", "-X", dev_p)
-                await proc.wait()
-            except Exception:
-                pass
+        task.abort_requested = True
+        async with task.start_lock:
+            if task.state != TaskState.RUNNING:
+                return
+            self._emit_line(f"[!] ABORT SIGNAL: Terminating task on /dev/{device}...", task=task)
+            if self._selftest_type(task) and not task.is_simulated and task.test_command_accepted:
+                dev_p = task.device_path or f"/dev/{device}"
+                command = (
+                    ["nvme", "device-self-test", dev_p, "-s", "0xf"]
+                    if task.routine_type == "nvme_test" else ["smartctl", "-X", dev_p]
+                )
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    )
+                    _, stderr = await proc.communicate()
+                    if proc.returncode != 0:
+                        raise RuntimeError(stderr.decode("utf-8", errors="replace").strip() or
+                                           f"Abort command exited with code {proc.returncode}.")
+                except (OSError, RuntimeError) as exc:
+                    task.abort_requested = False
+                    self._emit_line(f"[ERROR] Could not abort drive self-test: {exc}", task=task)
+                    return
+                task.state = TaskState.UNVERIFIED
+                task.current_progress = "Abort command accepted; final drive result is unverified."
+            else:
+                task.state = TaskState.ABORTED
+            task.active_line = ""
+            task.stop_event.set()
 
         if task.pid:
             try:
@@ -807,8 +993,6 @@ class TaskSupervisor:
             except (ProcessLookupError, PermissionError) as e:
                 logger.debug(f"Process cleanup notice: {e}")
 
-        await self._finish_task_worker(task)
-
     async def abort_task(self) -> None:
         """Aborts all active running tasks."""
         running_keys = [k for k, t in self.active_tasks.items() if t.state == TaskState.RUNNING]
@@ -826,7 +1010,7 @@ class TaskSupervisor:
             if t.state == TaskState.RUNNING and t.process:
                 if t.process.returncode is not None:
                     t.exit_code = t.process.returncode
-                    if t.routine_type != "smart_test":
+                    if t.routine_type not in ("smart_test", "nvme_test"):
                         t.state = TaskState.COMPLETED if t.exit_code == 0 else TaskState.FAILED
                         t.progress_pct = 100.0
 
@@ -836,10 +1020,10 @@ class TaskSupervisor:
         return [t for t in self.get_all_tasks() if t.state == TaskState.RUNNING]
 
     def clear_finished_tasks(self) -> int:
-        """Removes finished (COMPLETED, FAILED, ABORTED) tasks from the matrix."""
+        """Removes finished tasks from the matrix."""
         finished_keys = [
             k for k, t in self.active_tasks.items()
-            if t.state in (TaskState.COMPLETED, TaskState.FAILED, TaskState.ABORTED)
+            if t.state in (TaskState.COMPLETED, TaskState.FAILED, TaskState.ABORTED, TaskState.UNVERIFIED)
         ]
         for k in finished_keys:
             del self.active_tasks[k]

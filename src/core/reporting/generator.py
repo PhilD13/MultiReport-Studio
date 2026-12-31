@@ -53,6 +53,8 @@ class ReportGenerator:
         log_callback: Optional[Callable[[str], None]] = None,
         self_test_results: Optional[List[ReportTestResult]] = None,
         test_execution_time: str = "—",
+        self_test_notes: Optional[List[str]] = None,
+        ignore_alarm_only: bool = False,
     ) -> Tuple[Path, StorageReportSnapshot, bool, str]:
         """
         Executes the native reporting pipeline.
@@ -73,6 +75,14 @@ class ReportGenerator:
         log("[1/4] Collecting ZFS pool states, SMART attributes, SMR status, and thermals...")
         snapshot = await self.collector.collect_snapshot()
         snapshot.self_test_results = self_test_results or []
+        snapshot.self_test_notes = list(self_test_notes or [])
+        if not self.config_mgr.config.system.automatic_tests_enabled:
+            snapshot.self_test_notes.append("Automatic SMART testing is disabled.")
+        if (
+            self.config_mgr.config.smart_selftest.long_test_mode == 3
+            and "Long tests are disabled." not in snapshot.self_test_notes
+        ):
+            snapshot.self_test_notes.append("Long tests are disabled.")
         snapshot.meta.test_execution_time = test_execution_time
         self._attach_self_test_results(snapshot, snapshot.self_test_results)
         if any(result.status == "FAILED" for result in snapshot.self_test_results):
@@ -118,9 +128,15 @@ class ReportGenerator:
         notif_cfg = self.config_mgr.config.notifications
 
         # Check 'Send on Alarm Only' filter (skip healthy reports if alarm-only is enabled)
-        is_alarm_only = notif_cfg.email_on_alarm_only and snapshot.meta.highest_alert == AlertLevel.OK
+        is_alarm_only = (
+            send_email and not ignore_alarm_only
+            and notif_cfg.email_on_alarm_only and snapshot.meta.highest_alert == AlertLevel.OK
+        )
 
-        if send_email and not is_alarm_only:
+        if send_email and not notif_cfg.email_enabled:
+            email_status = "Email delivery is disabled"
+            log(f"[4/4] {email_status}")
+        elif send_email and not is_alarm_only:
             log(f"[4/4] Dispatching email report to {', '.join(notif_cfg.to_addresses)}...")
             success, email_status = EmailNotifier.send_report_email(
                 notif_cfg,
@@ -133,7 +149,7 @@ class ReportGenerator:
             email_status = "Email skipped ('Send on Alarm Only' is enabled and no alarms detected)"
             log(f"[4/4] {email_status}")
         else:
-            email_status = "Email dispatch skipped (auto-send disabled)"
+            email_status = "Email dispatch skipped"
             log(f"[4/4] {email_status}")
 
         if retention_error:

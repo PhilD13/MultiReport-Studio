@@ -96,6 +96,18 @@ class TestConfigManager(unittest.TestCase):
         self.assertIsNotNone(mgr.config.tler)
         self.assertTrue(mgr.config.tler.alert_on_disabled)
 
+    def test_existing_disabled_schedule_does_not_enable_automatic_tests(self):
+        for mode, expected in (("Disabled", False), ("Weekly", True)):
+            with self.subTest(mode=mode):
+                data = MasterConfig().model_dump()
+                data["system"]["schedule_mode"] = mode
+                del data["system"]["automatic_tests_enabled"]
+                self.user_file.write_text(json.dumps(data))
+                manager = ConfigManager(user_file=self.user_file, base_file=self.base_file)
+                self.assertEqual(manager.config.system.automatic_tests_enabled, expected)
+                saved = json.loads(self.user_file.read_text())
+                self.assertEqual(saved["system"]["automatic_tests_enabled"], expected)
+
     def test_04_save_creates_bak_file_and_atomic_tmp_cleanup(self):
         """Saving must snapshot the previous configuration to .bak and leave no dangling .tmp files."""
         mgr = ConfigManager(user_file=self.user_file, base_file=self.base_file)

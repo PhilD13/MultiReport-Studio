@@ -48,6 +48,14 @@
   <tr>
   <td class="mr-pad" style="padding: 20px;">
 
+  {% if snapshot.self_test_notes %}
+  <div style="background-color: #f8fafc; border: 1px solid #cbd5e1; padding: 10px; margin-bottom: 20px;">
+    {% for note in snapshot.self_test_notes %}
+    <div>{{ note | e }}</div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
   <!-- 1. ZFS POOLS SECTION -->
   {% if snapshot.pools %}
   <h2 style="font-size: 15px; font-weight: bold; color: #1e293b; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; margin-top: 5px; margin-bottom: 12px;">ZFS Storage Pools</h2>
@@ -156,7 +164,7 @@
   <td {% if d.test_status in ('PASSED', 'FAILED') %}nowrap{% endif %} style="padding: 6px 4px; text-align: center; font-weight: bold; vertical-align: top; {% if d.test_status in ('PASSED', 'FAILED') %}white-space: nowrap; {% endif %}{% if d.test_status == 'FAILED' %}background-color: #fee2e2; color: #991b1b;{% elif d.test_status in ('IN_PROGRESS', 'ALREADY_RUNNING', 'ABORTED') %}background-color: #fef3c7; color: #92400e;{% elif not d.test_status %}{{ d.smart_status.status | alert_cell }}{% endif %}">
     {% if d.test_status %}
     <div style="margin-top: 2px; {% if d.test_status == 'FAILED' %}color: #991b1b;{% elif d.test_status in ('IN_PROGRESS', 'ALREADY_RUNNING', 'ABORTED') %}color: #92400e;{% elif d.test_status == 'PASSED' %}color: #166534;{% else %}color: #64748b;{% endif %}">
-      {{ d.test_status | upper }}{% if d.test_progress_percent is not none %} ({{ "%.0f"|format(d.test_progress_percent) }}%){% endif %}
+      {% if d.test_status in ('IN_PROGRESS', 'ALREADY_RUNNING') %}Running{% if d.test_progress_percent is not none %} ({{ "%.0f"|format(100 - d.test_progress_percent) }}% Remaining){% endif %}{% else %}{{ d.test_status | upper }}{% if d.test_progress_percent is not none %} ({{ "%.0f"|format(d.test_progress_percent) }}%){% endif %}{% endif %}
     </div>
     {% else %}
     <div>{{ d.smart_status.display }}</div>
@@ -222,7 +230,7 @@
   <td {% if d.test_status in ('PASSED', 'FAILED') %}nowrap{% endif %} style="padding: 6px 4px; text-align: center; font-weight: bold; vertical-align: top; {% if d.test_status in ('PASSED', 'FAILED') %}white-space: nowrap; {% endif %}{% if d.test_status == 'FAILED' %}background-color: #fee2e2; color: #991b1b;{% elif d.test_status in ('IN_PROGRESS', 'ALREADY_RUNNING', 'ABORTED') %}background-color: #fef3c7; color: #92400e;{% elif not d.test_status %}{{ d.smart_status.status | alert_cell }}{% endif %}">
     {% if d.test_status %}
     <div style="margin-top: 2px; {% if d.test_status == 'FAILED' %}color: #991b1b;{% elif d.test_status in ('IN_PROGRESS', 'ALREADY_RUNNING', 'ABORTED') %}color: #92400e;{% elif d.test_status == 'PASSED' %}color: #166534;{% else %}color: #64748b;{% endif %}">
-      {{ d.test_status | upper }}{% if d.test_progress_percent is not none %} ({{ "%.0f"|format(d.test_progress_percent) }}%){% endif %}
+      {% if d.test_status in ('IN_PROGRESS', 'ALREADY_RUNNING') %}Running{% if d.test_progress_percent is not none %} ({{ "%.0f"|format(100 - d.test_progress_percent) }}% Remaining){% endif %}{% else %}{{ d.test_status | upper }}{% if d.test_progress_percent is not none %} ({{ "%.0f"|format(d.test_progress_percent) }}%){% endif %}{% endif %}
     </div>
     {% else %}
     <div>{{ d.smart_status.display }}</div>

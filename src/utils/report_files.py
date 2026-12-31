@@ -4,6 +4,7 @@ import os
 import stat
 from pathlib import Path
 from typing import BinaryIO, TextIO
+from uuid import uuid4
 
 
 def match_reports_owner(fd: int, reports_dir: Path) -> None:
@@ -32,6 +33,21 @@ def open_report_text(path: Path, reports_dir: Path) -> TextIO:
 
 def open_report_binary(path: Path, reports_dir: Path) -> BinaryIO:
     return os.fdopen(_open_report_fd(path, reports_dir), "wb")
+
+
+def write_report_text_atomic(path: Path, reports_dir: Path, content: str) -> None:
+    temporary = path.parent / f".diag-{uuid4().hex}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666)
+    try:
+        match_reports_owner(fd, reports_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            fd = -1
+            output.write(content)
+        os.replace(temporary, path)
+    finally:
+        if fd != -1:
+            os.close(fd)
+        temporary.unlink(missing_ok=True)
 
 
 def delete_report_files(reports_dir: Path, relative_paths: list[str]) -> int:

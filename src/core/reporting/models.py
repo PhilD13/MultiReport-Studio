@@ -164,5 +164,6 @@ class StorageReportSnapshot(BaseModel):
     ssds: List[DriveReportItem] = Field(default_factory=list)
     nvmes: List[DriveReportItem] = Field(default_factory=list)
     self_test_results: List[ReportTestResult] = Field(default_factory=list)
+    self_test_notes: List[str] = Field(default_factory=list)
     chassis_html: str = ""
     appendix: DiagnosticAppendix = Field(default_factory=DiagnosticAppendix)

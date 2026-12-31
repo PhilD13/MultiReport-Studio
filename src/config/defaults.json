@@ -17,6 +17,7 @@
     "theme": "light",
     "reporting_engine": "native",
     "schedule_mode": "Daily",
+    "automatic_tests_enabled": true,
     "schedule_time": "08:00",
     "schedule_days": ["1", "2", "3", "4", "5", "6", "7"],
     "schedule_cron": "0 8 * * *",
@@ -132,6 +133,7 @@
   "raw_custom_drives_list": "",
   "smart_selftest": {
     "short_test_mode": 2,
+    "short_test_paused_until": null,
     "short_delay_between_drives": 0,
     "short_test_delay_seconds": 180,
     "long_test_mode": 1,

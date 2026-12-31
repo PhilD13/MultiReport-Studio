@@ -943,6 +943,39 @@ class HostSystemBackend(StorageHardwareBackend):
                 pass
         return {}
 
+    async def get_extended_selftest_log(
+        self, device_path: str, device_type: str, serial: str,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Read the ATA extended log without intentionally waking a standby drive."""
+        if not normalize_serial(serial):
+            return None, "Drive identity is unavailable."
+        if not device_type or device_type.lower() == "auto":
+            return None, "Device type is unavailable; skipped to avoid waking the drive."
+        cmd = ["smartctl", "-j", "-n", "standby", "-i", "-l", "xselftest"]
+        cmd.extend(["-d", device_type])
+        cmd.append(device_path)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await proc.communicate()
+            if proc.returncode is None or proc.returncode & 7:
+                reason = stderr.decode("utf-8", errors="replace").strip()
+                return None, reason or "The drive could not be read or is in standby."
+            data = json.loads(stdout.decode("utf-8", errors="replace"))
+        except (OSError, ValueError) as exc:
+            logger.warning("Cannot read extended self-test log for %s: %s", device_path, exc)
+            return None, f"Could not read the extended self-test log: {exc}"
+        if not isinstance(data, dict):
+            return None, "The extended self-test response is not a JSON object."
+        actual_serial = data.get("serial_number") or (data.get("device") or {}).get("serial_number")
+        if not actual_serial or normalize_serial(actual_serial) != normalize_serial(serial):
+            return None, "Drive identity changed or could not be verified."
+        log = (data.get("ata_smart_self_test_log") or {}).get("extended")
+        if not isinstance(log, dict):
+            return None, "The drive did not provide an extended self-test log."
+        return log, None
+
     async def export_raw_smart(self, device_path: str, format_type: str = "json") -> Tuple[bool, str, bytes]:
         """
         Executes smartctl -x to export either raw JSON or human-readable text.

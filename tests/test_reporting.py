@@ -1,6 +1,12 @@
 import unittest
+import asyncio
 from html.parser import HTMLParser
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
+from src.config.models import NotificationConfig, SystemConfig
 from src.core.reporting.compiler import ReportCompiler
 from src.core.reporting.generator import ReportGenerator
 from src.core.reporting.models import (
@@ -11,6 +17,8 @@ from src.core.reporting.models import (
     StorageReportSnapshot,
     SystemReportMeta,
 )
+from src.core.selftest import DailyTestPlan, TestResult
+from src.process.scheduler import AutomatedScheduler
 
 
 def _metric(value=0):
@@ -78,6 +86,121 @@ class _TableCells(HTMLParser):
             self._cell = None
 
 
+class TestManualPlanReport(unittest.IsolatedAsyncioTestCase):
+    async def test_manual_plan_saves_report_with_optional_email_without_marking_schedule(self):
+        scheduler = AutomatedScheduler.__new__(AutomatedScheduler)
+        scheduler._run_lock = asyncio.Lock()
+        scheduler.config_mgr = SimpleNamespace(config=SimpleNamespace(
+            system=SystemConfig(simulator_mode=True),
+        ))
+        scheduler.hal = Mock()
+        scheduler.last_run_date = "previous"
+        plan = DailyTestPlan(date_str="2026-12-31", day_name="Thursday", day_of_week=4)
+        coordinator = Mock()
+        coordinator.execute_plan = AsyncMock(return_value=[
+            TestResult(device="sda", serial="S", model="Disk", test_type="short", status="PASSED"),
+        ])
+        generator = Mock()
+        generator.generate_report = AsyncMock(return_value=(Path("report.html"), None, True, "Sent"))
+        with patch("src.core.reporting.generator.ReportGenerator", return_value=generator):
+            for send_email in (True, False):
+                ok, message = await scheduler.run_manual_test_plan(coordinator, plan, send_email)
+                self.assertTrue(ok)
+                self.assertIn("report.html", message)
+                kwargs = generator.generate_report.await_args.kwargs
+                self.assertEqual(kwargs["send_email"], send_email)
+                self.assertEqual(kwargs["ignore_alarm_only"], send_email)
+                self.assertEqual(kwargs["self_test_results"][0].status, "PASSED")
+        self.assertEqual(scheduler.last_run_date, "previous")
+
+    async def test_failed_plan_still_attempts_report_and_discloses_error(self):
+        scheduler = AutomatedScheduler.__new__(AutomatedScheduler)
+        scheduler._run_lock = asyncio.Lock()
+        scheduler.config_mgr = SimpleNamespace(config=SimpleNamespace(system=SystemConfig()))
+        scheduler.hal = Mock()
+        coordinator = Mock()
+        coordinator.execute_plan = AsyncMock(side_effect=RuntimeError("test failed"))
+        generator = Mock()
+        generator.generate_report = AsyncMock(return_value=(Path("report.html"), None, False, "Skipped"))
+        plan = DailyTestPlan(date_str="2026-12-31", day_name="Thursday", day_of_week=4)
+        with patch("src.core.reporting.generator.ReportGenerator", return_value=generator):
+            ok, message = await scheduler.run_manual_test_plan(coordinator, plan, False)
+        self.assertFalse(ok)
+        self.assertIn("test failed", message)
+        self.assertIn("test failed", generator.generate_report.await_args.kwargs["self_test_notes"][0])
+
+    async def test_failed_to_start_is_not_reported_as_success(self):
+        scheduler = AutomatedScheduler.__new__(AutomatedScheduler)
+        scheduler._run_lock = asyncio.Lock()
+        scheduler.config_mgr = SimpleNamespace(config=SimpleNamespace(system=SystemConfig()))
+        scheduler.hal = Mock()
+        coordinator = Mock()
+        coordinator.execute_plan = AsyncMock(return_value=[
+            TestResult(device="sda", serial="S", model="Disk", test_type="short",
+                       status="FAILED_TO_START", message="Drive refused command"),
+        ])
+        generator = Mock()
+        generator.generate_report = AsyncMock(return_value=(Path("report.html"), None, False, "Skipped"))
+        plan = DailyTestPlan(date_str="2026-12-31", day_name="Thursday", day_of_week=4)
+        with patch("src.core.reporting.generator.ReportGenerator", return_value=generator):
+            ok, message = await scheduler.run_manual_test_plan(coordinator, plan, False)
+        self.assertFalse(ok)
+        self.assertIn("failed", message)
+        self.assertIn("Drive refused command", generator.generate_report.await_args.kwargs["self_test_notes"][0])
+
+    async def test_report_and_email_failures_are_reported(self):
+        scheduler = AutomatedScheduler.__new__(AutomatedScheduler)
+        scheduler._run_lock = asyncio.Lock()
+        scheduler.config_mgr = SimpleNamespace(config=SimpleNamespace(system=SystemConfig()))
+        scheduler.hal = Mock()
+        coordinator = Mock()
+        coordinator.execute_plan = AsyncMock(return_value=[])
+        generator = Mock()
+        plan = DailyTestPlan(date_str="2026-12-31", day_name="Thursday", day_of_week=4)
+        with patch("src.core.reporting.generator.ReportGenerator", return_value=generator):
+            generator.generate_report = AsyncMock(side_effect=OSError("disk full"))
+            ok, message = await scheduler.run_manual_test_plan(coordinator, plan, False)
+            self.assertFalse(ok)
+            self.assertIn("disk full", message)
+
+            generator.generate_report = AsyncMock(
+                return_value=(Path("report.html"), None, False, "Email delivery is disabled")
+            )
+            ok, message = await scheduler.run_manual_test_plan(coordinator, plan, True)
+            self.assertFalse(ok)
+            self.assertIn("report.html", message)
+            self.assertIn("disabled", message)
+
+    async def test_explicit_email_bypasses_alarm_only_but_not_disabled_delivery(self):
+        with TemporaryDirectory() as directory:
+            generator = ReportGenerator.__new__(ReportGenerator)
+            notifications = NotificationConfig(email_on_alarm_only=True, email_enabled=True)
+            generator.config_mgr = SimpleNamespace(config=SimpleNamespace(
+                system=SystemConfig(report_output_directory=directory),
+                notifications=notifications,
+                smart_selftest=SimpleNamespace(long_test_mode=1),
+            ))
+            generator.collector = SimpleNamespace(
+                collect_snapshot=AsyncMock(return_value=StorageReportSnapshot(meta=SystemReportMeta())),
+            )
+            generator.compiler = SimpleNamespace(compile_html=Mock(return_value="<html></html>"))
+            with patch("src.core.reporting.generator.EmailNotifier.send_report_email", return_value=(True, "Sent")) as send:
+                await generator.generate_report(send_email=True)
+                send.assert_not_called()
+                await generator.generate_report(send_email=True, ignore_alarm_only=True)
+                send.assert_called_once()
+                notifications.email_enabled = False
+                _, _, sent, status = await generator.generate_report(send_email=True, ignore_alarm_only=True)
+                self.assertFalse(sent)
+                self.assertIn("disabled", status)
+                send.assert_called_once()
+                generator.config_mgr.config.smart_selftest.long_test_mode = 3
+                _, snapshot, _, _ = await generator.generate_report(
+                    self_test_notes=["Long tests are disabled."],
+                )
+                self.assertEqual(snapshot.self_test_notes.count("Long tests are disabled."), 1)
+
+
 class TestReportRendering(unittest.TestCase):
     def test_drive_test_result_and_progress_render_in_smart_status_cell(self):
         drive = _drive()
@@ -123,13 +246,25 @@ class TestReportRendering(unittest.TestCase):
         self.assertIn("SMART Status", html)
         self.assertIn("SHORT", html)
         self.assertNotIn(">PASSED<", html)
-        self.assertIn("IN_PROGRESS (42%)", html)
+        self.assertIn("Running (58% Remaining)", html)
         self.assertNotIn("S.M.A.R.T. Self-Test Results", html)
         self.assertIn("SMART Test Execution Time: 3 Minutes : 20 Seconds", html)
         self.assertIn("Report Generation Time: 0 Minutes : 6 Seconds", html)
         self.assertIn("SCRUB: 27.5%", html)
         self.assertIn("Last scrub duration: 0 days 01:23:45", html)
         self.assertIn("Scan status unavailable", html)
+
+    def test_running_status_without_progress_and_notes_are_rendered_safely(self):
+        drive = _drive()
+        drive.test_status = "ALREADY_RUNNING"
+        snapshot = StorageReportSnapshot(
+            meta=SystemReportMeta(hostname="nas"), ssds=[drive],
+            self_test_notes=["Test failed: <unexpected output>"],
+        )
+        html = ReportCompiler().compile_html(snapshot)
+        self.assertIn("Running", html)
+        self.assertNotIn("% Remaining", html)
+        self.assertIn("Test failed: &lt;unexpected output&gt;", html)
 
     def test_passed_self_test_replaces_duplicate_overall_passed(self):
         drive = _drive()

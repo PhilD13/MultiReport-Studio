@@ -1028,9 +1028,10 @@ class SelfTestCoordinator:
                 remaining_percent = (
                     float(remaining)
                     if isinstance(remaining, (int, float))
-                    else float(progress_match.group(1)) if progress_match else 0.0
+                    else float(progress_match.group(1)) if progress_match else None
                 )
-                status_progress = max(0.0, 100.0 - remaining_percent)
+                if remaining_percent is not None:
+                    status_progress = max(0.0, min(100.0, 100.0 - remaining_percent))
 
         is_scsi = target.interface_type.upper() in ("SAS", "SCSI")
         log_command = ["smartctl", "-l", "selftest"]

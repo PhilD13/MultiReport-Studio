@@ -20,6 +20,8 @@ from typing import Optional, List, Dict, Any, Tuple, Set
 from nicegui import ui
 
 from src.config.manager import ConfigManager
+from src.core.selftest.coordinator import SelfTestCoordinator
+from src.core.selftest.models import DriveTestTarget
 from src.process.telemetry import TelemetryEngine
 from src.process.supervisor import supervisor, TaskState, DiagnosticDriveTask
 from src.process.test_runner import DeviceSafetyChecker, CommandBuilder, DeviceSafetyAssessment
@@ -1014,15 +1016,45 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                             "capacity": t.capacity_human,
                             "task_name": t_name,
                             "cmd": cmd,
+                            "selftest_target": DriveTestTarget(
+                                name=t.name,
+                                device_path=t.device_path,
+                                serial=t.serial,
+                                model=t.model,
+                                drive_type=t.drive_type,
+                                interface_type=t.interface_type,
+                                smart_short_duration_min=t.smart_short_duration_min,
+                                smart_long_duration_min=t.smart_long_duration_min,
+                            ),
                         })
 
-                    started = await supervisor.run_batch_tasks(tasks_to_run, is_simulated=config.system.simulator_mode)
+                    started = await supervisor.run_batch_tasks(
+                        tasks_to_run,
+                        is_simulated=config.system.simulator_mode,
+                        report_output_directory=config.system.report_output_directory,
+                        selftest_coordinator=(
+                            SelfTestCoordinator(hal)
+                            if mode.startswith(("SMART Self-Test", "NVMe Device Self-Test"))
+                            and not config.system.simulator_mode else None
+                        ),
+                    )
                     if started > 0:
-                        test_state["active_inspect_dev"] = tasks_to_run[0]["device"]
+                        first_started = next(
+                            item["device"] for item in tasks_to_run
+                            if supervisor.active_tasks.get(item["device"])
+                            and supervisor.active_tasks[item["device"]].state == TaskState.RUNNING
+                        )
+                        test_state["active_inspect_dev"] = first_started
                         ui.notify(f"Launched {started} diagnostic task(s) successfully!", type="positive")
                         render_batch_matrix.refresh()
                         update_drive_tabs()
-                        switch_terminal_target(tasks_to_run[0]["device"])
+                        switch_terminal_target(first_started)
+                    if started < len(tasks_to_run):
+                        ui.notify(
+                            f"Started {started} of {len(tasks_to_run)} diagnostic tasks. "
+                            "Check the task log for failures; batches are limited to eight drives.",
+                            type="warning", persist=True,
+                        )
 
                 ui.button("Start Diagnostics Routine", icon="play_arrow", on_click=prepare_and_launch_routine).props("color=primary dense text-xs")
 
@@ -1108,12 +1140,28 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                 "cmd": cmd,
                             })
 
-                        started = await supervisor.run_batch_tasks(tasks_to_run, is_simulated=config.system.simulator_mode)
-                        test_state["active_inspect_dev"] = tasks_to_run[0]["device"]
-                        ui.notify(f"Initiated verified destructive wipe on {started} drive(s)!", type="negative")
-                        render_batch_matrix.refresh()
-                        update_drive_tabs()
-                        switch_terminal_target(tasks_to_run[0]["device"])
+                        started = await supervisor.run_batch_tasks(
+                            tasks_to_run,
+                            is_simulated=config.system.simulator_mode,
+                            report_output_directory=config.system.report_output_directory,
+                        )
+                        if started:
+                            first_started = next(
+                                item["device"] for item in tasks_to_run
+                                if supervisor.active_tasks.get(item["device"])
+                                and supervisor.active_tasks[item["device"]].state == TaskState.RUNNING
+                            )
+                            test_state["active_inspect_dev"] = first_started
+                            ui.notify(f"Initiated verified destructive wipe on {started} drive(s)!", type="negative")
+                            render_batch_matrix.refresh()
+                            update_drive_tabs()
+                            switch_terminal_target(first_started)
+                        if started < len(tasks_to_run):
+                            ui.notify(
+                                f"Started {started} of {len(tasks_to_run)} tasks. Check the task log for failures; "
+                                "batches are limited to eight drives.",
+                                type="warning", persist=True,
+                            )
 
                     master_wipe_btn = ui.button(
                         f"CONFIRM & DESTROY ALL DATA ({len(target_disks)} DRIVES)",
@@ -1222,7 +1270,12 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                 is_run = t.state == TaskState.RUNNING
                                 is_completed = t.state == TaskState.COMPLETED
                                 border_col = "border-indigo-400 bg-indigo-50/40" if is_run else ("border-green-400 bg-green-50/30" if is_completed else "border-slate-200 bg-slate-50")
-                                stat_badge_col = "indigo-8" if is_run else ("positive" if is_completed else ("negative" if t.state == TaskState.FAILED else "slate"))
+                                stat_badge_col = (
+                                    "indigo-8" if is_run else
+                                    "positive" if is_completed else
+                                    "negative" if t.state == TaskState.FAILED else
+                                    "amber-9" if t.state == TaskState.UNVERIFIED else "slate"
+                                )
 
                                 with ui.card().classes(f"p-3 border {border_col} rounded shadow-2xs gap-1.5"):
                                     with ui.row().classes("justify-between items-center w-full"):
@@ -1249,7 +1302,7 @@ def render_diagnostics_view(config_mgr: ConfigManager, hal: StorageHardwareBacke
                                             on_click=lambda _, dev=t.device: switch_terminal_target(dev)
                                         ).props(f"dense flat text-[10px] color={'indigo-9' if is_selected else 'slate'}")
 
-                                        if is_completed:
+                                        if t.report_path:
                                             ui.button(
                                                 "View Report",
                                                 icon="description",

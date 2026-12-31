@@ -5,6 +5,7 @@ system logging policies, and per-drive defect/timeout baseline overrides.
 """
 
 from typing import Dict, List, Optional
+from datetime import datetime
 from pydantic import BaseModel, Field
 
 
@@ -25,6 +26,7 @@ class SystemConfig(BaseModel):
     theme: str = "light"
     reporting_engine: str = "native"     # "native" (fast ~9s) or "legacy" (multi_report.sh ~7m)
     schedule_mode: str = "Daily"
+    automatic_tests_enabled: bool = True
     schedule_time: str = "08:00"
     schedule_days: List[str] = Field(default_factory=lambda: ["1", "2", "3", "4", "5", "6", "7"])
     schedule_cron: str = "0 8 * * *"
@@ -149,6 +151,7 @@ class CustomDriveOverride(BaseModel):
 
 class SmartSelftestConfig(BaseModel):
     short_test_mode: int = 2
+    short_test_paused_until: Optional[datetime] = None
     short_delay_between_drives: int = 0
     short_test_delay_seconds: int = 180
     long_test_mode: int = 1

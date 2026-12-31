@@ -6,7 +6,7 @@ and Multi-Report execution scheduler with boot catch-up controls.
 
 import logging
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 from nicegui import ui
 
@@ -40,7 +40,8 @@ def _render_queue_preview(hal: StorageHardwareBackend, selftest_config: SelfTest
                 ui.label("New Long-Test Queue (Preview Only)").classes("font-bold text-base text-slate-800")
                 ui.label(
                     "Shows what the new queue would do right now. It does not start or stop any test; "
-                    "the current scheduler above is still in control."
+                    "the current scheduler above is still in control. Dates from drive logs are estimates "
+                    "based on power-on hours."
                 ).classes("text-xs text-slate-500")
             button = ui.button("Run Preview", icon="visibility").props("dense color=primary")
         results = ui.column().classes("w-full")
@@ -200,23 +201,30 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
             selftest_log = ui.log(max_lines=300).classes(
                 "w-full h-40 bg-slate-950 text-emerald-400 font-mono text-xs p-3 rounded border border-slate-800 mt-2"
             )
+            email_manual_plan = ui.checkbox("Email the report", value=True).props("dense").tooltip(
+                "Send this report even when alarm-only email is enabled. Email delivery must be enabled."
+            )
+            ui.label("A report is saved after this manual test plan, whether or not email is selected.").classes(
+                "text-xs text-slate-500"
+            )
 
             async def execute_today_plan():
                 if not current_plan["data"]:
+                    ui.notify("The test plan is not ready yet. Refresh the plan and try again.", type="warning")
                     return
                 btn_run_plan.props("loading")
                 selftest_log.clear()
                 try:
                     ui.notify("Executing S.M.A.R.T. test plan...", type="info")
                     coordinator.config.short_completion_delay_seconds = st_cfg.short_test_delay_seconds
-                    await coordinator.execute_plan(
+                    succeeded, message = await scheduler.run_manual_test_plan(
+                        coordinator,
                         current_plan["data"],
-                        dry_run=config.system.simulator_mode,
+                        send_email=email_manual_plan.value,
                         log_callback=selftest_log.push,
-                        on_long_failure=scheduler.notify_long_test_failure,
                     )
                     btn_run_plan.props(remove="loading")
-                    ui.notify("Test plan completed successfully!", type="positive", persist=True)
+                    ui.notify(message, type="positive" if succeeded else "negative", persist=True)
                     render_plan.refresh()
                     render_timeline.refresh()
                 except Exception as e:
@@ -402,24 +410,116 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
 
             def set_test_day(field: str, day: int, enabled: bool):
                 days = getattr(selftest_config, field)
+                if field == "short_days_of_week" and not enabled and days == [day]:
+                    ui.notify("At least one short-test day must remain selected.", type="warning")
+                    return False
                 days[:] = sorted(set(days) | {day} if enabled else set(days) - {day})
                 setattr(st_cfg, field, ",".join(map(str, days)))
                 render_plan.refresh()
                 render_timeline.refresh()
+                return True
 
             ui.separator().classes("my-3")
             for field, title in (("long_days_of_week", "Long Test Days"), ("short_days_of_week", "Short Test Days")):
                 with ui.row().classes("items-center gap-3"):
                     ui.label(title).classes("text-xs font-semibold text-slate-500 w-28")
                     for day, name in enumerate(WEEKDAYS, start=1):
-                        ui.checkbox(
+                        checkbox = ui.checkbox(
                             name,
                             value=day in getattr(selftest_config, field),
-                            on_change=lambda e, field=field, day=day: set_test_day(field, day, e.value),
                         ).props("dense")
+                        def update_day(event, field=field, day=day, checkbox=checkbox):
+                            if not set_test_day(field, day, event.value):
+                                checkbox.value = True
+                        checkbox.on_value_change(update_day)
             ui.label(
-                "Automatic tests run only as part of a scheduled report, so a test day must also be a report day."
+                "Automatic short and long tests run on the selected days, independent of email report days. "
+                "A storage report is saved after each automatic or manual test plan."
             ).classes("text-xs text-slate-500 mt-1")
+
+            def confirm_automatic_tests():
+                with ui.dialog() as dialog, ui.card().classes("p-5 gap-3"):
+                    ui.label("Enable automatic testing?").classes("text-lg font-bold")
+                    ui.label(
+                        "SMART tests may start on the selected test days at the scheduled time. "
+                        "Report email days do not restrict testing."
+                    )
+
+                    def confirm():
+                        sys_cfg.automatic_tests_enabled = True
+                        if not config_mgr.save():
+                            sys_cfg.automatic_tests_enabled = False
+                            ui.notify("Could not save automatic testing approval.", type="negative", persist=True)
+                            return
+                        dialog.close()
+                        render_automatic_test_approval.refresh()
+
+                    with ui.row().classes("w-full justify-end"):
+                        ui.button("Cancel", on_click=dialog.close).props("flat")
+                        ui.button("Enable Testing", on_click=confirm).props("color=primary")
+                dialog.open()
+
+            @ui.refreshable
+            def render_automatic_test_approval():
+                if not sys_cfg.automatic_tests_enabled:
+                    ui.label(
+                        "Automatic testing remains off because the previous schedule was disabled. "
+                        "Review the test days and confirm before enabling it."
+                    ).classes("text-xs text-amber-700")
+                    ui.button(
+                        "Enable Automatic Testing", on_click=confirm_automatic_tests,
+                    ).props("dense outline color=primary")
+
+            render_automatic_test_approval()
+
+            def save_short_pause(until):
+                previous = st_cfg.short_test_paused_until
+                st_cfg.short_test_paused_until = until
+                if not config_mgr.save():
+                    st_cfg.short_test_paused_until = previous
+                    ui.notify("Could not save the short-test pause.", type="negative", persist=True)
+                    return
+                render_short_pause.refresh()
+                ui.notify(
+                    "Short-test pause saved." if until else "Automatic short tests resumed.",
+                    type="positive",
+                )
+
+            def pause_short_tests():
+                value = pause_days.value
+                try:
+                    days = int(value)
+                    if days != value or not 1 <= days <= 30:
+                        raise ValueError
+                except (TypeError, ValueError, OverflowError):
+                    ui.notify("Choose a whole number of days from 1 to 30.", type="warning")
+                    return
+                save_short_pause(datetime.now().astimezone() + timedelta(days=days))
+
+            with ui.row().classes("items-center gap-3 flex-wrap"):
+                pause_days = ui.number(
+                    "Pause short tests (days)", value=7, min=1, max=30, precision=0,
+                ).classes("w-48").props("dense outlined")
+                ui.button("Pause Short Tests", on_click=pause_short_tests).props("dense outline color=primary")
+                ui.button(
+                    "Resume Short Tests", on_click=lambda: save_short_pause(None),
+                ).props("dense flat color=primary")
+
+            @ui.refreshable
+            def render_short_pause():
+                until = st_cfg.short_test_paused_until
+                if until and datetime.now().astimezone() < until.astimezone():
+                    ui.label(
+                        f"Automatic short tests are paused until {until.astimezone():%Y-%m-%d %H:%M %Z}; "
+                        "manual plans are not paused."
+                    ).classes("text-xs text-amber-700")
+                else:
+                    ui.label("Short-test pauses resume automatically after at most 30 days.").classes(
+                        "text-xs text-slate-500"
+                    )
+
+            render_short_pause()
+            ui.timer(60.0, render_short_pause.refresh)
 
         # =========================================================
         # SECTION 4: MULTI-REPORT AUTOMATED SCHEDULE ENGINE
@@ -460,6 +560,9 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                     on_click=trigger_manual_schedule,
                 ).props("dense color=primary text-xs")
 
+            ui.label("Run Scheduled Report Now requests email, regardless of report email days.").classes(
+                "text-xs text-blue-800"
+            )
             ui.timer(1.0, lambda: countdown_label.set_text(f"Next Run: {scheduler.get_next_run_display()}"))
 
         with ui.card().classes("w-full p-4 bg-white border border-slate-300 shadow-sm"):
@@ -470,7 +573,7 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
             with ui.row().classes("items-center gap-6 w-full flex-wrap"):
                 ui.select(
                     options=["Daily", "Weekly", "Disabled"],
-                    label="Frequency Mode",
+                    label="Report Frequency",
                     value=sys_cfg.schedule_mode,
                 ).bind_value(sys_cfg, "schedule_mode").classes("w-44").props("dense outlined")
 
@@ -492,9 +595,10 @@ def render_scheduler_view(config_mgr: ConfigManager, scheduler: AutomatedSchedul
                 )
 
             ui.separator().classes("my-3")
-            ui.label("Report Days (Weekly mode)").classes("text-xs font-semibold text-slate-500")
+            ui.label("Email Report Days (Weekly mode)").classes("text-xs font-semibold text-slate-500")
             ui.label(
-                "Days the report runs. Test days are set separately under S.M.A.R.T. Self-Test Parameters."
+                "Days the scheduled report is emailed. Test days are set separately above. "
+                "A manually requested scheduled report is emailed when delivery is enabled."
             ).classes("text-xs text-slate-500 mb-1")
 
             with ui.row().classes("gap-3"):

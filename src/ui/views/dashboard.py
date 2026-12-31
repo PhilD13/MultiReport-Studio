@@ -56,6 +56,19 @@ def render_dashboard_view(
 
         render_banner(config.system.simulator_mode)
 
+        ui.label("Automatic long SMART tests are disabled.").classes(
+            "w-full bg-amber-50 border border-amber-300 text-amber-900 rounded p-3 text-sm"
+        ).bind_visibility_from(
+            config.smart_selftest, "long_test_mode", backward=lambda mode: mode == 3,
+        )
+        ui.label(
+            "Automatic SMART testing is off. Review the test days in S.M.A.R.T. & MultiReport to enable it."
+        ).classes(
+            "w-full bg-amber-50 border border-amber-300 text-amber-900 rounded p-3 text-sm"
+        ).bind_visibility_from(
+            config.system, "automatic_tests_enabled", backward=lambda enabled: not enabled,
+        )
+
         # Loading Spinner (Only displayed if no persistent cache exists on cold boot)
         loading_banner = ui.column().classes("w-full")
 

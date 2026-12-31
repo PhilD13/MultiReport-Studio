@@ -1,14 +1,20 @@
 import tarfile
+import asyncio
+import json
+import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, mock_open, patch
 
 from src.config.manager import ConfigManager
 from src.config.models import SystemConfig
 from src.core.reporting.generator import ReportGenerator
 from src.core.reporting.models import StorageReportSnapshot, SystemReportMeta
+from src.core.selftest.coordinator import SelfTestCoordinator
+from src.core.selftest.models import DriveTestTarget
 from src.core.reporting.retention import (
     approve_report_retention,
     disable_report_retention,
@@ -18,6 +24,7 @@ from src.core.reporting.retention import (
 from src.process.supervisor import DiagnosticDriveTask, TaskState, TaskSupervisor
 from src.utils.report_files import (
     delete_report_files, ensure_report_subdirectory, match_reports_owner, open_report_text,
+    write_report_text_atomic,
 )
 from src.utils.system_dump import SystemDumpGenerator
 
@@ -89,6 +96,381 @@ class TestReportOwnership(unittest.TestCase):
             self.assertIn("Diagnostic Report", report.read_text(encoding="utf-8"))
             self.assertEqual(match_owner.call_args.args[1], reports_dir)
 
+    def test_atomic_report_update_preserves_previous_report_if_replace_fails(self):
+        with TemporaryDirectory() as directory:
+            reports_dir = Path(directory)
+            report = reports_dir / "diag.html"
+            report.write_text("previous")
+            with patch("src.utils.report_files.os.replace", side_effect=OSError("denied")):
+                with self.assertRaises(OSError):
+                    write_report_text_atomic(report, reports_dir, "new")
+            self.assertEqual(report.read_text(), "previous")
+            self.assertEqual(list(reports_dir.glob(".diag-*.tmp")), [])
+
+
+class TestDiagnosticReportLifecycle(unittest.IsolatedAsyncioTestCase):
+    async def test_report_is_saved_before_simulated_worker_is_launched(self):
+        supervisor = TaskSupervisor()
+        with TemporaryDirectory() as directory:
+            with (
+                patch.object(supervisor, "_run_simulated_worker", new_callable=AsyncMock) as worker,
+                patch("builtins.open", mock_open()),
+            ):
+                started = await supervisor.run_task(
+                    "SMART LONG", ["smartctl", "-t", "long", "/dev/sda"], device="sda",
+                    is_simulated=True, report_output_directory=directory,
+                )
+                self.assertTrue(started)
+                report = supervisor.active_tasks["sda"].report_path
+                self.assertIsNotNone(report)
+                self.assertTrue(report.exists())
+                self.assertIn("SIMULATED", report.read_text())
+                await asyncio.sleep(0)
+                worker.assert_awaited_once()
+
+    async def test_unwritable_report_prevents_starting_a_diagnostic(self):
+        supervisor = TaskSupervisor()
+        with (
+            patch.object(supervisor, "_archive_diagnostic_report", return_value=None),
+            patch("builtins.open", mock_open()),
+            patch("src.process.supervisor.asyncio.create_task") as create_task,
+        ):
+            started = await supervisor.run_task("SMART LONG", ["smartctl", "-t", "long", "/dev/sda"], device="sda")
+        self.assertFalse(started)
+        self.assertEqual(supervisor.active_tasks["sda"].state, TaskState.FAILED)
+        self.assertTrue(any("report could not be saved" in line for line in supervisor.active_tasks["sda"].log_buffer))
+        create_task.assert_not_called()
+
+    async def test_reports_exist_during_and_after_manual_self_test(self):
+        for routine, cmd, returncode, output in (
+            ("smart_test", ["smartctl", "-t", "long", "/dev/sda"], 0, b"started\n"),
+            ("smart_test", ["smartctl", "-t", "long", "/dev/sda"], 8, b"Testing has begun\n"),
+            ("nvme_test", ["nvme", "device-self-test", "/dev/sda", "-s", "2"], 0, b"started\n"),
+        ):
+            with self.subTest(routine=routine, returncode=returncode), TemporaryDirectory() as directory:
+                supervisor = TaskSupervisor()
+                task = DiagnosticDriveTask(
+                    device="sda", device_path="/dev/sda", routine_type=routine,
+                    task_name="Example", cmd=cmd, state=TaskState.RUNNING,
+                    start_time=datetime.now(), log_file_path=Path(directory) / "log",
+                    report_output_directory=directory, model="<drive>",
+                )
+                task.report_path = supervisor._archive_diagnostic_report(task)
+                self.assertIsNotNone(task.report_path)
+                self.assertEqual(task.report_path.parent, Path(directory) / "diagnostics")
+                initial = task.report_path.read_text()
+                self.assertIn("command has not yet been verified", initial)
+                self.assertIn("&lt;drive&gt;", initial)
+                self.assertNotIn("VERIFIED CLEAN", initial)
+
+                process = Mock(pid=42, returncode=returncode)
+                process.stdout = Mock()
+                process.stdout.read = AsyncMock(side_effect=[output, b""])
+                process.wait = AsyncMock(return_value=returncode)
+
+                with (
+                    patch("src.process.supervisor.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)),
+                    patch.object(supervisor, "_capture_kernel_dmesg_delta", new=AsyncMock(return_value=[])),
+                    patch.object(supervisor, "_archive_diagnostic_report", wraps=supervisor._archive_diagnostic_report) as archive,
+                ):
+                    await supervisor._run_real_subprocess_worker(task, None, directory)
+                self.assertEqual(archive.call_count, 2)
+                final = task.report_path.read_text()
+                self.assertEqual(task.state, TaskState.UNVERIFIED)
+                self.assertIn("result is not independently verified", final)
+                self.assertNotIn("VERIFIED CLEAN", final)
+                self.assertEqual(task.progress_pct, 0)
+                self.assertIn("Monitored task duration", final)
+                self.assertEqual(len(list((Path(directory) / "diagnostics").glob("diag_*.html"))), 1)
+
+    async def test_simulator_report_never_claims_hardware_was_tested(self):
+        with TemporaryDirectory() as directory:
+            task = DiagnosticDriveTask(
+                device="sda", device_path="/dev/sda", state=TaskState.RUNNING,
+                is_simulated=True, report_output_directory=directory,
+            )
+            path = TaskSupervisor()._archive_diagnostic_report(task)
+            self.assertIsNotNone(path)
+            self.assertIn("SIMULATED", path.read_text())
+            self.assertIn("no hardware test was performed", path.read_text())
+
+    async def test_monitor_error_after_start_is_not_reported_as_drive_failure(self):
+        with TemporaryDirectory() as directory:
+            supervisor = TaskSupervisor()
+            task = DiagnosticDriveTask(
+                device="sda", device_path="/dev/sda", routine_type="smart_test",
+                task_name="SMART long", cmd=["smartctl", "-t", "long", "/dev/sda"],
+                state=TaskState.RUNNING, start_time=datetime.now(),
+                log_file_path=Path(directory) / "log", report_output_directory=directory,
+            )
+            task.report_path = supervisor._archive_diagnostic_report(task)
+            task.selftest_target = DriveTestTarget("sda", "/dev/sda", "serial", "model")
+            task.selftest_coordinator = SelfTestCoordinator(Mock())
+            task.selftest_coordinator._read_test_state = AsyncMock(
+                return_value=("PASSED", "Short completed", 100.0, "# 1 Short completed")
+            )
+            process = Mock(pid=42, returncode=0)
+            process.stdout = Mock()
+            process.stdout.read = AsyncMock(side_effect=[b"Testing has begun\n", b""])
+            process.wait = AsyncMock(return_value=0)
+            with (
+                patch("src.process.supervisor.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)),
+                patch.object(supervisor, "_poll_smart_self_test", side_effect=RuntimeError("query failed")),
+                patch.object(supervisor, "_capture_kernel_dmesg_delta", new=AsyncMock(return_value=[])),
+            ):
+                await supervisor._run_real_subprocess_worker(task, None, directory)
+            self.assertEqual(task.state, TaskState.UNVERIFIED)
+            self.assertIn("result is not independently verified", task.report_path.read_text())
+            self.assertTrue(any("query failed" in line for line in task.log_buffer))
+
+    async def test_protocol_results_are_correlated_and_saved(self):
+        baseline_ata = b"# 1  Short offline Completed without error 00% 100 -\n"
+        active_ata = b"# 1  Extended offline Self-test routine in progress 60% 101 -\n"
+        passed_ata = b"# 1  Extended offline Completed without error 00% 101 -\n"
+        ata_idle = json.dumps({"ata_smart_data": {"self_test": {"status": {"string": "Completed"}}}}).encode()
+        ata_active = json.dumps({"ata_smart_data": {"self_test": {"status": {
+            "string": "Self-test routine in progress", "remaining_percent": 60,
+        }}}}).encode()
+
+        def sas(result, description):
+            return json.dumps({"scsi_self_test_0": {
+                "test": {"string": description},
+                "result": {"value": result, "string": "Completed" if result == 0 else "Failure"},
+                "remaining_percent": 60,
+            }}).encode()
+
+        def nvme(operation, result, hours):
+            return json.dumps({
+                "current_operation": operation,
+                "current_completion": 40,
+                "result": [{"self_test_code": 2, "self_test_result": result, "power_on_hours": hours}],
+            }).encode()
+
+        scenarios = (
+            ("SATA", "HDD", "smart_test", ["smartctl", "-t", "long", "/dev/sda"],
+             [ata_idle, baseline_ata, None, ata_active, active_ata, ata_idle, passed_ata],
+             TaskState.COMPLETED),
+            ("SAS", "HDD", "smart_test", ["smartctl", "-t", "long", "/dev/sda"],
+             [sas(0, "Background short"), None, sas(15, "Background long"), sas(5, "Background long")],
+             TaskState.FAILED),
+            ("NVME", "NVME", "nvme_test", ["nvme", "device-self-test", "/dev/sda", "-s", "2"],
+             [nvme(0, 0, 100), None, nvme(2, 0, 100), nvme(0, 0, 101)],
+             TaskState.COMPLETED),
+        )
+        for interface, drive_type, routine, command, outputs, expected in scenarios:
+            with self.subTest(interface=interface), TemporaryDirectory() as directory:
+                supervisor = TaskSupervisor()
+                target = DriveTestTarget("sda", "/dev/sda", "serial", "model", drive_type, interface)
+                task = DiagnosticDriveTask(
+                    device="sda", device_path="/dev/sda", routine_type=routine, cmd=command,
+                    state=TaskState.RUNNING, start_time=datetime.now(),
+                    log_file_path=Path(directory) / "log", report_output_directory=directory,
+                    selftest_target=target, selftest_coordinator=SelfTestCoordinator(Mock()),
+                )
+                task.report_path = supervisor._archive_diagnostic_report(task)
+                snapshots = []
+                original_archive = supervisor._archive_diagnostic_report
+
+                def save_snapshot(current):
+                    path = original_archive(current)
+                    if path:
+                        snapshots.append(path.read_text())
+                    return path
+
+                def process_for(output):
+                    process = Mock(pid=42, returncode=0)
+                    process.communicate = AsyncMock(return_value=(output or b"", b""))
+                    process.stdout = Mock()
+                    process.stdout.read = AsyncMock(side_effect=[b"started\n", b""])
+                    process.wait = AsyncMock(return_value=0)
+                    return process
+
+                with (
+                    patch("src.process.supervisor.asyncio.create_subprocess_exec",
+                          new=AsyncMock(side_effect=[process_for(output) for output in outputs])),
+                    patch.object(task.stop_event, "wait", new=AsyncMock(side_effect=asyncio.TimeoutError)),
+                    patch.object(supervisor, "_capture_kernel_dmesg_delta", new=AsyncMock(return_value=[])),
+                    patch.object(supervisor, "_archive_diagnostic_report", side_effect=save_snapshot),
+                ):
+                    await supervisor._run_real_subprocess_worker(task, None, directory)
+                self.assertEqual(task.state, expected)
+                self.assertTrue(task.selftest_verified)
+                report_path = task.report_path
+                assert report_path is not None
+                report = report_path.read_text()
+                self.assertIn(expected, report)
+                self.assertIn("Drive self-test", report)
+                self.assertTrue(any("Running (60% Remaining)" in snapshot for snapshot in snapshots))
+                if expected == TaskState.COMPLETED:
+                    self.assertIn("new matching result", report)
+
+    async def test_stale_missing_and_failed_queries_never_verify_a_result(self):
+        for baseline, result, expected_calls in (
+            ("# 1 Short old", ("PASSED", "Short completed", 100, "# 1 Short old"), 1),
+            ("", ("PASSED", "Short completed", 100, "# 1 Short new"), 1),
+            ("# 1 Short old", RuntimeError("unreadable"), 5),
+        ):
+            with self.subTest(baseline=baseline, result=result), TemporaryDirectory() as directory:
+                supervisor = TaskSupervisor()
+                coordinator = SelfTestCoordinator(Mock())
+                coordinator._read_test_state = AsyncMock(side_effect=result if isinstance(result, Exception) else None,
+                                                          return_value=None if isinstance(result, Exception) else result)
+                task = DiagnosticDriveTask(
+                    device="sda", device_path="/dev/sda", state=TaskState.RUNNING,
+                    selftest_coordinator=coordinator,
+                    selftest_target=DriveTestTarget("sda", "/dev/sda", "serial", "model"),
+                    report_output_directory=directory,
+                    monitor_started=time.monotonic() - 3600,
+                )
+                with patch.object(task.stop_event, "wait", new=AsyncMock(side_effect=asyncio.TimeoutError)):
+                    if isinstance(result, Exception):
+                        with self.assertRaisesRegex(RuntimeError, "unreadable"):
+                            await supervisor._poll_smart_self_test(task, "short", baseline)
+                    else:
+                        await supervisor._poll_smart_self_test(task, "short", baseline)
+                        self.assertEqual(task.state, TaskState.UNVERIFIED)
+                self.assertFalse(task.selftest_verified)
+                self.assertEqual(coordinator._read_test_state.await_count, expected_calls)
+
+    async def test_long_test_waits_for_a_new_result_without_a_short_timeout(self):
+        with TemporaryDirectory() as directory:
+            supervisor = TaskSupervisor()
+            coordinator = SelfTestCoordinator(Mock())
+            coordinator._read_test_state = AsyncMock(side_effect=[
+                ("PASSED", "Extended completed", 100, "# 1 Extended old"),
+                ("PASSED", "Extended completed", 100, "# 1 Extended new"),
+            ])
+            task = DiagnosticDriveTask(
+                device="sda", device_path="/dev/sda", state=TaskState.RUNNING,
+                selftest_coordinator=coordinator,
+                selftest_target=DriveTestTarget("sda", "/dev/sda", "serial", "model"),
+                report_output_directory=directory, monitor_started=time.monotonic() - 3600,
+            )
+            task.report_path = supervisor._archive_diagnostic_report(task)
+            with patch.object(task.stop_event, "wait", new=AsyncMock(side_effect=asyncio.TimeoutError)):
+                await supervisor._poll_smart_self_test(task, "long", "# 1 Extended old")
+            self.assertEqual(task.state, TaskState.COMPLETED)
+            self.assertEqual(coordinator._read_test_state.await_count, 2)
+
+    async def test_nvme_abort_updates_report_once_and_failed_abort_keeps_monitoring(self):
+        for returncode in (0, 1):
+            with self.subTest(returncode=returncode), TemporaryDirectory() as directory:
+                supervisor = TaskSupervisor()
+                coordinator = SelfTestCoordinator(Mock())
+                coordinator._read_test_state = AsyncMock(
+                    return_value=("PASSED", "previous", 100, '[{"self_test_code": 2, "power_on_hours": 1}]')
+                )
+                task = DiagnosticDriveTask(
+                    device="nvme0n1", device_path="/dev/nvme0n1", routine_type="nvme_test",
+                    cmd=["nvme", "device-self-test", "/dev/nvme0n1", "-s", "2"],
+                    state=TaskState.RUNNING, start_time=datetime.now(),
+                    log_file_path=Path(directory) / "log", report_output_directory=directory,
+                    selftest_coordinator=coordinator,
+                    selftest_target=DriveTestTarget("nvme0n1", "/dev/nvme0n1", "serial", "model", "NVME", "NVME"),
+                )
+                supervisor.active_tasks[task.device] = task
+                task.report_path = supervisor._archive_diagnostic_report(task)
+                start = Mock(pid=42, returncode=0, stdout=Mock(read=AsyncMock(side_effect=[b"started\n", b""])),
+                             wait=AsyncMock(return_value=0))
+                abort = Mock(returncode=returncode, communicate=AsyncMock(return_value=(b"", b"abort failed")))
+                with (
+                    patch("src.process.supervisor.asyncio.create_subprocess_exec",
+                          new=AsyncMock(side_effect=[start, abort])) as create_process,
+                    patch.object(supervisor, "_capture_kernel_dmesg_delta", new=AsyncMock(return_value=[])),
+                ):
+                    worker = asyncio.create_task(supervisor._run_real_subprocess_worker(task, None, directory))
+                    for _ in range(1000):
+                        if task.test_command_accepted or worker.done():
+                            break
+                        await asyncio.sleep(0)
+                    self.assertTrue(task.test_command_accepted)
+                    await supervisor.abort_drive_task(task.device)
+                    self.assertEqual(create_process.call_args.args,
+                                     ("nvme", "device-self-test", "/dev/nvme0n1", "-s", "0xf"))
+                    if returncode:
+                        self.assertEqual(task.state, TaskState.RUNNING)
+                        task.state = TaskState.UNVERIFIED
+                        task.stop_event.set()
+                    await worker
+                self.assertEqual(task.state, TaskState.UNVERIFIED)
+                self.assertEqual(sum("Task Ended:" in line for line in task.log_buffer), 1)
+                report_path = task.report_path
+                assert report_path is not None
+                self.assertIn("UNVERIFIED", report_path.read_text())
+
+    async def test_existing_selftest_is_not_restarted(self):
+        with TemporaryDirectory() as directory:
+            supervisor = TaskSupervisor()
+            coordinator = SelfTestCoordinator(Mock())
+            coordinator._read_test_state = AsyncMock(
+                return_value=("IN_PROGRESS", "Extended self-test in progress", 40, "old")
+            )
+            task = DiagnosticDriveTask(
+                device="sda", device_path="/dev/sda", routine_type="smart_test",
+                cmd=["smartctl", "-t", "short", "/dev/sda"], state=TaskState.RUNNING,
+                start_time=datetime.now(), report_output_directory=directory,
+                selftest_target=DriveTestTarget("sda", "/dev/sda", "serial", "model"),
+                selftest_coordinator=coordinator,
+            )
+            task.report_path = supervisor._archive_diagnostic_report(task)
+            with (
+                patch("src.process.supervisor.asyncio.create_subprocess_exec", new=AsyncMock()) as create_process,
+                patch.object(supervisor, "_capture_kernel_dmesg_delta", new=AsyncMock(return_value=[])),
+            ):
+                await supervisor._run_real_subprocess_worker(task, None, directory)
+            create_process.assert_not_awaited()
+            self.assertEqual(task.state, TaskState.FAILED)
+            report_path = task.report_path
+            assert report_path is not None
+            self.assertIn("already in progress", report_path.read_text())
+
+    async def test_abort_during_baseline_prevents_starting_the_drive_test(self):
+        with TemporaryDirectory() as directory:
+            supervisor = TaskSupervisor()
+            coordinator = SelfTestCoordinator(Mock())
+            baseline_started = asyncio.Event()
+            release_baseline = asyncio.Event()
+
+            async def read_baseline(*args):
+                baseline_started.set()
+                await release_baseline.wait()
+                return "PASSED", "Short completed", 100, "# 1 Short old"
+
+            coordinator._read_test_state = AsyncMock(side_effect=read_baseline)
+            task = DiagnosticDriveTask(
+                device="sda", device_path="/dev/sda", routine_type="smart_test",
+                cmd=["smartctl", "-t", "short", "/dev/sda"], state=TaskState.RUNNING,
+                start_time=datetime.now(), report_output_directory=directory,
+                selftest_target=DriveTestTarget("sda", "/dev/sda", "serial", "model"),
+                selftest_coordinator=coordinator,
+            )
+            supervisor.active_tasks[task.device] = task
+            task.report_path = supervisor._archive_diagnostic_report(task)
+            with (
+                patch("src.process.supervisor.asyncio.create_subprocess_exec", new=AsyncMock()) as create_process,
+                patch.object(supervisor, "_capture_kernel_dmesg_delta", new=AsyncMock(return_value=[])),
+            ):
+                worker = asyncio.create_task(supervisor._run_real_subprocess_worker(task, None, directory))
+                await baseline_started.wait()
+                abort = asyncio.create_task(supervisor.abort_drive_task(task.device))
+                await asyncio.sleep(0)
+                release_baseline.set()
+                await asyncio.gather(worker, abort)
+            create_process.assert_not_awaited()
+            self.assertEqual(task.state, TaskState.ABORTED)
+
+    async def test_nvme_worker_is_not_finished_by_start_command_and_unverified_can_be_cleared(self):
+        supervisor = TaskSupervisor()
+        task = DiagnosticDriveTask(
+            device="nvme0n1", device_path="/dev/nvme0n1", routine_type="nvme_test",
+            state=TaskState.RUNNING, process=Mock(returncode=0),
+        )
+        supervisor.active_tasks[task.device] = task
+        supervisor.get_all_tasks()
+        self.assertEqual(task.state, TaskState.RUNNING)
+        task.state = TaskState.UNVERIFIED
+        self.assertEqual(supervisor.clear_finished_tasks(), 1)
+
 
 class TestReportOutputIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_storage_report_uses_configured_reports_directory_owner(self):
@@ -98,6 +480,7 @@ class TestReportOutputIntegration(unittest.IsolatedAsyncioTestCase):
             generator.config_mgr = SimpleNamespace(config=SimpleNamespace(
                 system=SystemConfig(report_output_directory=directory),
                 notifications=SimpleNamespace(email_on_alarm_only=False),
+                smart_selftest=SimpleNamespace(long_test_mode=1),
             ))
             snapshot = StorageReportSnapshot(meta=SystemReportMeta(hostname="nas"))
             generator.collector = SimpleNamespace(collect_snapshot=AsyncMock(return_value=snapshot))
@@ -281,6 +664,7 @@ class TestReportRetentionIntegration(unittest.IsolatedAsyncioTestCase):
             manager = SimpleNamespace(config=SimpleNamespace(
                 system=config,
                 notifications=SimpleNamespace(email_on_alarm_only=False),
+                smart_selftest=SimpleNamespace(long_test_mode=1),
             ))
             snapshot = StorageReportSnapshot(meta=SystemReportMeta(hostname="nas"))
             collector = SimpleNamespace(collect_snapshot=AsyncMock(return_value=snapshot))

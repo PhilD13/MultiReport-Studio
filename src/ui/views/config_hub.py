@@ -460,10 +460,13 @@ def render_quickstart_wizard(config_mgr: ConfigManager, chassis_engine: ChassisE
 
         ui.label("3. Routine Report Schedule").classes("font-bold text-sm text-slate-700 mt-2")
         with ui.row().classes("w-full gap-4 items-center"):
-            ui.select(["Daily", "Weekly", "Disabled"], value=sys_cfg.schedule_mode, label="Frequency").bind_value(sys_cfg, "schedule_mode").classes("w-44").props("dense outlined")
+            ui.select(["Daily", "Weekly", "Disabled"], value=sys_cfg.schedule_mode, label="Report Frequency").bind_value(sys_cfg, "schedule_mode").classes("w-44").props("dense outlined")
             ui.input("Delivery Time (24h HH:MM)", value=sys_cfg.schedule_time).bind_value(sys_cfg, "schedule_time").classes("w-44").props("dense outlined")
             ui.switch("Auto-Send Email on Schedule", value=sys_cfg.schedule_auto_email).bind_value(sys_cfg, "schedule_auto_email").props("dense color=blue")
 
+        ui.label("Automatic SMART testing is configured separately under S.M.A.R.T. & MultiReport.").classes(
+            "text-xs text-slate-500"
+        )
         with ui.row().classes("justify-end w-full gap-3 mt-4 border-t pt-3"):
             def apply_quickstart():
                 config_mgr.save()

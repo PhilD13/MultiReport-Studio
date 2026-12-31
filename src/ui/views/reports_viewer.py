@@ -99,6 +99,8 @@ def render_reports_view(config_mgr: ConfigManager) -> Callable[[], None]:
                     routine_label = "Destructive Burn-In"
                 elif "lba_slam" in p.name:
                     routine_label = "LBA Slam"
+                elif "nvme_test" in p.name:
+                    routine_label = "NVMe Self-Test"
                 elif "smart" in p.name:
                     routine_label = "SMART Test"
 

@@ -272,6 +272,12 @@ class TestStateCacheManager(unittest.TestCase):
         self.assertEqual(state["last_run_date"], "2026-12-18")
         self.assertEqual(state["schedule_metadata"]["input_fingerprint"], "fingerprint")
 
+    def test_manual_report_does_not_overwrite_automatic_run_date(self):
+        StateCacheManager.save_scheduler_state("2026-12-18", automatic_run_date="2026-12-18")
+        StateCacheManager.save_scheduler_state("2026-12-19", status="Manual report")
+        state = StateCacheManager.load_scheduler_state()
+        self.assertEqual(state["last_automatic_run_date"], "2026-12-18")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,7 @@ from typing import Optional, Callable, Any, Dict, List, Tuple
 from src.config.manager import ConfigManager
 from src.hal.base import StorageHardwareBackend, DiskTelemetry, PoolTelemetry
 from src.core.cache import StateCacheManager
-from src.core.selftest import SelfTestConfig, SelfTestCoordinator, TestResult
+from src.core.selftest import DailyTestPlan, SelfTestConfig, SelfTestCoordinator, TestResult
 from src.core.reporting.models import ReportTestResult
 from src.utils.notifications import EmailNotifier
 
@@ -31,11 +31,15 @@ class AutomatedScheduler:
         self.config_mgr = config_mgr
         self.hal = hal
         self._running: bool = False
+        self._run_lock = asyncio.Lock()
         self.last_checked_time: Optional[str] = None
 
         # Load persistent state from disk cache on initialization
         state = StateCacheManager.load_scheduler_state()
         self.last_run_date: Optional[str] = state.get("last_run_date")
+        self.last_automatic_run_date: Optional[str] = state.get(
+            "last_automatic_run_date", self.last_run_date
+        )
         self.last_run_status: str = state.get("last_run_status", "Never")
         self.last_run_file: str = state.get("last_run_file", "")
 
@@ -66,6 +70,7 @@ class AutomatedScheduler:
                         today_str,
                         status=self.last_run_status,
                         report_file=latest.name,
+                        automatic_run_date=self.last_automatic_run_date or "",
                     )
                     logger.info(f"[Scheduler] Detected existing report for today on disk: {latest.name}")
                 break
@@ -226,6 +231,98 @@ class AutomatedScheduler:
         log_message = f"Long SMART test failure email {'sent' if success else 'not sent'}: {message}"
         logger.info(log_message)
 
+    @staticmethod
+    def _report_test_results(results: List[TestResult]) -> List[ReportTestResult]:
+        return [
+            ReportTestResult(
+                device=result.device,
+                serial=result.serial,
+                model=result.model,
+                test_type=result.test_type,
+                status=result.status,
+                message=result.message,
+                progress_percent=result.progress_percent,
+            )
+            for result in results
+        ]
+
+    async def run_manual_test_plan(
+        self,
+        coordinator: SelfTestCoordinator,
+        plan: DailyTestPlan,
+        send_email: bool,
+        log_callback: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[bool, str]:
+        """Run a manual plan and save its report without marking the scheduled run complete."""
+        if self._run_lock.locked():
+            return False, "Another test or report run is already in progress."
+        async with self._run_lock:
+            return await self._run_manual_test_plan(coordinator, plan, send_email, log_callback)
+
+    async def _run_manual_test_plan(
+        self,
+        coordinator: SelfTestCoordinator,
+        plan: DailyTestPlan,
+        send_email: bool,
+        log_callback: Optional[Callable[[str], None]],
+    ) -> Tuple[bool, str]:
+        from src.core.reporting.generator import ReportGenerator
+
+        started = time.monotonic()
+        results: List[TestResult] = []
+        notes: List[str] = []
+        execution_error = ""
+        try:
+            results = await coordinator.execute_plan(
+                plan,
+                dry_run=self.config_mgr.config.system.simulator_mode,
+                log_callback=log_callback,
+                on_long_failure=self.notify_long_test_failure,
+            )
+        except Exception as exc:
+            logger.exception("Manual SMART test plan failed")
+            execution_error = f"Manual SMART test plan failed: {exc}"
+            notes.append(execution_error)
+            if log_callback:
+                log_callback(execution_error)
+
+        issues = [result for result in results if result.status in {
+            "FAILED", "FAILED_TO_START", "ABORTED", "UNVERIFIED",
+        }]
+        for result in issues:
+            notes.append(
+                f"{result.device} ({result.test_type}): {result.status}"
+                + (f" — {result.message}" if result.message else "")
+            )
+        if any(result.status == "SIMULATED" for result in results):
+            notes.append("Simulator mode: tests were not started.")
+
+        minutes, seconds = divmod(int(time.monotonic() - started), 60)
+        try:
+            report_path, _, email_sent, status = await ReportGenerator(
+                self.config_mgr, self.hal
+            ).generate_report(
+                send_email=send_email,
+                log_callback=log_callback,
+                self_test_results=self._report_test_results(results),
+                test_execution_time=f"{minutes} Minutes : {seconds} Seconds",
+                self_test_notes=notes,
+                ignore_alarm_only=send_email,
+            )
+        except Exception as exc:
+            logger.exception("Could not save manual SMART test report")
+            message = f"Could not save the manual test report: {exc}"
+            return False, f"{execution_error}; {message}" if execution_error else message
+
+        message = f"Report saved: {report_path.name}. {status}"
+        if execution_error:
+            return False, f"{execution_error}. {message}"
+        if issues:
+            return False, f"Some tests failed or could not be verified. {message}"
+        if send_email and not email_sent:
+            return False, message
+        return True, message
+
     async def start(self):
         """Starts the persistent background scheduling loop."""
         if self._running:
@@ -247,74 +344,95 @@ class AutomatedScheduler:
         config = self.config_mgr.config
         sys_cfg = config.system
 
-        if sys_cfg.schedule_mode == "Disabled":
-            return
-
         now = datetime.now()
         today_str = now.strftime("%Y-%m-%d")
-        current_dow_str = str(now.isoweekday())  # 1 = Mon, 7 = Sun
         self.last_checked_time = now.strftime("%Y-%m-%d %H:%M:%S")
 
-        # 1. Has a report already run or been acknowledged today?
-        if self.last_run_date == today_str:
+        if self.last_automatic_run_date == today_str:
             return
 
-        # Parse target schedule time (e.g. "08:00")
+        tests_due = self._tests_due(config, now)
+        report_due = self._is_report_day(sys_cfg, now)
+        if not tests_due and not report_due:
+            return
+
         try:
             target_hour, target_minute = map(int, sys_cfg.schedule_time.split(":"))
-        except Exception:
-            target_hour, target_minute = 8, 0
-
-        target_dt_today = now.replace(
-            hour=target_hour, minute=target_minute, second=0, microsecond=0
-        )
-        window_end = target_dt_today + timedelta(minutes=15)
-
-        # 2. Check if today is an authorized execution day
-        is_authorized_day = (
-            sys_cfg.schedule_mode == "Daily" or
-            (sys_cfg.schedule_mode == "Weekly" and current_dow_str in sys_cfg.schedule_days)
-        )
-
-        if not is_authorized_day:
+            target_dt_today = now.replace(hour=target_hour, minute=target_minute, second=0, microsecond=0)
+        except (ValueError, TypeError):
+            logger.error("Invalid scheduled execution time: %r", sys_cfg.schedule_time)
             return
 
-        # 3. Check if we are inside the active 15-minute schedule window (e.g. 08:00 - 08:15)
+        window_end = target_dt_today + timedelta(minutes=15)
         is_in_window = target_dt_today <= now < window_end
 
-        if is_in_window:
-            logger.info(f"[Scheduler] Triggering scheduled report for {today_str} within active window ({sys_cfg.schedule_time})")
-            self.last_run_date = today_str
-            StateCacheManager.save_scheduler_state(today_str, status="Running")
-            await self.trigger_scheduled_run()
+        if not is_in_window and now < window_end:
+            return
+        should_run = is_in_window or sys_cfg.schedule_catchup_missed
+        status = "Running" if should_run else "Suppressed on startup (window passed, catch-up disabled)"
+        if not StateCacheManager.save_scheduler_state(
+            today_str, status=status, automatic_run_date=today_str
+        ):
+            logger.error("Cannot persist automatic run state; refusing to start tests.")
+            return
+        self.last_automatic_run_date = today_str
+        self.last_run_date = today_str
+        self.last_run_status = status
+        if should_run:
+            await self.trigger_scheduled_run(automatic=True)
+        else:
+            logger.info("[Scheduler] %s", status)
 
-        # 4. Outside the window and past the scheduled time (e.g. container rebooted at 14:00)
-        elif now >= window_end:
-            if sys_cfg.schedule_catchup_missed:
-                logger.info(f"[Scheduler] Executing missed catch-up report for {today_str} (Target was {sys_cfg.schedule_time})")
-                self.last_run_date = today_str
-                StateCacheManager.save_scheduler_state(today_str, status="Catch-up on boot")
-                await self.trigger_scheduled_run()
-            else:
-                # Suppress on boot to prevent inbox spamming; wait for next scheduled window
-                self.last_run_date = today_str
-                self.last_run_status = f"Suppressed on startup (window passed, catch-up disabled)"
-                StateCacheManager.save_scheduler_state(today_str, status=self.last_run_status)
-                logger.info(
-                    f"[Scheduler] Container booted past schedule window ({sys_cfg.schedule_time}). "
-                    f"Boot catch-up is disabled; acknowledged today without sending email."
-                )
+    @staticmethod
+    def _is_report_day(sys_cfg, now: datetime) -> bool:
+        return sys_cfg.schedule_mode == "Daily" or (
+            sys_cfg.schedule_mode == "Weekly" and str(now.isoweekday()) in sys_cfg.schedule_days
+        )
+
+    @staticmethod
+    def _short_tests_paused(smart_cfg, now: datetime) -> bool:
+        until = smart_cfg.short_test_paused_until
+        return until is not None and now.astimezone() < until.astimezone()
+
+    @classmethod
+    def _tests_due(cls, config, now: datetime) -> bool:
+        if not config.system.automatic_tests_enabled:
+            return False
+        test_config = SelfTestConfig.from_model(config.smart_selftest)
+        day = now.isoweekday()
+        return (
+            test_config.short_test_mode != 3
+            and day in test_config.short_days_of_week
+            and not cls._short_tests_paused(config.smart_selftest, now)
+        ) or (
+            test_config.long_test_mode != 3 and day in test_config.long_days_of_week
+        )
 
     async def trigger_scheduled_run(
         self,
         force_email: bool = False,
         log_callback: Optional[Callable[[str], None]] = None,
+        automatic: bool = False,
     ) -> bool:
         """Runs scheduled SMART tests, compiles the report, and optionally emails it."""
+        if not automatic and self._run_lock.locked():
+            self.last_run_status = "Another test or report run is already in progress."
+            return False
+        async with self._run_lock:
+            return await self._run_scheduled_report(force_email, log_callback, automatic)
+
+    async def _run_scheduled_report(
+        self,
+        force_email: bool,
+        log_callback: Optional[Callable[[str], None]],
+        automatic: bool,
+    ) -> bool:
         sys_cfg = self.config_mgr.config.system
         now = datetime.now()
         today_str = now.strftime("%Y-%m-%d")
-        send_email = True if force_email else sys_cfg.schedule_auto_email
+        send_email = force_email or (
+            sys_cfg.schedule_auto_email and self._is_report_day(sys_cfg, now)
+        )
 
         def log(message: str) -> None:
             logger.info(message)
@@ -330,6 +448,12 @@ class AutomatedScheduler:
 
         try:
             selftest_cfg = SelfTestConfig.from_model(self.config_mgr.config.smart_selftest)
+            short_paused = automatic and self._short_tests_paused(self.config_mgr.config.smart_selftest, now)
+            if automatic and not sys_cfg.automatic_tests_enabled:
+                selftest_cfg.short_test_mode = 3
+                selftest_cfg.long_test_mode = 3
+            elif short_paused:
+                selftest_cfg.short_test_mode = 3
             coordinator = SelfTestCoordinator(self.hal, selftest_cfg)
             disks = await self.hal.get_disks()
             pools = await self.hal.get_zpools()
@@ -352,51 +476,81 @@ class AutomatedScheduler:
             )
 
             test_started_at = time.monotonic()
-            test_results = await coordinator.execute_plan(
-                plan,
-                dry_run=sys_cfg.simulator_mode,
-                log_callback=log,
-                on_long_failure=self.notify_long_test_failure,
-            )
+            execution_error = ""
+            try:
+                test_results = await coordinator.execute_plan(
+                    plan,
+                    dry_run=sys_cfg.simulator_mode,
+                    log_callback=log,
+                    on_long_failure=self.notify_long_test_failure,
+                )
+            except Exception as exc:
+                logger.exception("Scheduled SMART test plan failed")
+                execution_error = f"SMART test plan failed: {exc}"
+                log(execution_error)
+                test_results = []
             test_elapsed = int(time.monotonic() - test_started_at)
             test_minutes, test_seconds = divmod(test_elapsed, 60)
             test_execution_time = f"{test_minutes} Minutes : {test_seconds} Seconds"
-            report_test_results = [
-                ReportTestResult(
-                    device=result.device,
-                    serial=result.serial,
-                    model=result.model,
-                    test_type=result.test_type,
-                    status=result.status,
-                    message=result.message,
-                    progress_percent=result.progress_percent,
-                )
-                for result in test_results
-            ]
+            report_test_results = self._report_test_results(test_results)
+            notes = []
+            if execution_error:
+                notes.append(execution_error)
+            for name, mode, days, targets in (
+                ("Short", selftest_cfg.short_test_mode, selftest_cfg.short_days_of_week, plan.short_test_drives),
+                ("Long", selftest_cfg.long_test_mode, selftest_cfg.long_days_of_week, plan.long_test_drives),
+            ):
+                if name == "Short" and short_paused and sys_cfg.automatic_tests_enabled:
+                    notes.append(
+                        f"Short tests are paused until "
+                        f"{self.config_mgr.config.smart_selftest.short_test_paused_until:%Y-%m-%d %H:%M %Z}."
+                    )
+                elif mode == 3:
+                    notes.append(f"{name} tests are disabled.")
+                elif now.isoweekday() not in days:
+                    notes.append(f"{name} tests are not scheduled today.")
+                elif not targets:
+                    notes.append(f"No {name.lower()} tests were selected today.")
+            notes.extend(f"{serial}: {reason}" for serial, reason in plan.skipped_drives.items())
+            issues = [result for result in test_results if result.status in {
+                "FAILED", "FAILED_TO_START", "ABORTED", "UNVERIFIED",
+            }]
+            notes.extend(
+                f"{result.device} ({result.test_type}): {result.status}"
+                + (f" — {result.message}" if result.message else "")
+                for result in issues
+            )
+            if any(result.status == "SIMULATED" for result in test_results):
+                notes.append("Simulator mode: tests were not started.")
 
-            report_path, _, _, status_msg = await generator.generate_report(
+            report_path, _, email_sent, status_msg = await generator.generate_report(
                 send_email=send_email,
                 log_callback=log,
                 self_test_results=report_test_results,
                 test_execution_time=test_execution_time,
+                self_test_notes=notes,
+                ignore_alarm_only=force_email,
             )
             self.last_run_date = today_str
-            self.last_run_status = status_msg
+            problem = execution_error or ("Some tests failed or could not be verified" if issues else "")
+            self.last_run_status = f"{problem}. {status_msg}" if problem else status_msg
             self.last_run_file = report_path.name
 
             # Persist state to disk
             StateCacheManager.save_scheduler_state(
                 date_str=today_str,
-                status=status_msg,
+                status=self.last_run_status,
                 report_file=report_path.name,
+                automatic_run_date=self.last_automatic_run_date or "",
             )
             logger.info(f"Scheduled Native Report completed: {self.last_run_status} -> {report_path.name}")
-            return True
+            return not problem and (not force_email or email_sent)
         except Exception as e:
             self.last_run_status = f"FAILED: {e}"
             StateCacheManager.save_scheduler_state(
                 date_str=today_str,
                 status=self.last_run_status,
+                automatic_run_date=self.last_automatic_run_date or "",
             )
             logger.error(f"Scheduled Native Report error: {e}")
             return False
@@ -406,33 +560,18 @@ class AutomatedScheduler:
         config = self.config_mgr.config
         sys_cfg = config.system
 
-        if sys_cfg.schedule_mode == "Disabled":
-            return "Scheduler is Disabled"
-
         try:
             now = datetime.now()
             target_hour, target_minute = map(int, sys_cfg.schedule_time.split(":"))
-
             candidates = []
-            if sys_cfg.schedule_mode == "Daily":
-                for day_offset in range(1, 3):
-                    target_dt = (now + timedelta(days=day_offset)).replace(
-                        hour=target_hour, minute=target_minute, second=0, microsecond=0
-                    )
+            for day_offset in range(0, 8):
+                target_dt = (now + timedelta(days=day_offset)).replace(
+                    hour=target_hour, minute=target_minute, second=0, microsecond=0
+                )
+                if target_dt > now and (
+                    self._tests_due(config, target_dt) or self._is_report_day(sys_cfg, target_dt)
+                ):
                     candidates.append(target_dt)
-
-                # Also check today if now is still before today's window
-                target_today = now.replace(hour=target_hour, minute=target_minute, second=0, microsecond=0)
-                if now < target_today:
-                    candidates.append(target_today)
-
-            elif sys_cfg.schedule_mode == "Weekly":
-                for day_offset in range(0, 8):
-                    target_dt = (now + timedelta(days=day_offset)).replace(
-                        hour=target_hour, minute=target_minute, second=0, microsecond=0
-                    )
-                    if str(target_dt.isoweekday()) in sys_cfg.schedule_days and target_dt > now:
-                        candidates.append(target_dt)
 
             if candidates:
                 next_dt = min(candidates)

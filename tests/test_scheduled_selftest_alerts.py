@@ -1,13 +1,15 @@
 import asyncio
 import json
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from src.config.models import MasterConfig, NotificationConfig
 from src.core.selftest import DailyTestPlan, DriveTestTarget, SelfTestConfig, SelfTestCoordinator, TestResult
 from src.hal.base import DiskTelemetry, PoolTelemetry
 from src.hal.simulator import SimulatorBackend
+from src.process.scheduler import AutomatedScheduler
 from src.utils.notifications import EmailNotifier
 
 
@@ -19,6 +21,211 @@ class _CompletedProcess:
 
     async def communicate(self):
         return self.output, b""
+
+
+class TestIndependentScheduling(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.config = MasterConfig()
+        self.config.system.schedule_mode = "Weekly"
+        self.config.system.schedule_days = ["1"]
+        self.config.system.schedule_time = "08:00"
+        self.config.smart_selftest.short_days_of_week = "3"
+        self.config.smart_selftest.long_days_of_week = "3"
+        self.scheduler = AutomatedScheduler.__new__(AutomatedScheduler)
+        self.scheduler._run_lock = asyncio.Lock()
+        self.scheduler.config_mgr = Mock(config=self.config)
+        self.scheduler.hal = Mock()
+        self.scheduler.last_automatic_run_date = None
+        self.scheduler.last_run_date = None
+        self.scheduler.last_run_status = ""
+        self.scheduler.last_run_file = ""
+        self.now = datetime(2026, 12, 30, 8, 5)
+
+    async def test_test_day_runs_when_it_is_not_an_email_day(self):
+        with (
+            patch("src.process.scheduler.datetime") as clock,
+            patch("src.process.scheduler.StateCacheManager.save_scheduler_state", return_value=True),
+            patch.object(self.scheduler, "trigger_scheduled_run", new_callable=AsyncMock) as trigger,
+        ):
+            clock.now.return_value = self.now
+            await self.scheduler._check_and_trigger()
+            trigger.assert_awaited_once_with(automatic=True)
+            await self.scheduler._check_and_trigger()
+            trigger.assert_awaited_once()
+
+    async def test_report_day_runs_when_no_test_day_is_selected(self):
+        self.config.system.schedule_days = ["3"]
+        self.config.smart_selftest.short_days_of_week = "1"
+        self.config.smart_selftest.long_days_of_week = "1"
+        with (
+            patch("src.process.scheduler.datetime") as clock,
+            patch("src.process.scheduler.StateCacheManager.save_scheduler_state", return_value=True),
+            patch.object(self.scheduler, "trigger_scheduled_run", new_callable=AsyncMock) as trigger,
+        ):
+            clock.now.return_value = self.now
+            await self.scheduler._check_and_trigger()
+        trigger.assert_awaited_once_with(automatic=True)
+
+    async def test_disabled_report_schedule_does_not_disable_enabled_tests(self):
+        self.config.system.schedule_mode = "Disabled"
+        with (
+            patch("src.process.scheduler.datetime") as clock,
+            patch("src.process.scheduler.StateCacheManager.save_scheduler_state", return_value=True),
+            patch.object(self.scheduler, "trigger_scheduled_run", new_callable=AsyncMock) as trigger,
+        ):
+            clock.now.return_value = self.now
+            await self.scheduler._check_and_trigger()
+        trigger.assert_awaited_once_with(automatic=True)
+
+    async def test_short_pause_resumes_after_expiry_without_blocking_long_tests(self):
+        self.config.system.schedule_mode = "Disabled"
+        self.config.smart_selftest.long_days_of_week = "1"
+        self.config.smart_selftest.short_test_paused_until = self.now + timedelta(days=1)
+        with (
+            patch("src.process.scheduler.datetime") as clock,
+            patch("src.process.scheduler.StateCacheManager.save_scheduler_state", return_value=True),
+            patch.object(self.scheduler, "trigger_scheduled_run", new_callable=AsyncMock) as trigger,
+        ):
+            clock.now.return_value = self.now
+            await self.scheduler._check_and_trigger()
+            trigger.assert_not_awaited()
+
+            self.config.smart_selftest.long_days_of_week = "3"
+            await self.scheduler._check_and_trigger()
+            trigger.assert_awaited_once_with(automatic=True)
+
+            self.scheduler.last_automatic_run_date = None
+            self.config.smart_selftest.long_days_of_week = "1"
+            self.config.smart_selftest.short_test_paused_until = self.now - timedelta(seconds=1)
+            await self.scheduler._check_and_trigger()
+            self.assertEqual(trigger.await_count, 2)
+
+    async def test_no_start_when_automatic_state_cannot_be_saved(self):
+        with (
+            patch("src.process.scheduler.datetime") as clock,
+            patch("src.process.scheduler.StateCacheManager.save_scheduler_state", return_value=False),
+            patch.object(self.scheduler, "trigger_scheduled_run", new_callable=AsyncMock) as trigger,
+        ):
+            clock.now.return_value = self.now
+            await self.scheduler._check_and_trigger()
+        trigger.assert_not_awaited()
+        self.assertIsNone(self.scheduler.last_automatic_run_date)
+
+    async def test_manual_run_does_not_suppress_automatic_run(self):
+        self.scheduler.last_run_date = self.now.strftime("%Y-%m-%d")
+        with (
+            patch("src.process.scheduler.datetime") as clock,
+            patch("src.process.scheduler.StateCacheManager.save_scheduler_state", return_value=True),
+            patch.object(self.scheduler, "trigger_scheduled_run", new_callable=AsyncMock) as trigger,
+        ):
+            clock.now.return_value = self.now
+            await self.scheduler._check_and_trigger()
+        trigger.assert_awaited_once_with(automatic=True)
+
+    async def test_manual_run_is_rejected_while_another_run_is_active(self):
+        await self.scheduler._run_lock.acquire()
+        try:
+            result = await self.scheduler.trigger_scheduled_run(force_email=True)
+            self.assertFalse(result)
+            self.assertIn("already in progress", self.scheduler.last_run_status)
+        finally:
+            self.scheduler._run_lock.release()
+
+    def test_restart_preserves_separate_automatic_day_after_manual_report(self):
+        state = {
+            "last_run_date": "2026-12-30",
+            "last_automatic_run_date": "2026-12-29",
+        }
+        with (
+            patch("src.process.scheduler.StateCacheManager.load_scheduler_state", return_value=state),
+            patch.object(AutomatedScheduler, "_audit_todays_existing_reports"),
+        ):
+            scheduler = AutomatedScheduler(Mock(config=self.config), Mock())
+        self.assertEqual(scheduler.last_automatic_run_date, "2026-12-29")
+
+    def test_legacy_scheduler_state_prevents_duplicate_test_after_upgrade(self):
+        with (
+            patch("src.process.scheduler.StateCacheManager.load_scheduler_state", return_value={
+                "last_run_date": "2026-12-30",
+            }),
+            patch.object(AutomatedScheduler, "_audit_todays_existing_reports"),
+        ):
+            scheduler = AutomatedScheduler(Mock(config=self.config), Mock())
+        self.assertEqual(scheduler.last_automatic_run_date, "2026-12-30")
+
+    async def test_automatic_report_uses_email_day_and_explains_unscheduled_tests(self):
+        self.config.system.schedule_days = ["3"]
+        self.config.smart_selftest.short_days_of_week = "1"
+        self.config.smart_selftest.long_days_of_week = "1"
+        self.scheduler.hal.get_disks = AsyncMock(return_value=[])
+        self.scheduler.hal.get_zpools = AsyncMock(return_value=[])
+        self.scheduler._prepare_test_schedule = AsyncMock(return_value=({}, "available", {}))
+        plan = DailyTestPlan(date_str="2026-12-30", day_name="Wednesday", day_of_week=3)
+        coordinator = Mock()
+        coordinator.plan_tests.return_value = plan
+        coordinator.execute_plan = AsyncMock(return_value=[])
+        generator = Mock()
+        generator.generate_report = AsyncMock(return_value=(
+            Path("report.html"), None, True, "Sent",
+        ))
+        with (
+            patch("src.process.scheduler.datetime") as clock,
+            patch("src.process.scheduler.SelfTestCoordinator", return_value=coordinator),
+            patch("src.core.reporting.generator.ReportGenerator", return_value=generator),
+            patch("src.process.scheduler.StateCacheManager.save_scheduler_state", return_value=True),
+        ):
+            clock.now.return_value = self.now
+            self.assertTrue(await self.scheduler.trigger_scheduled_run(automatic=True))
+        kwargs = generator.generate_report.await_args.kwargs
+        self.assertTrue(kwargs["send_email"])
+        self.assertIn("Short tests are not scheduled today.", kwargs["self_test_notes"])
+        self.assertIn("Long tests are not scheduled today.", kwargs["self_test_notes"])
+
+    async def test_report_indicates_automatic_short_test_pause(self):
+        self.config.system.schedule_days = ["3"]
+        self.config.smart_selftest.short_test_paused_until = self.now + timedelta(days=1)
+        self.scheduler.hal.get_disks = AsyncMock(return_value=[])
+        self.scheduler.hal.get_zpools = AsyncMock(return_value=[])
+        self.scheduler._prepare_test_schedule = AsyncMock(return_value=({}, "available", {}))
+        coordinator = Mock()
+        coordinator.plan_tests.return_value = DailyTestPlan(
+            date_str="2026-12-30", day_name="Wednesday", day_of_week=3
+        )
+        coordinator.execute_plan = AsyncMock(return_value=[])
+        generator = Mock()
+        generator.generate_report = AsyncMock(return_value=(Path("report.html"), None, True, "Sent"))
+        with (
+            patch("src.process.scheduler.datetime") as clock,
+            patch("src.process.scheduler.SelfTestCoordinator", return_value=coordinator) as make_coordinator,
+            patch("src.core.reporting.generator.ReportGenerator", return_value=generator),
+            patch("src.process.scheduler.StateCacheManager.save_scheduler_state", return_value=True),
+        ):
+            clock.now.return_value = self.now
+            self.assertTrue(await self.scheduler.trigger_scheduled_run(automatic=True))
+        self.assertEqual(make_coordinator.call_args.args[1].short_test_mode, 3)
+        notes = generator.generate_report.await_args.kwargs["self_test_notes"]
+        self.assertTrue(any("Short tests are paused until" in note for note in notes))
+
+    async def test_automatic_test_day_does_not_email_on_other_report_day(self):
+        self.scheduler.hal.get_disks = AsyncMock(return_value=[])
+        self.scheduler.hal.get_zpools = AsyncMock(return_value=[])
+        self.scheduler._prepare_test_schedule = AsyncMock(return_value=({}, "available", {}))
+        coordinator = Mock()
+        coordinator.plan_tests.return_value = DailyTestPlan(
+            date_str="2026-12-30", day_name="Wednesday", day_of_week=3
+        )
+        coordinator.execute_plan = AsyncMock(return_value=[])
+        generator = Mock()
+        generator.generate_report = AsyncMock(return_value=(Path("report.html"), None, False, "Skipped"))
+        with (
+            patch("src.process.scheduler.datetime") as clock,
+            patch("src.process.scheduler.SelfTestCoordinator", return_value=coordinator),
+            patch("src.core.reporting.generator.ReportGenerator", return_value=generator),
+            patch("src.process.scheduler.StateCacheManager.save_scheduler_state", return_value=True),
+        ):
+            clock.now.return_value = self.now
+            self.assertTrue(await self.scheduler.trigger_scheduled_run(automatic=True))
+        self.assertFalse(generator.generate_report.await_args.kwargs["send_email"])
 
 
 class TestScheduledSelfTestAlerts(unittest.IsolatedAsyncioTestCase):
@@ -122,6 +329,23 @@ class TestScheduledSelfTestAlerts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "ALREADY_RUNNING")
         self.assertEqual(result.progress_percent, 10.0)
         self.assertEqual(result.baseline_signature, "previous-result")
+
+    async def test_ata_running_without_percentage_has_unknown_progress(self):
+        target = DriveTestTarget(
+            name="sda", device_path="/dev/sda", serial="S", model="Disk",
+            interface_type="SATA",
+        )
+        status = {"ata_smart_data": {"self_test": {"status": {"string": "Self-test in progress"}}}}
+        with patch(
+            "src.core.selftest.coordinator.asyncio.create_subprocess_exec",
+            new=AsyncMock(side_effect=[
+                _CompletedProcess(json.dumps(status).encode()),
+                _CompletedProcess(b""),
+            ]),
+        ):
+            state, _, progress, _ = await self.coordinator._read_test_state(target, "short")
+        self.assertEqual(state, "IN_PROGRESS")
+        self.assertIsNone(progress)
 
     async def test_short_duration_query_uses_ata_estimate_and_nvme_default(self):
         disks = [

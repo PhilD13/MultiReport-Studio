@@ -123,6 +123,12 @@ class StorageHardwareBackend(ABC):
         """Returns raw parsed JSON representation of smartctl output."""
         pass
 
+    async def get_extended_selftest_log(
+        self, device_path: str, device_type: str, serial: str,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Returns an ATA extended self-test log or an explanation if unavailable."""
+        return None, "Extended self-test log is not supported by this backend."
+
     async def export_raw_smart(self, device_path: str, format_type: str = "json") -> Tuple[bool, str, bytes]:
         """
         Exports raw smartctl JSON or human-readable text output.

@@ -13,6 +13,8 @@ class LogSummary:
     last_passed: Optional[datetime] = None
     last_failed: bool = False   # the newest finished long test failed
     running: bool = False
+    log_available: bool = False
+    passed_without_date: bool = False
 
 
 @dataclass
@@ -41,7 +43,8 @@ def summarize_selftest_log(data: Dict[str, Any], now: datetime) -> LogSummary:
     """Reads the ATA, SAS or NVMe self-test log from `smartctl -j -a` output."""
     summary = LogSummary()
     power_on = (data.get("power_on_time") or {}).get("hours")
-    long_tests = []  # newest first: (outcome, lifetime hours)
+    nvme_power_on = (data.get("nvme_smart_health_information_log") or {}).get("power_on_hours", power_on)
+    long_tests = []  # newest first: (outcome, test hours, current hours, counter wraps)
 
     def outcome(code: Optional[int], failures: range) -> str:
         if code == 0:
@@ -51,39 +54,62 @@ def summarize_selftest_log(data: Dict[str, Any], now: datetime) -> LogSummary:
     ata = data.get("ata_smart_data", {}).get("self_test", {}).get("status", {})
     if "in progress" in str(ata.get("string", "")).lower():
         summary.running = True
-    for entry in data.get("ata_smart_self_test_log", {}).get("standard", {}).get("table", []):
-        if "extended" in str(entry.get("type", {}).get("string", "")).lower():
-            code = _value(entry, "status")
-            result = outcome(None if code is None else code >> 4, range(3, 9))
-            long_tests.append((result, entry.get("lifetime_hours")))
+    ata_log = data.get("ata_smart_self_test_log") or {}
+    ata_tests = []
+    for log_type in ("extended", "standard"):
+        table = (ata_log.get(log_type) or {}).get("table")
+        if not isinstance(table, list):
+            continue
+        summary.log_available = True
+        for entry in table:
+            if "extended" in str(entry.get("type", {}).get("string", "")).lower():
+                code = _value(entry, "status")
+                result = outcome(None if code is None else code >> 4, range(3, 9))
+                ata_tests.append((result, entry.get("lifetime_hours")))
+    if isinstance(power_on, int):
+        def ata_age(item):
+            hours = item[1]
+            age = (power_on - hours) % 65536 if isinstance(hours, int) else power_on + 1
+            return age if age <= power_on else power_on + 1
+
+        ata_tests.sort(key=ata_age)
+    long_tests.extend((result, hours, power_on, True) for result, hours in ata_tests)
 
     index = 0
     while isinstance(entry := data.get(f"scsi_self_test_{index}"), dict):
+        summary.log_available = True
         code = _value(entry, "result")
         if code == 15:
             summary.running = True
         elif "long" in str(entry.get("code", {}).get("string", "")).lower():
             hours = (entry.get("power_on_time") or {}).get("hours")
-            long_tests.append((outcome(code, range(3, 8)), hours))
+            long_tests.append((outcome(code, range(3, 8)), hours, power_on, True))
         index += 1
 
-    nvme = data.get("nvme_self_test_log", {})
+    nvme = data.get("nvme_self_test_log") or {}
+    summary.log_available = summary.log_available or isinstance(nvme.get("table"), list)
     if _value(nvme, "current_self_test_operation"):
         summary.running = True
     for entry in nvme.get("table", []):
         if _value(entry, "self_test_code") == 2:
             result = outcome(_value(entry, "self_test_result"), range(5, 8))
-            long_tests.append((result, entry.get("power_on_hours")))
+            long_tests.append((result, entry.get("power_on_hours"), nvme_power_on, False))
 
-    finished = [result for result, _ in long_tests if result != "other"]
+    finished = [result for result, _, _, _ in long_tests if result != "other"]
     summary.last_failed = bool(finished) and finished[0] == "failed"
-    for result, hours in long_tests:
-        if result == "passed" and isinstance(hours, int) and isinstance(power_on, int):
-            # ATA and SAS logs store the hour counter in 16 bits, so it wraps at 65536.
-            age = (power_on - hours) % 65536
-            if age <= power_on:
-                summary.last_passed = now - timedelta(hours=age)
-                break
+    for result, hours, current_hours, wraps in long_tests:
+        if result == "passed":
+            summary.passed_without_date = True
+            if isinstance(hours, int) and isinstance(current_hours, int) and hours >= 0 and current_hours >= 0:
+                age = ((current_hours - hours) % 65536) if wraps else current_hours - hours
+                if 0 <= age <= current_hours:
+                    try:
+                        summary.last_passed = now - timedelta(hours=age)
+                    except OverflowError:
+                        pass
+                    else:
+                        summary.passed_without_date = False
+            break
     return summary
 
 
@@ -147,6 +173,7 @@ async def build_preview(
     queue = q.SelfTestQueue(settings)
     drives: List[q.QueueDrive] = []
     info: Dict[str, PreviewRow] = {}
+    history_notices: List[str] = []
     for disk in disks:
         if disk.drive_type in ("RAM", "VIRTUAL"):
             continue
@@ -158,8 +185,39 @@ async def build_preview(
         drives.append(drive)
 
         log = LogSummary()
-        if not disk.is_standby:
-            log = summarize_selftest_log(await hal.get_raw_smart(disk.device_path), now)
+        if disk.is_standby:
+            missing = "Not checked (standby)"
+        else:
+            data = await hal.get_raw_smart(disk.device_path)
+            ata_log = data.get("ata_smart_self_test_log") or {}
+            device_data = data.get("device") or {}
+            extended_unavailable = False
+            if (data and (ata_log or str(device_data.get("protocol", "")).upper() == "ATA")
+                    and "extended" not in ata_log):
+                serial = data.get("serial_number") or device_data.get("serial_number") or ""
+                extended, error = await hal.get_extended_selftest_log(
+                    disk.device_path, device_data.get("type", ""), serial,
+                )
+                if extended is not None:
+                    data = dict(data)
+                    data["ata_smart_self_test_log"] = {**ata_log, "extended": extended}
+                else:
+                    extended_unavailable = True
+                    history_notices.append(
+                        f"{disk.serial}: Extended self-test history unavailable: "
+                        f"{error or 'No explanation supplied by the backend'}. "
+                        "The preview uses any available standard log."
+                    )
+            log = summarize_selftest_log(data, now)
+            missing = (
+                "SMART data unavailable" if not data else
+                "Self-test log unavailable" if not log.log_available else
+                "Passed; date unavailable" if log.passed_without_date else
+                "No passed long test in standard log" if extended_unavailable else
+                "No passed long test found"
+            )
+        if disk.is_standby or not log.log_available:
+            history_notices.append(f"{disk.serial}: {missing}; the preview may be incomplete.")
         passed = max(filter(None, (log.last_passed, _history_passed(history, disk.serial))), default=None)
         if passed:
             queue.state_for(disk.serial).last_passed = passed.isoformat()
@@ -169,7 +227,7 @@ async def build_preview(
             queue.mark_started(drive, now, manual=True)
         info[disk.serial] = PreviewRow(
             disk.serial, disk.name, array or "—", group,
-            passed.strftime("%Y-%m-%d") if passed else "No record", "Test running now",
+            passed.strftime("%Y-%m-%d") if passed else missing, "Test running now",
         )
 
     decision = queue.plan(drives, arrays, now)
@@ -181,7 +239,7 @@ async def build_preview(
 
     running = [s for s, row in info.items() if row.status == "Test running now"]
     waiting = sorted(decision.waiting, key=lambda s: decision.waiting[s] == "Tested recently.")
-    notices = [f"{n.serial}: {n.message}" for n in decision.notices]
+    notices = history_notices + [f"{n.serial}: {n.message}" for n in decision.notices]
     if pools and schedule_status == "unavailable":
         notices.insert(0, "TrueNAS scrub schedules could not be fully read; see the container log.")
     elif pools and schedule_status == "not_applicable":
