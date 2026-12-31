@@ -312,6 +312,15 @@ class SelfTestCoordinator:
         except (TypeError, ValueError):
             threshold_days = 0
 
+        # TrueNAS scrubs once the last one is threshold - 1 days old. 25.10 counts from
+        # its start and newer releases from its end; the start never predicts late.
+        min_age_seconds = max(0, threshold_days - 1) * 86400
+        last_scrub_start: Optional[float] = None
+        if pool is not None and pool.last_scrub_timestamp is not None:
+            last_scrub_start = pool.last_scrub_timestamp - cls._scrub_duration_seconds(
+                pool.last_scrub_duration
+            )
+
         for day_offset in range(0, 370):
             candidate_date = (now + timedelta(days=day_offset)).date()
             if candidate_date.isoweekday() != day:
@@ -326,14 +335,21 @@ class SelfTestCoordinator:
             if candidate <= now:
                 continue
             if (
-                threshold_days > 0
-                and pool is not None
-                and pool.last_scrub_timestamp is not None
-                and (candidate.timestamp() - pool.last_scrub_timestamp) < threshold_days * 86400
+                last_scrub_start is not None
+                and (candidate.timestamp() - last_scrub_start) < min_age_seconds
             ):
                 continue
             return candidate
         return None
+
+    @staticmethod
+    def _scrub_duration_seconds(duration: str) -> int:
+        """Parses zpool's "[D days ]HH:MM:SS"; unknown formats count as zero."""
+        match = re.fullmatch(r"(?:(\d+)\s+days?\s+)?(\d+):(\d+):(\d+)", duration.strip())
+        if not match:
+            return 0
+        days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+        return days * 86400 + hours * 3600 + minutes * 60 + seconds
 
     @staticmethod
     def _estimated_long_duration_minutes(target: DriveTestTarget) -> int:

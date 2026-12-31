@@ -48,6 +48,9 @@ Thumbs.db
 ACCESS_INFO.txt
 OPEN_WEB_UI.html
 
+# Local SMART engine prototype (reference only, never published)
+smart_hybrid/
+
 # Local Archives and Offline Image Bundles
 *.zip
 *.tar.gz

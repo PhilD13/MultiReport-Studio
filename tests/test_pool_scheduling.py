@@ -1,5 +1,6 @@
 import json
 import unittest
+from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 from src.core.selftest import SelfTestCoordinator
@@ -115,6 +116,31 @@ class TestPoolScheduling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schedules, {})
         self.assertEqual(status, "not_applicable")
         create_process.assert_not_awaited()
+
+    def _next_scrub(self, last_finished, duration, hour="0", minute="0"):
+        pool = self._pool()
+        pool.last_scrub_timestamp = last_finished.timestamp()
+        pool.last_scrub_duration = duration
+        schedule = {"day_of_week": "sun", "hour": hour, "minute": minute, "threshold_days": 35}
+        return SelfTestCoordinator._next_due_scrub_start(
+            datetime(2026, 12, 30, 18, 0), schedule, pool
+        )
+
+    def test_scrub_is_due_one_day_before_threshold(self):
+        cases = [
+            (datetime(2026, 12, 27, 8, 12, 52), "07:12:50", "1", "0", datetime(2027, 1, 31, 1, 0)),
+            (datetime(2026, 12, 20, 6, 8, 21), "06:08:19", "0", "0", datetime(2027, 1, 24, 0, 0)),
+            (datetime(2026, 12, 27, 0, 16, 39), "00:01:37", "0", "15", datetime(2027, 1, 31, 0, 15)),
+        ]
+        for last_finished, duration, hour, minute, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(self._next_scrub(last_finished, duration, hour, minute), expected)
+
+    def test_scrub_threshold_counts_from_start_of_long_scrub(self):
+        # Started Sun Dec 27 00:00 and ran for 30 hours.
+        next_scrub = self._next_scrub(datetime(2026, 12, 28, 6, 0), "1 days 06:00:00")
+
+        self.assertEqual(next_scrub, datetime(2027, 1, 31, 0, 0))
 
     def test_scrub_schedule_day_zero_maps_to_sunday(self):
         self.assertEqual(SelfTestCoordinator._parse_weekday("0"), 7)
