@@ -297,13 +297,14 @@ class SelfTestCoordinator:
     ) -> Optional[datetime]:
         if not schedule or not schedule.get("enabled", True):
             return None
-        day = cls._parse_weekday(schedule.get("day_of_week"))
+        daily = schedule.get("day_of_week") == "*"
+        day = None if daily else cls._parse_weekday(schedule.get("day_of_week"))
         try:
             hour = int(schedule["hour"])
             minute = int(schedule["minute"])
         except (KeyError, TypeError, ValueError):
             return None
-        if day is None or not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        if (day is None and not daily) or not 0 <= hour <= 23 or not 0 <= minute <= 59:
             return None
 
         threshold = schedule.get("threshold_days")
@@ -323,7 +324,7 @@ class SelfTestCoordinator:
 
         for day_offset in range(0, 370):
             candidate_date = (now + timedelta(days=day_offset)).date()
-            if candidate_date.isoweekday() != day:
+            if not daily and candidate_date.isoweekday() != day:
                 continue
             candidate = datetime(
                 candidate_date.year,

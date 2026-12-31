@@ -164,6 +164,10 @@ class HostSystemBackend(StorageHardwareBackend):
 
     @staticmethod
     def _is_truenas_host() -> bool:
+        # SCALE's /etc/version is often just a number, so look for the middleware too.
+        if Path("/var/run/middleware/middlewared.sock").is_socket() or Path("/host/bin/midclt").is_file():
+            return True
+
         version_file = Path("/etc/version")
         if version_file.is_file():
             try:
@@ -860,10 +864,45 @@ class HostSystemBackend(StorageHardwareBackend):
                     "source": "midclt",
                     "raw_schedule": raw_schedule,
                 }
+            if any(pool.name == "boot-pool" for pool in pools):
+                boot_schedule = await self._get_boot_scrub_schedule(nsenter_bin)
+                if boot_schedule:
+                    schedules["boot-pool"] = boot_schedule
             return schedules, "available" if query_complete else "unavailable"
         except Exception as exc:
             logger.warning("Could not query TrueNAS scrub schedules: %s", exc)
             return {}, "unavailable"
+
+    async def _get_boot_scrub_schedule(self, nsenter_bin: str) -> Optional[Dict[str, Any]]:
+        """boot-pool is not a midclt scrub task; TrueNAS checks it from a daily cron line."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                nsenter_bin, "-t", "1", "-m", "cat", "/etc/cron.d/middlewared",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+        except Exception as exc:
+            logger.warning("Could not read the boot-pool scrub schedule: %s", exc)
+            return None
+
+        match = re.search(
+            r"^(\d+)\s+(\d+)\s+\*\s+\*\s+\*\s+.*\bpool\.scrub\.run\s+boot-pool\s+(\d+)",
+            stdout.decode("utf-8", errors="replace"),
+            re.MULTILINE,
+        )
+        if not match:
+            logger.warning("No boot-pool scrub line found in the TrueNAS cron file.")
+            return None
+        minute, hour, threshold = match.groups()
+        return {
+            "enabled": True,
+            "day_of_week": "*",
+            "hour": hour,
+            "minute": minute,
+            "threshold_days": int(threshold),
+            "source": "cron",
+        }
 
     @staticmethod
     def _parse_scrub_weekday(value: Any) -> Optional[int]:

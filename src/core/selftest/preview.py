@@ -181,7 +181,9 @@ async def build_preview(
 
     running = [s for s, row in info.items() if row.status == "Test running now"]
     waiting = sorted(decision.waiting, key=lambda s: decision.waiting[s] == "Tested recently.")
-    return Preview(
-        rows=[info[s] for s in running + starting + waiting],
-        notices=[f"{n.serial}: {n.message}" for n in decision.notices],
-    )
+    notices = [f"{n.serial}: {n.message}" for n in decision.notices]
+    if pools and schedule_status == "unavailable":
+        notices.insert(0, "TrueNAS scrub schedules could not be fully read; see the container log.")
+    elif pools and schedule_status == "not_applicable":
+        notices.insert(0, "Scrub schedules were not read: this system was not detected as TrueNAS.")
+    return Preview(rows=[info[s] for s in running + starting + waiting], notices=notices)
