@@ -45,6 +45,7 @@ class DiskTelemetry(BaseModel):
 
     # Extended Diagnostic & Protocol Telemetry
     is_standby: bool = False
+    smartctl_device_type: Optional[str] = None
     tler_status: str = "N/A"
     tler_read_seconds: Optional[float] = None
     tler_write_seconds: Optional[float] = None
@@ -122,6 +123,10 @@ class StorageHardwareBackend(ABC):
     async def get_raw_smart(self, device_path: str) -> Dict[str, Any]:
         """Returns raw parsed JSON representation of smartctl output."""
         pass
+
+    async def get_selftest_smart(self, disk: DiskTelemetry) -> Dict[str, Any]:
+        """Return a fresh self-test snapshot without intentionally waking the drive."""
+        raise RuntimeError("Standby-safe self-test status is not supported by this backend.")
 
     async def get_extended_selftest_log(
         self, device_path: str, device_type: str, serial: str,

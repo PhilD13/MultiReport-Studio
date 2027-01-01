@@ -516,6 +516,8 @@ class HostSystemBackend(StorageHardwareBackend):
                 # Fetch and decode raw SMART data via decoupled SmartJsonDecoder
                 smart_data = await self.get_raw_smart(path) if not is_standby else {}
                 decoded = SmartJsonDecoder.decode(smart_data, dev_name=name, is_rotational=is_rotational)
+                smart_device = smart_data.get("device")
+                smart_type = smart_device.get("type") if isinstance(smart_device, dict) else None
 
                 serial = self._resolve_serial(name, decoded.serial, raw_lsblk_serial)
                 model = decoded.model or lsblk_model or "Generic Device"
@@ -629,6 +631,7 @@ class HostSystemBackend(StorageHardwareBackend):
                         is_mounted=is_mounted,
                         mount_point=mount_str,
                         is_standby=is_standby,
+                        smartctl_device_type=smart_type if isinstance(smart_type, str) else None,
                         tler_status=tler_disp,
                         tler_read_seconds=tler_r,
                         tler_write_seconds=tler_w,
@@ -942,6 +945,53 @@ class HostSystemBackend(StorageHardwareBackend):
             except Exception:
                 pass
         return {}
+
+    async def get_selftest_smart(self, disk: DiskTelemetry) -> Dict[str, Any]:
+        """Read an ATA execution status with explicit power and device-type checks."""
+        device_type = (disk.smartctl_device_type or "").lower()
+        if disk.is_standby:
+            raise RuntimeError("The drive is in standby and was not queried.")
+        if (disk.drive_type.upper() in ("RAM", "VIRTUAL")
+                or disk.interface_type.upper() not in ("ATA", "SATA")
+                or device_type not in ("ata", "sat", "sat,12", "sat,16")):
+            raise RuntimeError("A standby-safe SMART query is unavailable for this device type.")
+        expected = normalize_serial(disk.serial)
+        if not expected or disk.serial.strip().upper() in ("UNKNOWN", "UNKNOWN_SERIAL", "NONE", "N/A"):
+            raise RuntimeError("Drive identity is unavailable.")
+        if not disk.device_path.strip():
+            raise RuntimeError("Drive path is unavailable.")
+        command = [
+            "smartctl", "-j", "-n", "standby,3,5", "-d", device_type,
+            "-i", "-c", disk.device_path,
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await proc.communicate()
+        except OSError as exc:
+            raise RuntimeError(f"Could not run the standby-safe SMART query: {exc}") from exc
+        if proc.returncode is None or proc.returncode & 7:
+            reason = stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(reason or "The drive is in standby, its power state is unknown, or the query failed.")
+        try:
+            data = json.loads(stdout.decode("utf-8", errors="replace"))
+        except ValueError as exc:
+            raise RuntimeError("The SMART response is not valid JSON.") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError("The SMART response is not a JSON object.")
+        device = data.get("device")
+        smartctl = data.get("smartctl")
+        if not isinstance(device, dict) or not isinstance(smartctl, dict):
+            raise RuntimeError("The SMART response lacks device or command information.")
+        actual = data.get("serial_number") or device.get("serial_number")
+        if not isinstance(actual, str) or normalize_serial(actual) != expected:
+            raise RuntimeError("Drive identity changed or could not be verified.")
+        reported_status = smartctl.get("exit_status")
+        if (str(device.get("protocol", "")).upper() != "ATA"
+                or type(reported_status) is not int or reported_status != proc.returncode):
+            raise RuntimeError("The SMART response has an unexpected protocol or exit status.")
+        return data
 
     async def get_extended_selftest_log(
         self, device_path: str, device_type: str, serial: str,
